@@ -28,8 +28,11 @@ Page({
     this._pageVisible = true
     // 发布幂等标识:同一次表单会话固定,服务端以 hash(openid+requestId) 作商品 _id
     this._requestId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
-    this._photoUploadCache = { key: '', fileIDs: [], registeredCount: 0 }
+    this._photoSnapshotKey = ''
+    this._photoRevision = 0
+    this._photoUploadCache = { key: '', revision: 0, fileIDs: [], registeredCount: 0 }
     this._pendingUploadFileIDs = []
+    this._uploadHistory = []
   },
 
   async onShow() {
@@ -37,8 +40,26 @@ Page({
     if (this._successResult) return this.scheduleSuccessNavigation()
     const showGen = this._showGen = (this._showGen || 0) + 1
     // 资格闸:非审核通过的师傅引导入驻后返回(服务端有同样校验,这里是体验层)
-    const g = await getApp().getUser(true)
-    if (showGen !== this._showGen || g.loginError) return
+    let g
+    try {
+      g = await getApp().getUser(true)
+    } catch (e) {
+      g = { loginError: true }
+    }
+    if (showGen !== this._showGen) return
+    if (!g || g.loginError) {
+      return wx.showModal({
+        title: '登录失败',
+        content: '网络异常,暂时无法确认师傅身份,请重试后再发布商品',
+        confirmText: '重试',
+        cancelText: '返回',
+        success: r => {
+          if (showGen !== this._showGen) return
+          if (r.confirm) this.onShow()
+          else wx.navigateBack()
+        }
+      })
+    }
     const m = g.master
     const state = getMasterState(m)
     if (state === MASTER_STATES.APPROVED) return
@@ -115,27 +136,66 @@ Page({
     wx.showToast({ title: '已移除该照片', icon: 'none' })
   },
 
+  rememberUploadFileIDs(fileIDs) {
+    const history = this._uploadHistory || (this._uploadHistory = [])
+    for (const fileID of fileIDs || []) {
+      if (fileID && !history.includes(fileID)) history.push(fileID)
+    }
+  },
+
+  // 一个照片快照只绑定一个 revision:相同快照重试复用路径,照片集合变更后换新路径。
+  beginPhotoBatch(photos) {
+    const key = photoCacheKey(photos)
+    let cache = this._photoUploadCache
+    const hasSnapshot = !!this._photoSnapshotKey
+    const keyChanged = hasSnapshot && this._photoSnapshotKey !== key
+    if (!this._photoRevision) this._photoRevision = 1
+    if (keyChanged) this._photoRevision += 1
+
+    if (!cache || cache.key !== key || cache.revision !== this._photoRevision || cache.invalid) {
+      if (cache && cache.fileIDs) this.rememberUploadFileIDs(cache.fileIDs)
+      this._photoSnapshotKey = key
+      cache = {
+        key,
+        revision: this._photoRevision,
+        fileIDs: [],
+        registeredCount: 0,
+        invalid: false
+      }
+      this._photoUploadCache = cache
+    } else {
+      this._photoSnapshotKey = key
+    }
+    return cache
+  },
+
+  // 明确业务拒绝时服务端可能已删除当前文件,同一缓存不能再次作为成功 payload 使用。
+  // 但 fileID 仍留在 history/pending 线索中,未知网络错误则不调用这里并继续复用。
+  invalidatePhotoBatch(fileIDs) {
+    const cache = this._photoUploadCache
+    if (!cache) return
+    this.rememberUploadFileIDs(fileIDs && fileIDs.length ? fileIDs : cache.fileIDs)
+    cache.invalid = true
+    this._photoRevision = Math.max(this._photoRevision || 0, cache.revision || 0) + 1
+  },
+
   // requestId 重试时复用同一组已上传 fileID,避免云函数已成功但客户端超时后重复上传。
   async uploadPhotos(openid, photos) {
     if (!this._requestId) {
       this._requestId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
     }
-    const key = photoCacheKey(photos)
-    let cache = this._photoUploadCache
-    if (!cache || cache.key !== key) {
-      cache = { key, fileIDs: [], registeredCount: 0 }
-      this._photoUploadCache = cache
-    }
+    const cache = this.beginPhotoBatch(photos)
     const pending = this._pendingUploadFileIDs || (this._pendingUploadFileIDs = [])
     try {
       for (let i = cache.fileIDs.length; i < photos.length; i++) {
         try {
           // requestId 固定且索引稳定:即使本地缓存丢失,同一会话重试也复用同一对象路径。
           const up = await wx.cloud.uploadFile({
-            cloudPath: `listings/${openid}/${safePathSegment(this._requestId)}-${i}.${imageExt(photos[i])}`,
+            cloudPath: `listings/${openid}/${safePathSegment(this._requestId)}-r${cache.revision}-${i}.${imageExt(photos[i])}`,
             filePath: photos[i]
           })
           cache.fileIDs.push(up.fileID)
+          this.rememberUploadFileIDs([up.fileID])
           if (!pending.includes(up.fileID)) pending.push(up.fileID)
         } catch (err) {
           wx.showToast({ title: `第${i + 1}张照片上传失败,请重试`, icon: 'none' })
@@ -205,6 +265,7 @@ Page({
     }
 
     this._submitInFlight = true
+    let uploadedFileIDs = []
     this.setData({ submitting: true })
     try {
       const openid = getApp().globalData.openid
@@ -212,7 +273,7 @@ Page({
         wx.showToast({ title: '登录异常,请重启小程序', icon: 'none' })
         throw new Error('未登录')
       }
-      const fileIDs = await this.uploadPhotos(openid, photos)
+      uploadedFileIDs = await this.uploadPhotos(openid, photos)
       const res = await callFn('publishListing', {
         requestId: this._requestId,
         condition: f.condition,
@@ -224,13 +285,14 @@ Page({
         title: f.title.trim(),
         desc: f.desc.trim(),
         priceYuan: Number(f.price),
-        photos: fileIDs
+        photos: uploadedFileIDs
       })
 
       this._successResult = res
       if (this._pageVisible !== false) wx.showToast({ title: '发布成功', icon: 'success' })
       this.scheduleSuccessNavigation()
     } catch (e) {
+      if (e && e.ok === false) this.invalidatePhotoBatch(uploadedFileIDs)
       // callFn 已弹过错误提示
     } finally {
       this._submitInFlight = false

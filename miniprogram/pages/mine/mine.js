@@ -64,14 +64,17 @@ Page({
   // 展示头像换链:本人是自己文件的创建者,"仅创建者可读写"下可直接读;
   // 不经云函数换链也不泄露给他人(fileID 只在本人登录态里)
   async refreshAvatar(m, gen = this._viewGen) {
+    const avatarGen = this._avatarGen = (this._avatarGen || 0) + 1
     if (gen !== this._viewGen) return
     if (!(m && m.status === 'approved' && m.avatarPhoto)) {
-      if (gen === this._viewGen && this.data.avatarUrl) this.setData({ avatarUrl: '' })
+      if (gen === this._viewGen && avatarGen === this._avatarGen && this.data.avatarUrl) {
+        this.setData({ avatarUrl: '' })
+      }
       return
     }
     try {
       const r = await wx.cloud.getTempFileURL({ fileList: [m.avatarPhoto] })
-      if (gen !== this._viewGen) return
+      if (gen !== this._viewGen || avatarGen !== this._avatarGen) return
       const url = r.fileList && r.fileList[0] && r.fileList[0].tempFileURL
       this.setData({ avatarUrl: url || '' })
     } catch (e) { /* 换链失败保持文字头像 */ }
@@ -81,6 +84,9 @@ Page({
   // 流程与 publishListing 同口径:上传带 openid 命名空间 → 孤儿登记 → 云函数写档
   async changeAvatar() {
     if (!this.data.isApprovedMaster || this._avatarUploading) return
+    const viewGen = this._viewGen
+    // 换头像一开始就作废在途换链;成功提交后再推进一次,旧 URL 永远不能回写。
+    const avatarGen = this._avatarGen = (this._avatarGen || 0) + 1
     const sel = await wx.chooseMedia({ count: 1, mediaType: ['image'], sizeType: ['compressed'] })
       .catch(err => {
         // 与 masterApply onPickFail 同约定:用户主动取消不提示,权限被拒给指引
@@ -90,7 +96,7 @@ Page({
         return null
     })
     if (!sel || !sel.tempFiles || !sel.tempFiles.length) return
-    const viewGen = this._viewGen
+    if (viewGen !== this._viewGen || avatarGen !== this._avatarGen) return
     this._avatarUploading = true
     wx.showLoading({ title: '上传中…', mask: true })
     try {
@@ -112,8 +118,19 @@ Page({
       wx.cloud.callFunction({ name: 'registerUpload', data: { scene: 'avatar', fileIDs: [up.fileID] } }).catch(() => {})
       const res = await callFn('applyMaster', { action: 'updateAvatar', avatarPhoto: up.fileID })
       wx.showToast({ title: '头像已更新', icon: 'success' })
-      const g = await getApp().getUser(true)
-      if (viewGen !== this._viewGen || g.loginError) return
+      if (viewGen !== this._viewGen || avatarGen !== this._avatarGen) return
+      const successAvatarGen = this._avatarGen = avatarGen + 1
+      let g
+      try {
+        g = await getApp().getUser(true)
+      } catch (refreshErr) {
+        // 云端头像已更新,身份刷新失败时至少保留新换链,不让旧换链回写。
+        if (viewGen === this._viewGen && successAvatarGen === this._avatarGen) {
+          this.setData({ avatarUrl: res.avatarUrl || '' })
+        }
+        return
+      }
+      if (viewGen !== this._viewGen || successAvatarGen !== this._avatarGen || g.loginError) return
       this.setData({ master: g.master, avatarUrl: res.avatarUrl || '' })
     } catch (e) { /* callFn 已弹错误提示 */ } finally {
       wx.hideLoading()

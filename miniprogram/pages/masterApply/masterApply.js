@@ -219,10 +219,16 @@ Page({
         bizLicensePhoto
       })
 
-      await getApp().getUser(true)
+      // 云函数已确认成功后先封存结果:身份刷新只是补充 UI,失败不能让用户重复提交。
       this._successResult = { ok: true }
       if (this._pageVisible !== false) wx.showToast({ title: '提交成功,等待审核', icon: 'success' })
       this.scheduleSuccessNavigation()
+      try {
+        await getApp().getUser(true)
+      } catch (refreshErr) {
+        // 刷新身份尽力而为,不改变已确认的申请成功语义。
+        console.error('refresh master after apply failed', refreshErr)
+      }
     } catch (e) { /* 已提示 */ } finally {
       this._submitInFlight = false
       this.setData({ submitting: false })

@@ -76,7 +76,7 @@
       <view class="photo-grid">
         <view class="photo-cell" wx:for="{{photos}}" wx:key="*this">
           <image src="{{item}}" mode="aspectFill"
-                 bindtap="previewPhoto" bindlongpress="removePhoto" data-src="{{item}}" />
+                 bindtap="previewPhoto" bindlongpress="removePhoto" data-src="{{item}}" data-idx="{{index}}" />
           <view class="photo-del" catchtap="removePhoto" data-idx="{{index}}">
             <view class="ic ic-close-w ic-xs"></view>
           </view>

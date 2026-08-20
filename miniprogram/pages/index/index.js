@@ -112,7 +112,23 @@ Page({
   },
 
   async goMaster() {
-    const g = await getApp().getUser(true)
+    const navGen = this._masterNavGen = (this._masterNavGen || 0) + 1
+    let g
+    try {
+      g = await getApp().getUser(true)
+    } catch (e) {
+      g = { loginError: true }
+    }
+    if (navGen !== this._masterNavGen) return
+    if (!g || g.loginError) {
+      return wx.showModal({
+        title: '登录失败',
+        content: '网络异常,暂时无法确认师傅身份,请重试后再进入师傅入口',
+        confirmText: '重试',
+        cancelText: '返回',
+        success: r => { if (r.confirm) this.goMaster() }
+      })
+    }
     const path = getMasterEntryPath(getMasterState(g.master))
     if (path === '/pages/pool/pool') {
       wx.switchTab({ url: '/pages/pool/pool' })
