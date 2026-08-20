@@ -212,6 +212,14 @@ function fakeDb(fixtures, state) {
           if (data._id !== undefined && rows.some(r => r._id === data._id)) {
             throw new Error('duplicate _id: ' + data._id) // 与真库一致:_id 冲突写入失败
           }
+          // 故障注入:一次性模拟 add 已应用但响应丢失,验证调用方必须重读根记录收敛。
+          // 只在此处推进 revision,不改变事务快照、乐观冲突、排序或点号路径模型。
+          if (global.__failAddAfterApply) {
+            global.__failAddAfterApply = false
+            rows.push(data)
+            dbState.revision++
+            throw new Error('db write applied but response failed (injected)')
+          }
           rows.push(data)
           dbState.revision++
           return { _id: data._id || 'auto-' + rows.length }

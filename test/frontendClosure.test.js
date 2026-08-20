@@ -526,12 +526,53 @@ describe('提交页隐藏期间状态收敛与商品上传复用', () => {
     expect(page.data.submitting).toBe(false)
     expect(wx.cloud.uploadFile).toHaveBeenCalledTimes(3)
     const firstUploadPath = wx.cloud.uploadFile.mock.calls[0][0].cloudPath
-    expect(firstUploadPath).toContain(`/${page._requestId}-r1-0.`)
+    expect(firstUploadPath).toContain(`/${page._requestId}/revision-1/0.`)
     await page.submit()
     expect(wx.cloud.uploadFile).toHaveBeenCalledTimes(3)
     expect(payloads[1].photos).toEqual(payloads[0].photos)
+    expect(page._requestId).toBeNull()
+    expect(page._photoUploadCache).toBeNull()
     jest.advanceTimersByTime(800)
     errorSpy.mockRestore()
+  })
+
+  test('商品返回 unknown 响应时不失效缓存,同快照重试复用 fileID', async () => {
+    jest.useFakeTimers()
+    let publishCount = 0
+    const payloads = []
+    const cloud = {
+      uploadFile: jest.fn(async ({ filePath, cloudPath }) => ({ fileID: `cloud://listing/${cloudPath}/${filePath}` })),
+      callFunction: jest.fn(({ name, data }) => {
+        if (name === 'registerUpload') return Promise.resolve({ result: { ok: true } })
+        publishCount += 1
+        payloads.push(data)
+        return publishCount === 1
+          ? Promise.resolve({ result: { ok: false, unknown: true, msg: '发布状态未知,请重试' } })
+          : Promise.resolve({ result: { ok: true, listingId: 'l-response-unknown-retry' } })
+      })
+    }
+    const { page } = mountPage('miniprogram/pages/publishListing/publishListing.js', {
+      wx: { cloud },
+      app: { getUser: jest.fn(async () => ({ master: { status: 'approved' } })), globalData: { openid: 'open-1' } }
+    })
+    page.onLoad()
+    page.data.form = {
+      condition: 'new', unitType: 'wall', hp: 'hp1', usedGrade: '', usedYears: '',
+      brand: '格力', title: '格力新机', desc: '这是一个足够长的商品描述文本', price: '1000'
+    }
+    page.data.photos = ['a.jpg', 'b.jpg', 'c.jpg']
+
+    await page.submit()
+    const requestId = page._requestId
+    const firstIDs = payloads[0].photos
+    expect(page._photoUploadCache.invalid).toBe(false)
+    expect(page._requestId).toBe(requestId)
+
+    await page.submit()
+    expect(cloud.uploadFile).toHaveBeenCalledTimes(3)
+    expect(payloads[1].photos).toEqual(firstIDs)
+    expect(page._requestId).toBeNull()
+    jest.advanceTimersByTime(800)
   })
 
   test('商品超时后改图使用新 revision 路径,requestId 不变且不覆盖旧对象', async () => {
@@ -567,10 +608,11 @@ describe('提交页隐藏期间状态收敛与商品上传复用', () => {
     page.data.photos = ['changed.jpg', 'changed-2.jpg', 'changed-3.jpg']
     await page.submit()
     const secondPaths = wx.cloud.uploadFile.mock.calls.slice(3).map(call => call[0].cloudPath)
-    expect(page._requestId).toBe(requestId)
+    expect(payloads[1].requestId).toBe(requestId)
+    expect(page._requestId).toBeNull()
     expect(secondPaths).toHaveLength(3)
     expect(secondPaths.some(p => firstPaths.includes(p))).toBe(false)
-    expect(secondPaths[0]).toContain(`/${requestId}-r2-0.`)
+    expect(secondPaths[0]).toContain(`/${requestId}/revision-2/0.`)
     expect(payloads[1].photos).not.toEqual(payloads[0].photos)
     jest.advanceTimersByTime(800)
     errorSpy.mockRestore()
@@ -607,10 +649,80 @@ describe('提交页隐藏期间状态收敛与商品上传复用', () => {
     expect(page._uploadHistory).toEqual(expect.arrayContaining(firstIDs))
 
     await page.submit()
-    expect(page._photoUploadCache.invalid).toBe(false)
+    expect(page._requestId).toBeNull()
+    expect(page._photoUploadCache).toBeNull()
     expect(cloud.uploadFile).toHaveBeenCalledTimes(6)
     expect(payloads[1].photos).not.toEqual(firstIDs)
     jest.advanceTimersByTime(800)
+  })
+
+  test('商品成功后导航失败,计时器已执行时重复点击只重试导航不再上传/发云函数', async () => {
+    jest.useFakeTimers()
+    const payloads = []
+    const cloud = {
+      uploadFile: jest.fn(async ({ filePath, cloudPath }) => ({ fileID: `cloud://listing/${cloudPath}/${filePath}` })),
+      callFunction: jest.fn(({ name, data }) => {
+        if (name === 'registerUpload') return Promise.resolve({ result: { ok: true } })
+        payloads.push(data)
+        return Promise.resolve({ result: { ok: true, listingId: 'l-navigation-retry' } })
+      })
+    }
+    const { page, wx } = mountPage('miniprogram/pages/publishListing/publishListing.js', {
+      wx: { cloud },
+      app: { getUser: jest.fn(async () => ({ master: { status: 'approved' } })), globalData: { openid: 'open-1' } }
+    })
+    let redirectAttempts = 0
+    wx.redirectTo.mockImplementation(options => {
+      redirectAttempts += 1
+      if (options.fail) options.fail({ errMsg: 'redirect failed (injected)' })
+    })
+    page.onLoad()
+    page.data.form = {
+      condition: 'new', unitType: 'wall', hp: 'hp1', usedGrade: '', usedYears: '',
+      brand: '格力', title: '格力新机', desc: '这是一个足够长的商品描述文本', price: '1000'
+    }
+    page.data.photos = ['a.jpg', 'b.jpg', 'c.jpg']
+
+    await page.submit()
+    expect(page._publishSucceeded).toBe(true)
+    expect(page._requestId).toBeNull()
+    expect(cloud.uploadFile).toHaveBeenCalledTimes(3)
+    expect(payloads).toHaveLength(1)
+
+    jest.advanceTimersByTime(800)
+    expect(redirectAttempts).toBe(1)
+    expect(page._successResult).toEqual(expect.objectContaining({ listingId: 'l-navigation-retry' }))
+
+    await page.submit()
+    expect(cloud.uploadFile).toHaveBeenCalledTimes(3)
+    expect(payloads).toHaveLength(1)
+    jest.advanceTimersByTime(800)
+    expect(redirectAttempts).toBe(2)
+    expect(cloud.callFunction.mock.calls.filter(call => call[0].name === 'publishListing')).toHaveLength(1)
+  })
+
+  test('跨照片快照的登记队列按每批最多6个重试且保留全部历史', async () => {
+    const registrations = []
+    const cloud = {
+      callFunction: jest.fn(({ name, data }) => {
+        if (name !== 'registerUpload') return Promise.resolve({ result: { ok: true } })
+        registrations.push(data.fileIDs.slice())
+        return Promise.resolve({ result: { ok: true } })
+      })
+    }
+    const { page } = mountPage('miniprogram/pages/publishListing/publishListing.js', {
+      wx: { cloud }, app: { getUser: jest.fn(async () => ({ master: { status: 'approved' } })) }
+    })
+    page.onLoad()
+    const history = Array.from({ length: 13 }, (_, i) => `cloud://listing/open-1/request/revision-1/${i}.jpg`)
+    page._pendingUploadFileIDs = history.slice()
+    page._uploadHistory = history.slice()
+
+    await page.registerPendingUploads(page._photoUploadCache)
+    expect(registrations.map(batch => batch.length)).toEqual([6, 6, 1])
+    expect(registrations.flat()).toEqual(history)
+    expect(page._pendingUploadFileIDs).toEqual([])
+    expect(page._uploadHistory).toEqual(history)
   })
 
   test('部分上传后登记失败,改图重试仍补登记旧 fileID 且不丢追踪', async () => {

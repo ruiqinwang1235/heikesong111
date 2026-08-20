@@ -6,7 +6,10 @@ const {
 } = require('../../utils/util')
 
 function photoCacheKey(photos) { return photos.join('\u0001') }
-function safePathSegment(value) { return String(value || 'request').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) }
+function safePathSegment(value) {
+  const normalized = String(value || '').trim()
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(normalized) ? normalized : 'request'
+}
 
 Page({
   data: {
@@ -33,11 +36,13 @@ Page({
     this._photoUploadCache = { key: '', revision: 0, fileIDs: [], registeredCount: 0 }
     this._pendingUploadFileIDs = []
     this._uploadHistory = []
+    this._successNavigated = false
+    this._publishSucceeded = false
   },
 
   async onShow() {
     this._pageVisible = true
-    if (this._successResult) return this.scheduleSuccessNavigation()
+    if (this._publishSucceeded || this._successResult) return this.scheduleSuccessNavigation()
     const showGen = this._showGen = (this._showGen || 0) + 1
     // 资格闸:非审核通过的师傅引导入驻后返回(服务端有同样校验,这里是体验层)
     let g
@@ -99,10 +104,31 @@ Page({
       this._successTimer = null
       if (this._pageVisible === false || !this._successResult) return
       const res = this._successResult
-      this._successResult = null
-      this._successNavigated = true
-      wx.redirectTo({ url: `/pages/listingDetail/listingDetail?id=${res.listingId}` })
+      try {
+        wx.redirectTo({
+          url: `/pages/listingDetail/listingDetail?id=${res.listingId}`,
+          success: () => {
+            this._successResult = null
+            this._successNavigated = true
+          },
+          fail: () => {
+            // 页面实例仍在时保留结果,后续 onShow/submit 只重试导航。
+            this._successNavigated = false
+          }
+        })
+      } catch (e) {
+        this._successNavigated = false
+      }
     }, 800)
+  },
+
+  // 服务端明确成功后才清理当前幂等会话和照片批次。历史/待登记队列继续保留,
+  // 这样 registerUpload 暂时失败时不会丢掉后续清理线索,也不会触碰可能已被商品引用的文件。
+  clearSuccessfulPhotoSession() {
+    this._requestId = null
+    this._photoSnapshotKey = ''
+    this._photoRevision = 0
+    this._photoUploadCache = null
   },
 
   // 通用磁贴/chip 选择:data-field + data-key 动态 key
@@ -191,7 +217,7 @@ Page({
         try {
           // requestId 固定且索引稳定:即使本地缓存丢失,同一会话重试也复用同一对象路径。
           const up = await wx.cloud.uploadFile({
-            cloudPath: `listings/${openid}/${safePathSegment(this._requestId)}-r${cache.revision}-${i}.${imageExt(photos[i])}`,
+            cloudPath: `listings/${openid}/${safePathSegment(this._requestId)}/revision-${cache.revision}/${i}.${imageExt(photos[i])}`,
             filePath: photos[i]
           })
           cache.fileIDs.push(up.fileID)
@@ -234,7 +260,7 @@ Page({
 
   async submit() {
     if (this.data.submitting || this._submitInFlight) return
-    if (this._successResult) return this.scheduleSuccessNavigation()
+    if (this._publishSucceeded || this._successResult) return this.scheduleSuccessNavigation()
     // 上传过程使用快照,避免用户继续编辑/移除照片时提交内容半新半旧。
     const f = Object.assign({}, this.data.form)
     const photos = this.data.photos.slice()
@@ -288,12 +314,25 @@ Page({
         photos: uploadedFileIDs
       })
 
+      // 云调用返回空对象/缺少 listingId 时不能当作成功:这类响应与网络超时一样保留
+      // requestId、revision 和 fileID,下一次同快照重试负责收敛服务端结果。
+      if (!res || res.ok !== true || typeof res.listingId !== 'string' || !res.listingId) {
+        const responseUnknown = { ok: false, unknown: true, msg: '发布状态未知,请重试' }
+        wx.showToast({ title: responseUnknown.msg, icon: 'none' })
+        throw responseUnknown
+      }
+
+      // 服务端确认成功后才清理幂等会话和当前上传缓存;失败/超时仍可原样重试。
+      this._publishSucceeded = true
       this._successResult = res
+      this.clearSuccessfulPhotoSession()
       if (this._pageVisible !== false) wx.showToast({ title: '发布成功', icon: 'success' })
       this.scheduleSuccessNavigation()
     } catch (e) {
-      if (e && e.ok === false) this.invalidatePhotoBatch(uploadedFileIDs)
-      // callFn 已弹过错误提示
+      // 明确业务拒绝时服务端可能已清理本批 fileIDs,禁止下一轮复用;
+      // 写入未知/网络异常没有 ok:false,或带 unknown:true,必须保留缓存复用。
+      if (e && e.ok === false && e.unknown !== true) this.invalidatePhotoBatch(uploadedFileIDs)
+      // callFn 已弹过错误提示;响应形状未知由上面的分支提示。
     } finally {
       this._submitInFlight = false
       this.setData({ submitting: false })

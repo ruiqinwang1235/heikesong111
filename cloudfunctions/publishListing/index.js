@@ -11,8 +11,84 @@ const { makeBizNo, nextBizNo } = require('./bizNo')
 const textSafe = require('./textSafe')(cloud)
 const verifyImages = require('./mediaFile')(cloud)
 const log = require('./logger')('publishListing')
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+const REQUEST_ID_FIELD = 'requestId'
+const REQUEST_FINGERPRINT_FIELD = 'requestFingerprint'
 
-function bad(msg) { return { ok: false, msg } }
+function bad(msg, extra) { return Object.assign({ ok: false, msg }, extra || {}) }
+function conflict(msg) { return bad(msg, { conflict: true }) }
+function unknown(msg) { return bad(msg, { unknown: true }) }
+
+function normalizeRequestId(requestId) {
+  return typeof requestId === 'string' ? requestId.trim() : requestId
+}
+
+// 云存储 fileID 可能是 cloud://<env>/path,离线测试也允许直接传 /path。
+// 只解析这两种形状,避免把合法命名空间藏在任意前缀或查询串之后。
+function cloudPathOf(fileID) {
+  if (fileID.startsWith('/')) return fileID
+  const match = /^cloud:\/\/[^/]+(\/.*)$/.exec(fileID)
+  return match ? match[1] : null
+}
+
+function isRequestPhotoPath(fileID, namespace) {
+  if (typeof fileID !== 'string') return false
+  const path = cloudPathOf(fileID)
+  if (!path || !path.startsWith(namespace)) return false
+  const relative = path.slice(namespace.length)
+  if (!relative || relative.includes('\\') || relative.includes('?') || relative.includes('#')) return false
+  const segments = relative.split('/')
+  if (segments.some(segment => !segment || segment === '.' || segment === '..')) return false
+
+  // 也拦截编码后的 ../、反斜杠和分隔符,防止只检查原始字符串留下绕过路径。
+  let decoded
+  try {
+    decoded = decodeURIComponent(relative)
+  } catch (e) {
+    return false
+  }
+  if (decoded.includes('\\') || decoded.split('/').some(segment => !segment || segment === '.' || segment === '..')) return false
+  return true
+}
+
+// 业务指纹只从会落库的规范化输入生成。对象键排序让指纹不依赖调用方的键顺序,
+// 数组顺序保留(第一张图是封面),因此照片顺序变化也会明确成为不同请求内容。
+function canonicalize(value) {
+  if (Array.isArray(value)) return value.map(canonicalize)
+  if (value && typeof value === 'object') {
+    return Object.keys(value).sort().reduce((result, key) => {
+      result[key] = canonicalize(value[key])
+      return result
+    }, {})
+  }
+  return value
+}
+
+function makeRequestFingerprint(payload) {
+  return crypto.createHash('sha256')
+    .update(JSON.stringify(canonicalize(payload)))
+    .digest('hex')
+}
+
+function normalizeListingPayload({ condition, unitType, hp, usedGrade, usedYears, brand, title, desc, priceYuan, photos }) {
+  return {
+    condition: typeof condition === 'string' ? condition : '',
+    unitType: typeof unitType === 'string' ? unitType : '',
+    hp: typeof hp === 'string' ? hp : '',
+    // 新机不会持久化二手字段,所以它们也不应影响新机请求的指纹。
+    usedGrade: condition === 'used' && typeof usedGrade === 'string' ? usedGrade : '',
+    usedYears: condition === 'used' && typeof usedYears === 'string' ? usedYears : '',
+    brand: typeof brand === 'string' ? brand.trim() : '',
+    title: typeof title === 'string' ? title.trim() : '',
+    desc: typeof desc === 'string' ? desc.trim() : '',
+    priceYuan: Number.isInteger(priceYuan) ? priceYuan : null,
+    photos: Array.isArray(photos) ? photos.slice() : []
+  }
+}
+
+function makeStoredListingFingerprint(listing) {
+  return makeRequestFingerprint(normalizeListingPayload(listing))
+}
 
 // 商品编号规则收进 _shared/bizNo:GD+北京时间年月日时分+8位 crypto 随机,
 // 落库前查重重试;保留本地包装只为兼容 _internals 单测口径
@@ -21,7 +97,10 @@ const makeListingNo = (nowMs, rand) => makeBizNo('GD', nowMs, rand)
 // 发布幂等 ID:卖家作用域哈希作文档 _id,云函数成功但客户端超时重试不会重复上架
 // (不能拿裸 requestId 当全局 _id:跨用户撞号会让幂等返回冒领他人商品)
 function makeListingId(openid, requestId) {
-  return crypto.createHash('sha256').update(`${openid}:${requestId}`).digest('hex').slice(0, 32)
+  return crypto.createHash('sha256')
+    .update(`${openid}:${normalizeRequestId(requestId)}`)
+    .digest('hex')
+    .slice(0, 32)
 }
 
 // 商品文案里不允许留联系方式:电话必须走 contact 接口按次下发+限频,
@@ -31,24 +110,83 @@ const CONTACT_RE = /1[3-9]\d{9}|https?:\/\/|www\.|(?:微信|威信|薇信|wechat
 // 在架上限:只计 on_sale(与 updateListing.onShelf 同口径,防"先囤后架"绕限)
 const MAX_ON_SALE = 20
 
+async function getListing(listingId) {
+  // where 查询对没有文档返回空数组,而数据库/权限故障直接抛出;
+  // 不能把任意读故障当成不存在,否则 add 失败时可能误报成功或清理已引用照片。
+  const result = await db.collection('listings').where({ _id: listingId }).limit(1).get()
+  return result.data[0] || null
+}
+
+function reconcileExistingListing(existed, { OPENID, listingId, normalizedRequestId, requestFingerprint }) {
+  if (!existed || existed.sellerOpenid !== OPENID ||
+      existed.requestId && existed.requestId !== normalizedRequestId) {
+    return conflict('请求标识冲突,请重新提交')
+  }
+
+  // 兼容没有内部幂等字段的存量文档:只能在完整落库内容能推导出同一指纹时复用,
+  // 不能因确定性 _id 命中就把不同内容误报为已成功。
+  const storedFingerprint = existed.requestFingerprint || makeStoredListingFingerprint(existed)
+  if (storedFingerprint !== requestFingerprint) {
+    return conflict('请求标识已用于其他内容,请重新提交')
+  }
+  return { ok: true, listingId, listingNo: existed.listingNo, duplicated: true }
+}
+
+function unknownWriteResult(listingId, e) {
+  log.error('listing write outcome unknown', { listingId }, e)
+  return unknown('发布状态未知,请重试')
+}
+
 exports.main = async (event) => {
   const start = Date.now()
   const { OPENID } = cloud.getWXContext()
-  const { requestId, condition, title, desc, brand, unitType, hp, priceYuan, usedGrade, usedYears, photos = [] } = event
+  const { requestId, condition, title, desc, brand, unitType, hp, priceYuan, usedGrade, usedYears, photos = [] } = event || {}
 
-  if (typeof requestId !== 'string' || !requestId || requestId.length > 64) return bad('请求标识缺失,请返回重试')
-  const listingId = makeListingId(OPENID, requestId)
+  // requestId 是云存储路径的一部分,必须先 trim 再按路径安全字符校验。
+  // 该键不能被换写成裸 OPENID/requestId,文档 _id 始终只保存哈希。
+  const normalizedRequestId = normalizeRequestId(requestId)
+  if (typeof normalizedRequestId !== 'string' || !normalizedRequestId) return bad('请求标识缺失,请返回重试')
+  if (!REQUEST_ID_PATTERN.test(normalizedRequestId)) return bad('请求标识格式不合法,请重试')
+
+  if (!Array.isArray(photos) || photos.length < 1) return bad('请至少上传1张商品照片')
+  if (photos.length > 6) return bad('照片最多6张')
+  const photoNamespace = `/listings/${OPENID}/${normalizedRequestId}/`
+  // 结构性归属校验放在幂等前查之前:任何请求都不能借旧请求/他人目录作为本请求照片。
+  for (const fid of photos) {
+    if (!isRequestPhotoPath(fid, photoNamespace) || !/\.(jpg|jpeg|png)$/i.test(fid)) {
+      return bad('照片校验失败,请重新上传')
+    }
+  }
+
+  const normalizedPayload = normalizeListingPayload({
+    condition, unitType, hp, usedGrade, usedYears, brand, title, desc, priceYuan, photos
+  })
+  const requestFingerprint = makeRequestFingerprint(normalizedPayload)
+  const listingId = makeListingId(OPENID, normalizedRequestId)
+
+  // 幂等前查必须先于资格、内容、限频和照片清理:成功但响应未知后重试,
+  // 即使师傅状态或后置闸门已经变化,同一指纹也只能返回原业务结果。
+  let existed
+  try {
+    existed = await getListing(listingId)
+  } catch (e) {
+    return unknownWriteResult(listingId, e)
+  }
+  if (existed) return reconcileExistingListing(existed, { OPENID, listingId, normalizedRequestId, requestFingerprint })
 
   // 卖家资格:仅审核通过的师傅(不要求会员在期;将来点数制/条数分级只改这一处)
-  const master = (await db.collection('masters').where({ openid: OPENID }).get()).data[0]
+  let master
+  try {
+    master = (await db.collection('masters').where({ openid: OPENID }).get()).data[0]
+  } catch (e) {
+    return unknownWriteResult(listingId, e)
+  }
   if (!master || master.status !== 'approved') return bad('仅审核通过的师傅可发布商品')
 
-  // 幂等前查:同一表单重复提交(云函数已成功但客户端超时)直接返回原单,
-  // 不再走后续校验——否则限频等后置拒绝会把已上架商品的照片当垃圾删掉
-  const existed = (await db.collection('listings').doc(listingId).get().catch(() => ({ data: null }))).data
-  if (existed) {
-    if (existed.sellerOpenid !== OPENID) return bad('请求标识冲突,请返回重试')
-    return { ok: true, listingId, listingNo: existed.listingNo, duplicated: true }
+  // 照片归属已验证为本人所有;此后再拒单就删掉本次上传,避免孤儿文件堆积
+  async function badAndClean(msg) {
+    await cloud.deleteFile({ fileList: photos }).catch(e => log.error('badAndClean deleteFile failed', { openid: OPENID }, e))
+    return bad(msg)
   }
 
   if (!LISTING_ENUMS.CONDITIONS.includes(condition)) return bad('请选择新机或二手机')
@@ -65,23 +203,8 @@ exports.main = async (event) => {
   if (desc.length > 500) return bad('描述太长了')
   if (typeof brand !== 'string' || !brand.trim()) return bad('请填写品牌')
   if (brand.length > 12) return bad('品牌名太长了')
-  if (CONTACT_RE.test(`${title} ${brand} ${desc}`)) return bad('请勿在商品信息中留联系方式,买家会通过平台电话联系您')
+  if (CONTACT_RE.test(`${title} ${brand} ${desc}`)) return badAndClean('请勿在商品信息中留联系方式,买家会通过平台电话联系您')
   if (!Number.isInteger(priceYuan) || priceYuan < 1 || priceYuan > 99999) return bad('价格需为 1-99999 的整数(元)')
-
-  if (!Array.isArray(photos) || photos.length < 1) return bad('请至少上传1张商品照片')
-  if (photos.length > 6) return bad('照片最多6张')
-  // 照片归属与类型校验:必须是本人 listings 命名空间下上传的图片文件(与 publishOrder 同口径)
-  for (const fid of photos) {
-    if (typeof fid !== 'string' || !fid.includes(`/listings/${OPENID}/`) || !/\.(jpg|jpeg|png)$/i.test(fid)) {
-      return bad('照片校验失败,请重新上传')
-    }
-  }
-
-  // 照片归属已验证为本人所有;此后再拒绝就删掉本次上传,避免孤儿文件堆积
-  async function badAndClean(msg) {
-    await cloud.deleteFile({ fileList: photos }).catch(e => log.error('badAndClean deleteFile failed', { openid: OPENID }, e))
-    return bad(msg)
-  }
 
   // 真实类型与大小校验:扩展名可伪造,按文件魔数核验
   const imgErr = await verifyImages(photos)
@@ -119,14 +242,17 @@ exports.main = async (event) => {
     sellerDisplayName: String(master.realName || '').slice(0, 1) + '师傅',
     cityName: master.serviceCity || '',
     cityKey: master.cityKey || normalizeCity(master.serviceCity),
-    condition,
-    title: title.trim(),
-    desc: desc.trim(),
-    brand: brand.trim(),
-    unitType,
-    hp,
-    priceYuan,
-    photos,
+    // 内部幂等 bookkeeping:使用计算属性避免被商品客户端字段白名单误当成可展示字段。
+    [REQUEST_ID_FIELD]: normalizedRequestId,
+    [REQUEST_FINGERPRINT_FIELD]: requestFingerprint,
+    condition: normalizedPayload.condition,
+    title: normalizedPayload.title,
+    desc: normalizedPayload.desc,
+    brand: normalizedPayload.brand,
+    unitType: normalizedPayload.unitType,
+    hp: normalizedPayload.hp,
+    priceYuan: normalizedPayload.priceYuan,
+    photos: normalizedPayload.photos,
     photosRisk: false,
     deleting: false,
     status: LISTING_STATUS.ON_SALE,
@@ -134,25 +260,30 @@ exports.main = async (event) => {
   }
   // 二手专属结构化参数;新机不写入这两个字段
   if (isUsed) {
-    listing.usedGrade = usedGrade
-    listing.usedYears = usedYears
+    listing.usedGrade = normalizedPayload.usedGrade
+    listing.usedYears = normalizedPayload.usedYears
   }
 
   try {
     await db.collection('listings').add({ data: listing })
   } catch (e) {
-    // _id 冲突 = 幂等前查之后的并发窗口里同请求已落库:核对归属后按成功返回,照片正被该商品引用,不删
-    const dup = (await db.collection('listings').doc(listingId).get().catch(() => ({ data: null }))).data
-    if (dup && dup.sellerOpenid === OPENID) return { ok: true, listingId, listingNo: dup.listingNo, duplicated: true }
-    log.error('listing add failed', { listingId, openid: OPENID }, e)
-    return bad('发布失败,请重试')
+    // 唯一冲突和普通写失败都必须重读确定性根记录并核对 owner/requestId/fingerprint。
+    // 重读失败或空读都属于写入结果未知:可能已经被引用的照片不能清理。
+    let dup
+    try {
+      dup = await getListing(listingId)
+    } catch (readError) {
+      return unknownWriteResult(listingId, readError)
+    }
+    if (!dup) return unknownWriteResult(listingId, e)
+    return reconcileExistingListing(dup, { OPENID, listingId, normalizedRequestId, requestFingerprint })
   }
-  log.info('listing published', { listingId, listingNo, openid: OPENID, photoCount: photos.length, ms: Date.now() - start })
+  log.info('listing published', { listingId, listingNo, openid: OPENID, photoCount: normalizedPayload.photos.length, ms: Date.now() - start })
 
   // 图片异步送检:结果回调到 mediaCheckCallback(违规摘图;摘光则自动下架)
   // 送检失败不阻断发布(fail-open,与文本检测策略一致)
   try {
-    const { fileList } = await cloud.getTempFileURL({ fileList: photos })
+    const { fileList } = await cloud.getTempFileURL({ fileList: normalizedPayload.photos })
     for (const f of fileList) {
       if (!f.tempFileURL) continue
       const check = await cloud.openapi.security.mediaCheckAsync({
@@ -175,4 +306,15 @@ exports.main = async (event) => {
 }
 
 // 仅供离线单测使用,云端运行不受影响
-exports._internals = { makeListingNo, makeListingId, CONTACT_RE, MAX_ON_SALE }
+exports._internals = {
+  makeListingNo,
+  makeListingId,
+  makeRequestFingerprint,
+  makeStoredListingFingerprint,
+  normalizeListingPayload,
+  normalizeRequestId,
+  isRequestPhotoPath,
+  REQUEST_ID_PATTERN,
+  CONTACT_RE,
+  MAX_ON_SALE
+}

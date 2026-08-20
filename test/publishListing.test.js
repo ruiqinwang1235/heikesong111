@@ -4,7 +4,8 @@ const { LISTING_STATUS } = require('../cloudfunctions/_shared/biz')
 
 const NOW = new Date('2026-08-01T02:00:00Z').getTime()
 const JPEG = () => Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
-const fid = (openid, name) => `cloud://env.appid/listings/${openid}/${name}.jpg`
+const fid = (openid, name, requestId = 'req-1', revision = 1) =>
+  `cloud://env.appid/listings/${openid}/${requestId}/revision-${revision}/${name}.jpg`
 
 function baseEvent() {
   return {
@@ -40,7 +41,7 @@ async function publish(event, fx, { msgSec, download, ctx } = {}) {
   cloudStub.openapi = {
     security: {
       msgSecCheck: msgSec || (async () => ({})),
-      mediaCheckAsync: async () => ({ traceId: 'trace-' + Math.random().toString(36).slice(2) })
+      mediaCheckAsync: async () => ({ traceId: 'trace-fixed' })
     }
   }
   const { main } = require('../cloudfunctions/publishListing/index')
@@ -51,7 +52,35 @@ async function publish(event, fx, { msgSec, download, ctx } = {}) {
   delete global.__mockCtx
   delete global.__mockDownload
   delete global.__deletedFiles
+  delete global.__failGet
+  delete global.__failNextAdd
+  delete global.__failAdd
+  delete global.__failAddAfterApply
   return { res, deleted }
+}
+
+async function publishConcurrent(events, fx, ctx = { OPENID: 'm1' }) {
+  jest.resetModules()
+  global.__mockDb = fakeDb(fx)
+  global.__mockCtx = ctx
+  global.__mockDownload = JPEG
+  global.__deletedFiles = []
+  const cloudStub = require('wx-server-sdk')
+  cloudStub.openapi = {
+    security: {
+      msgSecCheck: async () => ({}),
+      mediaCheckAsync: async () => ({ traceId: 'trace-fixed' })
+    }
+  }
+  const { main } = require('../cloudfunctions/publishListing/index')
+  const results = await Promise.all(events.map(event => main(event)))
+  const deleted = global.__deletedFiles
+  delete cloudStub.openapi
+  delete global.__mockDb
+  delete global.__mockCtx
+  delete global.__mockDownload
+  delete global.__deletedFiles
+  return { results, deleted }
 }
 
 beforeAll(() => { jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate'] }) })
@@ -76,6 +105,19 @@ describe('卖家资格闸门', () => {
 })
 
 describe('参数闸门', () => {
+  test.each([
+    ['含斜杠', 'req/1'],
+    ['含点号', 'req.1'],
+    ['以下划线开头', '_req-1'],
+    ['以连字符开头', '-req-1'],
+    ['含空格', 'req 1'],
+    ['超过64字符', 'r'.repeat(65)]
+  ])('requestId %s -> 明确拒绝', async (_label, requestId) => {
+    const { res } = await publish(Object.assign(baseEvent(), { requestId }), fixtures())
+    expect(res).toMatchObject({ ok: false })
+    expect(res.msg).toMatch(/请求标识.*(格式|缺失)/)
+  })
+
   test.each([
     ['缺 requestId', { requestId: '' }, '请求标识'],
     ['非法 condition', { condition: 'refurb' }, '新机或二手机'],
@@ -190,6 +232,25 @@ describe('限频与在架上限', () => {
 })
 
 describe('发布幂等(requestId)', () => {
+  test('requestId trim 后参与哈希和照片命名空间,只持久化规范化值与指纹', async () => {
+    const fx = fixtures()
+    const ev = Object.assign(baseEvent(), {
+      requestId: '  req-1  ',
+      title: '  格力1.5匹挂机 九成新  ',
+      brand: ' 格力 ',
+      desc: ' 自用格力挂机,制冷正常,内外机都做过深度清洗 '
+    })
+    const { res } = await publish(ev, fx)
+    const { normalizeListingPayload, makeRequestFingerprint } = require('../cloudfunctions/publishListing/index')._internals
+    expect(res.ok).toBe(true)
+    expect(fx.listings[0].requestId).toBe('req-1')
+    expect(fx.listings[0]._id).toMatch(/^[0-9a-f]{32}$/)
+    expect(fx.listings[0]._id).not.toContain('m1')
+    expect(fx.listings[0].requestFingerprint).toBe(
+      makeRequestFingerprint(normalizeListingPayload(ev))
+    )
+  })
+
   test('同 requestId 重复提交:返回原单,不重复上架也不删照片', async () => {
     const fx = fixtures()
     const { res: first } = await publish(baseEvent(), fx)
@@ -200,6 +261,124 @@ describe('发布幂等(requestId)', () => {
     expect(again.listingId).toBe(first.listingId)
     expect(fx.listings).toHaveLength(1)
     expect(deleted).toEqual([])
+  })
+
+  test('相同规范化内容的 requestId trim 重试返回原单', async () => {
+    const fx = fixtures()
+    const { res: first } = await publish(baseEvent(), fx)
+    const retry = Object.assign(baseEvent(), {
+      requestId: '  req-1  ',
+      brand: ' 格力 ',
+      title: `  ${baseEvent().title}  `,
+      desc: ` ${baseEvent().desc} `
+    })
+    const { res: again } = await publish(retry, fx)
+    expect(first.ok).toBe(true)
+    expect(again).toMatchObject({ ok: true, listingId: first.listingId, duplicated: true })
+    expect(fx.listings).toHaveLength(1)
+  })
+
+  test('同 requestId 不同 fingerprint 明确冲突,不返回旧商品成功', async () => {
+    const fx = fixtures()
+    const { res: first } = await publish(baseEvent(), fx)
+    const changed = Object.assign(baseEvent(), {
+      title: '格力1.5匹挂机 八成旧',
+      photos: [fid('m1', 'changed', 'req-1', 2)]
+    })
+    const { res: again, deleted } = await publish(changed, fx)
+    expect(first.ok).toBe(true)
+    expect(again).toMatchObject({ ok: false, conflict: true })
+    expect(again.msg).toContain('其他内容')
+    expect(deleted).toEqual([])
+    expect(fx.listings).toHaveLength(1)
+    expect(fx.listings[0].title).toBe(baseEvent().title)
+  })
+
+  test('相同 requestId 并发只落一条且两次都按同一指纹收敛', async () => {
+    const fx = fixtures()
+    const { results } = await publishConcurrent([baseEvent(), baseEvent()], fx)
+    expect(results.every(result => result.ok)).toBe(true)
+    expect(results.filter(result => result.duplicated)).toHaveLength(1)
+    expect(results[0].listingId).toBe(results[1].listingId)
+    expect(fx.listings).toHaveLength(1)
+  })
+
+  test('相同 key 并发不同 fingerprint 时一个成功、另一个冲突', async () => {
+    const fx = fixtures()
+    const changed = Object.assign(baseEvent(), {
+      priceYuan: 1300,
+      photos: [fid('m1', 'changed', 'req-1', 2)]
+    })
+    const { results } = await publishConcurrent([baseEvent(), changed], fx)
+    expect(results.filter(result => result.ok)).toHaveLength(1)
+    expect(results.filter(result => result.conflict)).toHaveLength(1)
+    expect(fx.listings).toHaveLength(1)
+  })
+
+  test('普通 add 失败后空读返回 unknown,不清理可能已被引用的照片', async () => {
+    global.__failNextAdd = true
+    const ev = baseEvent()
+    const { res, deleted } = await publish(ev, fixtures())
+    expect(res).toMatchObject({ ok: false, unknown: true })
+    expect(deleted).toEqual([])
+  })
+
+  test('add 已落库但响应丢失时重读根记录收敛成功,后续同指纹仍只有一条', async () => {
+    const fx = fixtures()
+    const ev = baseEvent()
+    global.__failAddAfterApply = true
+    const first = await publish(ev, fx)
+    expect(first.res).toMatchObject({ ok: true, duplicated: true })
+    expect(first.deleted).toEqual([])
+    expect(fx.listings).toHaveLength(1)
+
+    const again = await publish(ev, fx)
+    expect(again.res).toMatchObject({ ok: true, duplicated: true, listingId: first.res.listingId })
+    expect(fx.listings).toHaveLength(1)
+
+    const changed = Object.assign(ev, {
+      priceYuan: 1300,
+      photos: [fid('m1', 'changed-after-apply', 'req-1', 2)]
+    })
+    const conflictResult = await publish(changed, fx)
+    expect(conflictResult.res).toMatchObject({ ok: false, conflict: true })
+    expect(fx.listings).toHaveLength(1)
+  })
+
+  test('普通 add 失败后二次读故障返回 unknown,数据库故障不当作不存在', async () => {
+    let rootReads = 0
+    global.__failNextAdd = true
+    global.__failGet = (name, filter) => {
+      if (name !== 'listings' || !filter._id) return false
+      rootReads += 1
+      return rootReads >= 2
+    }
+    const { res, deleted } = await publish(baseEvent(), fixtures())
+    expect(res).toMatchObject({ ok: false, unknown: true })
+    expect(rootReads).toBe(2)
+    expect(deleted).toEqual([])
+  })
+
+  test('unknown 后用同一 requestId/指纹重试可以收敛为一次成功', async () => {
+    const fx = fixtures()
+    global.__failNextAdd = true
+    const first = await publish(baseEvent(), fx)
+    const second = await publish(baseEvent(), fx)
+    expect(first.res).toMatchObject({ ok: false, unknown: true })
+    expect(second.res.ok).toBe(true)
+    expect(fx.listings).toHaveLength(1)
+    expect(second.res.listingId).toBe(fx.listings[0]._id)
+  })
+
+  test.each([
+    ['旧 requestId 图片', fid('m1', 'old', 'other-request')],
+    ['路径穿越', 'cloud://env.appid/listings/m1/req-1/revision-1/../old.jpg'],
+    ['编码路径穿越', 'cloud://env.appid/listings/m1/req-1/revision-1/%2e%2e/old.jpg'],
+    ['伪造前缀', 'cloud://env.appid/else/listings/m1/req-1/revision-1/old.jpg']
+  ])('照片路径 %s -> 拒绝', async (_label, photo) => {
+    const { res } = await publish(Object.assign(baseEvent(), { photos: [photo] }), fixtures())
+    expect(res).toMatchObject({ ok: false })
+    expect(res.msg).toContain('照片校验')
   })
 
   test('不同卖家同 requestId:各自成单,互不冒领', async () => {
@@ -241,6 +420,8 @@ describe('成功路径', () => {
     expect(JSON.stringify(l)).not.toContain('张三丰')
     expect(l.cityName).toBe('青岛市')
     expect(l.cityKey).toBe('青岛')
+    expect(l.requestId).toBe('req-1')
+    expect(l.requestFingerprint).toMatch(/^[0-9a-f]{64}$/)
     expect(l.condition).toBe('used')
     expect(l.usedGrade).toBe('g9')
     expect(l.usedYears).toBe('y1_3')
