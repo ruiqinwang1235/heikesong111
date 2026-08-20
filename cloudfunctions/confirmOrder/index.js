@@ -8,6 +8,7 @@ const _ = db.command
 
 const { STATUS } = require('./biz')
 const textSafe = require('./textSafe')(cloud)
+const log = require('./logger')('confirmOrder')
 
 exports.main = async (event) => {
   const { OPENID } = cloud.getWXContext()
@@ -53,7 +54,7 @@ exports.main = async (event) => {
           })
         }
       }
-    } catch (e) { console.error('reject notify failed(不影响驳回)', orderId, e) }
+    } catch (e) { log.error('reject notify failed(不影响驳回)', { orderId, stage: 'reject_notify' }, e) }
     return { ok: true }
   }
 
@@ -78,12 +79,12 @@ exports.main = async (event) => {
         const upd = await db.collection('masters').where({ openid: order.masterOpenid })
           .update({ data: { 'stats.done': _.inc(1) } })
         // 师傅档案已不存在(注销等):记账落空但不重试,留日志可查(与 cron 同口径)
-        if (upd.stats.updated === 0) console.error('stats.done inc: master not found', orderId)
+        if (upd.stats.updated === 0) log.error('stats.done inc: master not found', { orderId, stage: 'done_stats', outcome: 'master_missing' })
       } catch (e) {
-        console.error('stats.done inc failed, cron will retry', orderId, e)
+        log.error('stats.done inc failed, cron will retry', { orderId, stage: 'done_stats' }, e)
         await db.collection('orders').where({ _id: orderId, statsCredited: true })
           .update({ data: { statsCredited: false } })
-          .catch(e2 => console.error('statsCredited rollback failed, needs manual reconcile', orderId, e2))
+          .catch(e2 => log.error('statsCredited rollback failed, needs manual reconcile', { orderId, stage: 'done_stats_rollback' }, e2))
       }
     }
   }

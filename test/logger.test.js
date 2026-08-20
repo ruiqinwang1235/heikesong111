@@ -6,6 +6,7 @@ const path = require('path')
 const makeLogger = require('../cloudfunctions/_shared/logger')
 
 const HMAC_ENV = 'LOG_PII_HMAC_KEY'
+const HARDENED_FUNCTIONS = ['applyMaster', 'cancelOrder', 'confirmOrder', 'finishOrder', 'submitReview']
 
 function capture(method, fn) {
   const lines = []
@@ -294,6 +295,55 @@ describe('采用守护:关键函数已迁移(验收)', () => {
   test('商品相关日志带 listingId 关联键(买空调频道同口径)', () => {
     for (const fn of ['publishListing', 'getListings', 'updateListing']) {
       expect(read(fn)).toMatch(/log\.(info|warn|error)\('[^']+',\s*\{[^}]*listingId/)
+    }
+  })
+})
+
+describe('历史裸 console 迁移(验收)', () => {
+  const read = (fn) => fs.readFileSync(path.join(__dirname, '..', 'cloudfunctions', fn, 'index.js'), 'utf8')
+
+  test.each(HARDENED_FUNCTIONS)('%s 使用稳定 fn logger 且无裸 console.*', (fn) => {
+    const source = read(fn)
+    expect(source).toContain(`const log = require('./logger')('${fn}')`)
+    expect(source).not.toMatch(/console\.(log|warn|error)\s*\(/)
+    expect(source).toMatch(/log\.(info|warn|error)\s*\(/)
+  })
+
+  test('五份对应 logger 对代表性错误和敏感嵌套上下文统一脱敏', () => {
+    const rawOpenid = 'oUpF8uMuAJO_M2pxb1Q9zNjWeS6o'
+    const rawPhone = '13800138000'
+    const rawAddress = '北京市朝阳区建国路88号'
+    const rawFileId = 'cloud://env-1/orders/oUpF8uMuAJO_M2pxb1Q9zNjWeS6o/photo.jpg'
+
+    for (const fn of HARDENED_FUNCTIONS) {
+      const makeLogger = require(path.join(__dirname, '..', 'cloudfunctions', fn, 'logger.js'))
+      const log = makeLogger(fn)
+      const [line] = capture('error', () => {
+        const error = new Error(`upstream failed phone=${rawPhone} file=${rawFileId}`)
+        error.openid = rawOpenid
+        error.details = { phone: rawPhone, address: rawAddress, fileID: rawFileId }
+        log.error('representative failure', {
+          orderId: 'order-1',
+          openid: rawOpenid,
+          details: { phone: rawPhone, address: rawAddress, fileID: rawFileId }
+        }, error)
+      })
+
+      expect(line).toMatchObject({ fn, level: 'error', orderId: 'order-1' })
+      expect(line.openid).toBe('[REDACTED:subject]')
+      expect(line.details).toEqual({
+        phone: '[REDACTED:phone]',
+        address: '[REDACTED:address]',
+        fileID: '[REDACTED:file]'
+      })
+      expect(line.err.openid).toBe('[REDACTED:subject]')
+      expect(line.err.details).toEqual({
+        phone: '[REDACTED:phone]',
+        address: '[REDACTED:address]',
+        fileID: '[REDACTED:file]'
+      })
+      const serialized = JSON.stringify(line)
+      for (const raw of [rawOpenid, rawPhone, rawAddress, rawFileId]) expect(serialized).not.toContain(raw)
     }
   })
 })

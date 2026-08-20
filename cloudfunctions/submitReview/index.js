@@ -7,6 +7,7 @@ const _ = db.command
 
 const textSafe = require('./textSafe')(cloud)
 const { STATUS } = require('./biz')
+const log = require('./logger')('submitReview')
 
 function bad(msg) { return { ok: false, msg } }
 
@@ -49,17 +50,18 @@ exports.main = async (event) => {
     const isDuplicate = (e && e.errCode === -502001) ||
       /duplicate|already exist/i.test((e && (e.errMsg || e.message)) || '')
     if (!isDuplicate) {
-      console.error('review add failed (non-duplicate), user can retry', orderId, e)
+      log.error('review add failed (non-duplicate), user can retry', { orderId, stage: 'review_write' }, e)
       return bad('评价提交失败,请稍后重试')
     }
     // 评价文档已存在(并发/上次标记未翻成功):自愈补翻标记后拒绝重复
-    await db.collection('orders').doc(orderId).update({ data: { reviewed: true } }).catch(e => console.error('self-heal reviewed flag failed', orderId, e))
+    await db.collection('orders').doc(orderId).update({ data: { reviewed: true } })
+      .catch(e => log.error('self-heal reviewed flag failed', { orderId, stage: 'reviewed_flag_self_heal' }, e))
     return bad('该订单已评价过')
   }
 
   // 标记失败可下次自愈(上面的 catch 分支),不阻断
   await db.collection('orders').doc(orderId).update({ data: { reviewed: true } })
-    .catch(e => console.error('set reviewed failed, will self-heal on retry', e))
+    .catch(e => log.error('set reviewed failed, will self-heal on retry', { orderId, stage: 'reviewed_flag' }, e))
 
   // 评价统计"先原子认领再累计":认领 updated===0 说明已被 cron 补账路径记走;
   // 累计抛错回滚认领,cron 下一轮按 statsApplied:false 的评价文档补记,不再永久漏计
@@ -70,12 +72,12 @@ exports.main = async (event) => {
       const upd = await db.collection('masters').where({ openid: order.masterOpenid }).update({
         data: { 'stats.reviewCount': _.inc(1), 'stats.totalStars': _.inc(s) }
       })
-      if (upd.stats.updated === 0) console.error('review stats inc: master not found', orderId)
+      if (upd.stats.updated === 0) log.error('review stats inc: master not found', { orderId, stage: 'review_stats', outcome: 'master_missing' })
     } catch (e) {
-      console.error('review stats inc failed, cron will retry', orderId, e)
+      log.error('review stats inc failed, cron will retry', { orderId, stage: 'review_stats' }, e)
       await db.collection('reviews').where({ _id: orderId, statsApplied: true })
         .update({ data: { statsApplied: false } })
-        .catch(e2 => console.error('statsApplied rollback failed, needs manual reconcile', orderId, e2))
+        .catch(e2 => log.error('statsApplied rollback failed, needs manual reconcile', { orderId, stage: 'review_stats_rollback' }, e2))
     }
   }
 

@@ -7,6 +7,7 @@ const { CATEGORY_KEYS, QUAL_TYPE, normalizeCity } = require('./biz')
 const textSafe = require('./textSafe')(cloud)
 const verifyImages = require('./mediaFile')(cloud)
 const deleteFilesStrict = require('./storage')(cloud)
+const log = require('./logger')('applyMaster')
 
 function bad(msg) { return { ok: false, msg } }
 
@@ -22,7 +23,7 @@ async function updateAvatar(event, OPENID) {
   // 魔数/大小校验不通过即删文件拒绝( 同口径,避免孤儿堆积)
   const imgErr = await verifyImages([avatarPhoto])
   if (imgErr) {
-    await cloud.deleteFile({ fileList: [avatarPhoto] }).catch(e => console.error('clean rejected avatar failed', e))
+    await cloud.deleteFile({ fileList: [avatarPhoto] }).catch(e => log.error('clean rejected avatar failed', { stage: 'avatar_cleanup' }, e))
     return bad(imgErr)
   }
 
@@ -31,10 +32,10 @@ async function updateAvatar(event, OPENID) {
   await db.collection('masters').doc(master._id).update({ data: { avatarPhoto } })
   // 作废旧头像的未完成检测,避免旧回调把结果打到新头像上( 同口径)
   await db.collection('media_checks').where({ targetId: master._id, type: 'masterAvatar', status: 'pending' })
-    .update({ data: { status: 'superseded' } }).catch(e => console.error('supersede avatar checks failed', e))
+    .update({ data: { status: 'superseded' } }).catch(e => log.error('supersede avatar checks failed', { stage: 'avatar_checks' }, e))
   if (old && old !== avatarPhoto) {
     // 删失败仅留日志:24h 内更换的旧文件由 upload_logs 孤儿清理兜底(scene avatar)
-    try { await deleteFilesStrict([old]) } catch (e) { console.error('clean old avatar failed', master._id, e) }
+    try { await deleteFilesStrict([old]) } catch (e) { log.error('clean old avatar failed', { stage: 'avatar_cleanup' }, e) }
   }
 
   // 异步送检(scene 1=资料),违规由 mediaCheckCallback 摘除并删文件
@@ -53,7 +54,7 @@ async function updateAvatar(event, OPENID) {
         })
       }
     }
-  } catch (e) { console.error('avatar mediaCheckAsync submit failed', e) }
+  } catch (e) { log.error('avatar mediaCheckAsync submit failed', { stage: 'avatar_media_check' }, e) }
 
   return { ok: true, avatarUrl }
 }
@@ -103,7 +104,7 @@ exports.main = async (event) => {
   }
   // 照片归属已验证为本人所有;此后再拒绝就删掉本次上传,避免孤儿文件堆积
   async function badAndClean(msg) {
-    await cloud.deleteFile({ fileList: qualPhotos }).catch(e => console.error('clean qualPhotos failed', e))
+    await cloud.deleteFile({ fileList: qualPhotos }).catch(e => log.error('clean qualPhotos failed', { stage: 'qualification_cleanup' }, e))
     return bad(msg)
   }
   // 真实类型与大小校验:扩展名可伪造,按文件魔数核验
@@ -145,7 +146,7 @@ exports.main = async (event) => {
 
     // 作废未完成的旧检测,避免旧回调把旧图结果打到新资料上
     await db.collection('media_checks').where({ targetId: existing._id, status: 'pending' })
-      .update({ data: { status: 'superseded' } }).catch(e => console.error('supersede media_checks failed', e))
+      .update({ data: { status: 'superseded' } }).catch(e => log.error('supersede media_checks failed', { stage: 'qualification_checks' }, e))
 
     // 被驳回后重新申请:保留会员/统计字段,覆盖资料
     delete data.memberExpireAt
@@ -159,9 +160,9 @@ exports.main = async (event) => {
       try {
         await deleteFilesStrict(toClean)
         await db.collection('masters').doc(existing._id).update({ data: { orphanQualPhotos: [] } })
-          .catch(e => console.error('clear orphanQualPhotos failed(文件已删,重试按"不存在=成功"收敛)', existing._id, e))
+          .catch(e => log.error('clear orphanQualPhotos failed(文件已删,重试按"不存在=成功"收敛)', { stage: 'qualification_cleanup' }, e))
       } catch (e) {
-        console.error('clean old qualPhotos failed, kept in orphanQualPhotos', existing._id, e)
+        log.error('clean old qualPhotos failed, kept in orphanQualPhotos', { stage: 'qualification_cleanup' }, e)
       }
     }
   } else {
@@ -185,7 +186,7 @@ exports.main = async (event) => {
         })
       }
     }
-  } catch (e) { console.error('mediaCheckAsync submit failed', e) }
+  } catch (e) { log.error('mediaCheckAsync submit failed', { stage: 'qualification_media_check' }, e) }
 
   return { ok: true }
 }

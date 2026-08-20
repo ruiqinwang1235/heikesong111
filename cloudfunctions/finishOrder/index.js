@@ -6,6 +6,7 @@ cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV })
 const db = cloud.database()
 
 const { STATUS } = require('./biz')
+const log = require('./logger')('finishOrder')
 
 exports.main = async (event) => {
   const { OPENID } = cloud.getWXContext()
@@ -51,7 +52,7 @@ exports.main = async (event) => {
         }
       })
     }
-  } catch (e) { console.error('finish notify failed(不影响完成)', orderId, e) }
+  } catch (e) { log.error('finish notify failed(不影响完成)', { orderId, stage: 'finish_notify' }, e) }
 
   return { ok: true }
 }

@@ -5,6 +5,7 @@ const db = cloud.database()
 
 const { STATUS } = require('./biz')
 const textSafe = require('./textSafe')(cloud)
+const log = require('./logger')('cancelOrder')
 
 function bad(msg) { return { ok: false, msg } }
 
@@ -53,7 +54,7 @@ exports.main = async (event) => {
   if (!isOwner && order.status === STATUS.ACCEPTED) {
     await db.collection('masters').where({ openid: OPENID })
       .update({ data: { 'stats.cancelled': db.command.inc(1) } })
-      .catch(e => console.error('stats.cancelled inc failed', e))
+      .catch(e => log.error('stats.cancelled inc failed', { orderId, stage: 'cancelled_stats' }, e))
   }
   return { ok: true }
 }
