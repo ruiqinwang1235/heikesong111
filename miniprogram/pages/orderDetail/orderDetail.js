@@ -12,6 +12,10 @@ function clip(text, max) {
   return t.slice(0, max)
 }
 
+function newComplaintRequestId() {
+  return 'co_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10)
+}
+
 Page({
   data: {
     orderId: '',
@@ -27,7 +31,11 @@ Page({
     memberValid: true, // 围观师傅会员状态:过期时禁用抢单;user/master 视角恒 true
     servicePhone: config.SERVICE_PHONE,
     acting: false,
-    loadError: false
+    loadError: false,
+    // 云函数响应超时时保留同一草稿与 requestId;用户重新打开弹窗并提交同一
+    // 内容时安全重试,换了内容才生成新的业务键。
+    complaintRequestId: '',
+    complaintDraft: ''
   },
 
   onLoad(options) { this.setData({ orderId: options.id }) },
@@ -213,8 +221,13 @@ Page({
       placeholderText: '请描述遇到的问题,平台会尽快处理',
       success: async r => {
         if (!r.confirm) return
+        const content = clip(r.content, COMPLAIN_MAX)
+        const requestId = this.data.complaintRequestId && this.data.complaintDraft === content
+          ? this.data.complaintRequestId : newComplaintRequestId()
+        this.setData({ complaintRequestId: requestId, complaintDraft: content })
         try {
-          await callFn('complain', { orderId: this.data.orderId, content: clip(r.content, COMPLAIN_MAX) })
+          await callFn('complain', { orderId: this.data.orderId, content, requestId })
+          this.setData({ complaintRequestId: '', complaintDraft: '' })
           wx.showToast({ title: '已提交,平台会尽快联系您', icon: 'none' })
         } catch (e) { /* 已提示 */ }
       }

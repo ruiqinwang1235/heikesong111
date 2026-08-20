@@ -3,7 +3,13 @@
 // - where 支持浅层等值 + in/neq/gt/lt 命令
 // - add 强制 _id 唯一(幂等写入模式依赖这一点,与真库行为一致)
 // - update 支持 inc 命令与 'stats.done' 式点号路径
-function fakeDb(fixtures) {
+function fakeDb(fixtures, state) {
+  // 事务测试需要一个很小的乐观提交模型:每个事务拿到独立快照,提交时只有
+  // 在快照创建后没有别的写入才可以整体替换。真云库会用自己的冲突检测与
+  // 锁实现同样的原子边界,这里不试图复刻其内部调度,只验证业务不会依赖
+  // "先写 A 再补偿 B" 的窗口。
+  const dbState = state || { revision: 0 }
+
   const cmd = {
     in: (v) => ({ __cmd: 'in', v }),
     neq: (v) => ({ __cmd: 'neq', v }),
@@ -40,18 +46,93 @@ function fakeDb(fixtures) {
       else setPath(row, k, v)
     }
   }
+
+  const replaceFixtures = (snapshot) => {
+    const names = new Set([...Object.keys(fixtures), ...Object.keys(snapshot)])
+    for (const name of names) {
+      const target = fixtures[name] || (fixtures[name] = [])
+      const next = snapshot[name] || []
+      target.splice(0, target.length, ...structuredClone(next))
+    }
+  }
+
+  const commitFailure = () => {
+    if (!global.__failCommit) return false
+    if (typeof global.__failCommit === 'function') return !!global.__failCommit()
+    global.__failCommit = false
+    return true
+  }
+
+  const commitAfterApplyFailure = () => {
+    if (!global.__failCommitAfterApply) return false
+    if (typeof global.__failCommitAfterApply === 'function') return !!global.__failCommitAfterApply()
+    global.__failCommitAfterApply = false
+    return true
+  }
+
   return {
     command: cmd,
     serverDate: () => new Date(),
     Geo: { Point: (lng, lat) => ({ type: 'Point', coordinates: [lng, lat] }) },
+    async startTransaction() {
+      const snapshot = structuredClone(fixtures)
+      const baseRevision = dbState.revision
+      // 事务内写入自己的快照版本;只有 commit 才触碰根数据库版本。
+      const transactionDb = fakeDb(snapshot, { revision: 0 })
+      let settled = false
+      return {
+        command: transactionDb.command,
+        serverDate: transactionDb.serverDate,
+        collection: transactionDb.collection,
+        async commit() {
+          if (settled) throw new Error('transaction already settled')
+          if (commitFailure()) {
+            settled = true
+            throw new Error('transaction commit failed (injected)')
+          }
+          if (dbState.revision !== baseRevision) {
+            settled = true
+            throw new Error('transaction conflict')
+          }
+          replaceFixtures(snapshot)
+          dbState.revision++
+          settled = true
+          if (commitAfterApplyFailure()) throw new Error('transaction committed but response failed (injected)')
+          return {}
+        },
+        async rollback() {
+          settled = true
+          return {}
+        }
+      }
+    },
     collection(name) {
       const rows = fixtures[name] || (fixtures[name] = [])
-      const query = (filter) => ({
-        orderBy: () => query(filter),
-        skip: () => query(filter),
-        limit: () => query(filter),
+      const query = (filter, opts = {}) => ({
+        orderBy: (field, direction = 'asc') => query(filter, Object.assign({}, opts, { order: { field, direction } })),
+        skip: (count = 0) => query(filter, Object.assign({}, opts, { skip: count })),
+        limit: (count = rows.length) => query(filter, Object.assign({}, opts, { limit: count })),
         // 读取返回深拷贝:真库的查询结果是快照,不随后续 update 变化(structuredClone 保留 Date)
-        async get() { return { data: structuredClone(rows.filter(r => matches(r, filter))) } },
+        async get() {
+          // 读故障注入:用于验证“文档不存在”和数据库/权限故障不会混淆。
+          if (global.__failGet && global.__failGet(name, filter)) {
+            throw new Error('db read failed (injected)')
+          }
+          let data = rows.filter(r => matches(r, filter))
+          if (opts.order) {
+            const { field, direction } = opts.order
+            data = data.slice().sort((a, b) => {
+              const av = a[field]; const bv = b[field]
+              const left = av instanceof Date ? av.getTime() : av
+              const right = bv instanceof Date ? bv.getTime() : bv
+              if (left === right) return 0
+              return (left < right ? -1 : 1) * (direction === 'desc' ? -1 : 1)
+            })
+          }
+          if (opts.skip) data = data.slice(opts.skip)
+          if (opts.limit !== undefined) data = data.slice(0, opts.limit)
+          return { data: structuredClone(data) }
+        },
         async count() { return { total: rows.filter(r => matches(r, filter)).length } },
         async update({ data }) {
           // 故障注入:global.__failUpdate = (集合名, where条件) => bool,命中则抛数据库异常
@@ -60,6 +141,7 @@ function fakeDb(fixtures) {
           }
           const hit = rows.filter(r => matches(r, filter))
           hit.forEach(r => applyUpdate(r, data))
+          if (hit.length) dbState.revision++
           return { stats: { updated: hit.length } }
         },
         async remove() {
@@ -69,19 +151,23 @@ function fakeDb(fixtures) {
           }
           const hit = rows.filter(r => matches(r, filter))
           for (const r of hit) rows.splice(rows.indexOf(r), 1)
+          if (hit.length) dbState.revision++
           return { stats: { removed: hit.length } }
         }
       })
       return {
         // 允许不带 where 直接 orderBy/limit/get(admin health、allMasters 等用)
-        orderBy: () => query({}),
-        limit: () => query({}),
-        skip: () => query({}),
+        orderBy: (field, direction) => query({}).orderBy(field, direction),
+        limit: (count) => query({}).limit(count),
+        skip: (count) => query({}).skip(count),
         get: () => query({}).get(),
         count: () => query({}).count(),
         doc(id) {
           return {
             async get() {
+              if (global.__failGet && global.__failGet(name, { _id: id })) {
+                throw new Error('db read failed (injected)')
+              }
               const row = rows.find(r => r._id === id)
               if (!row) throw new Error('document not found')
               return { data: structuredClone(row) }
@@ -93,12 +179,14 @@ function fakeDb(fixtures) {
               }
               const row = rows.find(r => r._id === id)
               if (row) applyUpdate(row, data)
+              if (row) dbState.revision++
               return { stats: { updated: row ? 1 : 0 } }
             },
             async set({ data }) {
               const i = rows.findIndex(r => r._id === id)
               const doc = Object.assign({ _id: id }, data)
               if (i >= 0) rows[i] = doc; else rows.push(doc)
+              dbState.revision++
               return { stats: { updated: i >= 0 ? 1 : 0 } }
             },
             async remove() {
@@ -108,6 +196,7 @@ function fakeDb(fixtures) {
               }
               const i = rows.findIndex(r => r._id === id)
               if (i >= 0) rows.splice(i, 1)
+              if (i >= 0) dbState.revision++
               return { stats: { removed: i >= 0 ? 1 : 0 } }
             }
           }
@@ -123,6 +212,7 @@ function fakeDb(fixtures) {
             throw new Error('duplicate _id: ' + data._id) // 与真库一致:_id 冲突写入失败
           }
           rows.push(data)
+          dbState.revision++
           return { _id: data._id || 'auto-' + rows.length }
         }
       }

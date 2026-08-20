@@ -19,6 +19,22 @@ async function complain(fx, event, openid = 'u1', { msgSecCheck } = {}) {
   }
 }
 
+async function complainConcurrent(fx, event, openid = 'u1') {
+  jest.resetModules()
+  global.__mockDb = fakeDb(fx)
+  global.__mockCtx = { OPENID: openid }
+  const cloudStub = require('wx-server-sdk')
+  cloudStub.openapi = { security: { msgSecCheck: async () => ({}) } }
+  const { main } = require('../cloudfunctions/complain/index')
+  try {
+    return await Promise.all([main(event), main(event)])
+  } finally {
+    delete cloudStub.openapi
+    delete global.__mockDb
+    delete global.__mockCtx
+  }
+}
+
 const err87014 = () => Object.assign(new Error('risky content'), { errCode: 87014 })
 
 const BASE = () => ({
@@ -31,10 +47,11 @@ describe('complain', () => {
     const fx = BASE()
     const r = await complain(fx, { orderId: 'o1', content: '师傅迟到两小时未沟通' })
     expect(r.ok).toBe(true)
+    expect(r.legacy).toBe(true)
     expect(fx.complaints).toHaveLength(1)
     expect(fx.complaints[0]).toMatchObject({ orderId: 'o1', status: 'open', fromRole: 'user' })
-    // 冻结标记先于投诉记录落库:cron 自动确认的原子条件靠它拦并发
-    expect(fx.orders[0].disputeHold).toBe(true)
+      // 投诉记录与冻结标记在同一事务提交,不存在应用层先后窗口
+      expect(fx.orders[0].disputeHold).toBe(true)
   })
 
   test('被拒绝的投诉(围观者/重复/限频)不打冻结标记', async () => {
@@ -202,11 +219,178 @@ describe('订单投诉并发收口', () => {
       const r = await complain(fx, { orderId: 'o1', content: '正常投诉但数据库抖动' })
       expect(r.ok).toBe(false)
       expect(r.msg).toContain('稍后重试')
-      expect(fx.orders[0].disputeHold).toBe(false)
+      expect(fx.orders[0]).not.toHaveProperty('disputeHold')
       expect(fx.complaints).toHaveLength(0)
     } finally {
       errSpy.mockRestore()
       delete global.__failNextAdd
     }
+  })
+
+  test('同 requestId 重试:返回幂等成功,投诉与冻结仍各一条', async () => {
+    const fx = BASE()
+    const event = { orderId: 'o1', requestId: 'complaint-1', content: '师傅迟到两小时未沟通' }
+    const first = await complain(fx, event)
+    const second = await complain(fx, event)
+    expect(first.ok).toBe(true)
+    expect(second).toMatchObject({ ok: true, idempotent: true })
+    expect(fx.complaints).toHaveLength(1)
+    expect(fx.orders[0].disputeHold).toBe(true)
+  })
+
+  test('同 requestId 不同内容:拒绝复用业务键,不新增投诉', async () => {
+    const fx = BASE()
+    await complain(fx, { orderId: 'o1', requestId: 'complaint-2', content: '师傅迟到两小时未沟通' })
+    const r = await complain(fx, { orderId: 'o1', requestId: 'complaint-2', content: '费用说明与实际不一致' })
+    expect(r.ok).toBe(false)
+    expect(r.msg).toContain('其他投诉')
+    expect(fx.complaints).toHaveLength(1)
+  })
+
+  test('相同 requestId 并发:两个调用都幂等成功,只有一条投诉与冻结', async () => {
+    const fx = BASE()
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const results = await complainConcurrent(fx, {
+      orderId: 'o1', requestId: 'parallel-complaint', content: '并发请求只应建立一条工单'
+    })
+    errSpy.mockRestore()
+    expect(results.every(r => r.ok)).toBe(true)
+    expect(results.filter(r => r.idempotent)).toHaveLength(1)
+    expect(fx.complaints).toHaveLength(1)
+    expect(fx.orders[0].disputeHold).toBe(true)
+  })
+
+  test('关闭后同文案使用新 requestId:创建新的投诉,不误判旧键', async () => {
+    const fx = BASE()
+    const event = { orderId: 'o1', content: '同一问题再次发生了' }
+    await complain(fx, Object.assign({ requestId: 'first' }, event))
+    fx.complaints[0].status = 'closed'
+    fx.orders[0].disputeHold = false
+    const r = await complain(fx, Object.assign({ requestId: 'second' }, event))
+    expect(r.ok).toBe(true)
+    expect(fx.complaints).toHaveLength(2)
+    expect(fx.complaints[1].requestId).toBe('second')
+    expect(fx.orders[0].disputeHold).toBe(true)
+  })
+
+  test('旧客户端无 requestId:关闭后同文案也生成新的 legacy 投诉', async () => {
+    const fx = BASE()
+    const event = { orderId: 'o1', content: '同一问题再次发生了' }
+    const first = await complain(fx, event)
+    fx.complaints[0].status = 'closed'
+    fx.orders[0].disputeHold = false
+    const second = await complain(fx, event)
+    expect(first).toMatchObject({ ok: true, legacy: true })
+    expect(second).toMatchObject({ ok: true, legacy: true })
+    expect(first.complaintId).not.toBe(second.complaintId)
+    expect(fx.complaints).toHaveLength(2)
+    expect(fx.complaints[1].requestId).toMatch(/^legacy:[0-9a-f]{32}$/)
+    expect(fx.orders[0].disputeHold).toBe(true)
+  })
+
+  test('已有投诉的幂等重试不调用内容安全、不消耗限频', async () => {
+    const fx = BASE()
+    const event = { orderId: 'o1', requestId: 'retry-without-check', content: '原投诉内容已提交' }
+    await complain(fx, event)
+    fx.complaints.push(...[1, 2, 3].map(i => ({
+      _id: 'recent-' + i, orderId: 'other-' + i, status: 'open', fromOpenid: 'u1', createdAt: new Date()
+    })))
+    const r = await complain(fx, event, 'u1', { msgSecCheck: async () => { throw err87014() } })
+    expect(r).toMatchObject({ ok: true, idempotent: true })
+    expect(fx.complaints).toHaveLength(4)
+  })
+
+  test('content/requestId 非字符串:显式拒绝,不触发数据库写入', async () => {
+    const fx = BASE()
+    expect((await complain(fx, { orderId: 'o1', content: 123 })).ok).toBe(false)
+    expect((await complain(fx, { orderId: 'o1', content: '正常内容', requestId: 123 })).ok).toBe(false)
+    expect((await complain(fx, { orderId: 'o1', content: '正常内容', requestId: null })).ok).toBe(false)
+    expect((await complain(fx, { orderId: 'o1', content: '正常内容', requestId: '' })).ok).toBe(false)
+    expect(fx.complaints).toHaveLength(0)
+    expect(fx.orders[0]).not.toHaveProperty('disputeHold')
+  })
+
+  test('确定性投诉键读取遇到数据库故障:不当作文档不存在继续写', async () => {
+    const fx = BASE()
+    global.__failGet = (collection, filter) => collection === 'complaints' && filter._id
+    try {
+      await expect(complain(fx, {
+        orderId: 'o1', requestId: 'read-fail', content: '读取投诉键时数据库抖动'
+      })).rejects.toThrow('db read failed')
+      expect(fx.complaints).toHaveLength(0)
+      expect(fx.orders[0]).not.toHaveProperty('disputeHold')
+    } finally {
+      delete global.__failGet
+    }
+  })
+
+  describe('事务故障注入:投诉与冻结不留单边状态', () => {
+    let errSpy
+    beforeEach(() => { errSpy = jest.spyOn(console, 'error').mockImplementation(() => {}) })
+    afterEach(() => {
+      delete global.__failNextAdd
+      delete global.__failUpdate
+      delete global.__failCommit
+      errSpy.mockRestore()
+    })
+
+    test('冻结写失败:投诉不落库,同 requestId 重试成功', async () => {
+      const fx = BASE()
+      global.__failUpdate = (col, filter) => col === 'orders' && filter._id === 'o1'
+      const event = { orderId: 'o1', requestId: 'hold-fail', content: '数据库抖动时提交投诉' }
+      const first = await complain(fx, event)
+      expect(first.ok).toBe(false)
+      expect(fx.complaints).toHaveLength(0)
+      expect(fx.orders[0]).not.toHaveProperty('disputeHold')
+      delete global.__failUpdate
+      const second = await complain(fx, event)
+      expect(second.ok).toBe(true)
+      expect(fx.complaints).toHaveLength(1)
+      expect(fx.orders[0].disputeHold).toBe(true)
+    })
+
+    test('事务提交失败:投诉和冻结都不落库,重试成功', async () => {
+      const fx = BASE()
+      global.__failCommit = true
+      const event = { orderId: 'o1', requestId: 'commit-fail', content: '提交阶段发生超时故障' }
+      const first = await complain(fx, event)
+      expect(first.ok).toBe(false)
+      expect(fx.complaints).toHaveLength(0)
+      expect(fx.orders[0]).not.toHaveProperty('disputeHold')
+      const second = await complain(fx, event)
+      expect(second.ok).toBe(true)
+      expect(fx.complaints).toHaveLength(1)
+      expect(fx.orders[0].disputeHold).toBe(true)
+    })
+
+    test('商品举报写入失败:不留工单,同 requestId 可重试', async () => {
+      const fx = {
+        listings: [{ _id: 'l1', listingNo: 'GD1', title: '格力挂机', sellerOpenid: 'm1' }],
+        orders: [], complaints: []
+      }
+      const event = { listingId: 'l1', requestId: 'listing-add-fail', content: '商品图片与描述不一致' }
+      global.__failNextAdd = true
+      const first = await complain(fx, event, 'buyer1')
+      expect(first.ok).toBe(false)
+      expect(fx.complaints).toHaveLength(0)
+      const second = await complain(fx, event, 'buyer1')
+      expect(second.ok).toBe(true)
+      expect(fx.complaints).toHaveLength(1)
+    })
+
+    test('商品举报提交失败:不留工单,同 requestId 可重试', async () => {
+      const fx = {
+        listings: [{ _id: 'l1', listingNo: 'GD1', title: '格力挂机', sellerOpenid: 'm1' }],
+        orders: [], complaints: []
+      }
+      const event = { listingId: 'l1', requestId: 'listing-commit-fail', content: '商品图片与描述不一致' }
+      global.__failCommit = true
+      const first = await complain(fx, event, 'buyer1')
+      expect(first.ok).toBe(false)
+      expect(fx.complaints).toHaveLength(0)
+      const second = await complain(fx, event, 'buyer1')
+      expect(second.ok).toBe(true)
+      expect(fx.complaints).toHaveLength(1)
+    })
   })
 })

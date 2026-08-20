@@ -6,20 +6,35 @@ const NOW = new Date('2026-08-01T12:00:00Z').getTime()
 const hoursAgo = (h) => new Date(NOW - h * 3600 * 1000)
 const daysAgo = (d) => new Date(NOW - d * 24 * 3600 * 1000)
 
-async function runCron(fx) {
+async function runCron(fx, context = {}) {
   jest.resetModules()
   global.__mockDb = fakeDb(fx)
+  global.__mockCtx = context
   global.__deletedFiles = []
   const { main } = require('../cloudfunctions/cronTimeout/index')
   const res = await main()
   const deleted = global.__deletedFiles
   delete global.__mockDb
+  delete global.__mockCtx
   delete global.__deletedFiles
   return { res, deleted }
 }
 
 beforeAll(() => { jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate'] }) })
 afterAll(() => { jest.useRealTimers() })
+
+describe('timer 来源约束', () => {
+  test('带用户 OPENID 的客户端调用立即拒绝,不产生任何业务写入', async () => {
+    const fx = {
+      orders: [{ _id: 'o1', status: 'published', publishedAt: hoursAgo(49) }],
+      complaints: []
+    }
+    const { res } = await runCron(fx, { OPENID: 'user-1' })
+    expect(res).toMatchObject({ ok: false, sourceRejected: true })
+    expect(fx.orders[0].status).toBe('published')
+    expect(fx).not.toHaveProperty('cron_logs')
+  })
+})
 
 describe('窗口1:48小时无人接单自动关闭', () => {
   test('49h 的 published 关掉,47h 的保留', async () => {
@@ -170,6 +185,71 @@ describe('窗口2:未结投诉冻结自动确认', () => {
     expect(third.res.autoConfirmed).toBe(1)
     expect(fx.orders[0].status).toBe('completed')
     expect(fx.masters[0].stats.done).toBe(6)
+  })
+})
+
+describe('投诉冻结补偿游标与读故障', () => {
+  test('held 头部超过100条也不饿死后页:自动确认游标越过并处理尾部', async () => {
+    const heldCount = 120
+    const total = heldCount + 1
+    const fx = {
+      orders: Array.from({ length: total }, (_, i) => ({
+        _id: 'o' + String(i).padStart(3, '0'),
+        status: 'pending_confirm', finishedAt: hoursAgo(73),
+        disputeHold: i < heldCount, masterOpenid: 'm-1'
+      })),
+      complaints: Array.from({ length: heldCount }, (_, i) => ({
+        _id: 'c' + String(i).padStart(3, '0'),
+        orderId: 'o' + String(i).padStart(3, '0'), status: 'open'
+      })),
+      masters: [{ _id: 'm-1', openid: 'm-1', stats: { done: 0 } }]
+    }
+
+    const first = await runCron(fx)
+    expect(first.res.disputeHoldCursors.autoConfirm).toBe('o099')
+    expect(fx.orders[total - 1].status).toBe('pending_confirm')
+
+    const second = await runCron(fx)
+    expect(second.res.autoConfirmed).toBe(1)
+    expect(fx.orders[total - 1].status).toBe('completed')
+    expect(fx.orders[total - 1].statsCredited).toBe(true)
+    expect(fx.orders.slice(0, heldCount).every(o => o.status === 'pending_confirm')).toBe(true)
+  })
+
+  test('超过100条候选不会永久饿死后页:下一轮沿持久游标继续', async () => {
+    const total = 150
+    const fx = {
+      orders: Array.from({ length: total }, (_, i) => ({
+        _id: 'o' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: false
+      })),
+      complaints: Array.from({ length: total }, (_, i) => ({
+        _id: 'c' + String(i).padStart(3, '0'),
+        orderId: 'o' + String(i).padStart(3, '0'), status: 'open'
+      }))
+    }
+
+    const first = await runCron(fx)
+    expect(first.res.disputeHoldCursors.open).toBe('c099')
+    expect(fx.orders.slice(0, 100).every(o => o.disputeHold === true)).toBe(true)
+    expect(fx.orders.slice(100).some(o => o.disputeHold !== true)).toBe(true)
+
+    const second = await runCron(fx)
+    expect(second.res.disputeHoldCursors.open).toBeNull()
+    expect(fx.orders.every(o => o.disputeHold === true)).toBe(true)
+  })
+
+  test('补偿读取故障不被当成订单不存在:记录失败并留给后续重试', async () => {
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: true }],
+      complaints: []
+    }
+    global.__failGet = (collection, filter) => collection === 'orders' && filter._id === 'o1'
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const { res } = await runCron(fx)
+    errSpy.mockRestore()
+    delete global.__failGet
+    expect(res.disputeHoldRepairFailed).toBeGreaterThan(0)
+    expect(fx.orders[0].disputeHold).toBe(true)
   })
 })
 

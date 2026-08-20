@@ -9,16 +9,165 @@ const deleteFilesStrict = require('./storage')(cloud)
 const applyMediaRisk = require('./mediaApply')(cloud)
 const log = require('./logger')('cronTimeout')
 
+async function startDbTransaction() {
+  if (typeof db.startTransaction !== 'function') throw new Error('database transaction unavailable')
+  const tx = await db.startTransaction()
+  if (!tx || typeof tx.collection !== 'function' || typeof tx.commit !== 'function' || typeof tx.rollback !== 'function') {
+    throw new Error('database transaction API incomplete')
+  }
+  return tx
+}
+
+async function rollbackQuietly(tx, fields) {
+  if (!tx) return
+  try { await tx.rollback() } catch (e) { log.error('dispute hold rollback failed', fields || {}, e) }
+}
+
+const DISPUTE_HOLD_PAGE_SIZE = 100
+
+async function readDisputeHoldCursors() {
+  // 游标读失败不能静默回到头部,否则固定头部数据会让后续记录永久饥饿;
+  // 让调用方记录本轮失败并在下轮重试读取上一次已持久化的游标。
+  const rows = (await db.collection('cron_logs').orderBy('startedAt', 'desc').limit(100).get()).data
+  const latest = rows.filter(row => row.disputeHoldCursorReadFailed !== true).reduce((best, row) => {
+    if (!best) return row
+    const bestAt = new Date(best.startedAt || 0).getTime()
+    const rowAt = new Date(row.startedAt || 0).getTime()
+    return rowAt >= bestAt ? row : best
+  }, null)
+  const saved = latest && latest.disputeHoldCursors
+  return {
+    held: saved && saved.held ? saved.held : null,
+    open: saved && saved.open ? saved.open : null,
+    autoConfirm: saved && saved.autoConfirm ? saved.autoConfirm : null
+  }
+}
+
+async function readCursorPage(collectionName, filter, cursor) {
+  const page = async (withCursor) => {
+    let query = db.collection(collectionName)
+    if (withCursor) query = query.where({ _id: _.gt(cursor) })
+    const raw = (await query.orderBy('_id', 'asc').limit(DISPUTE_HOLD_PAGE_SIZE).get()).data
+    const data = raw.filter(row => Object.entries(filter).every(([key, value]) => row[key] === value))
+    return { raw, data }
+  }
+  let pageData = await page(!!cursor)
+  // 到达尾部后回到头部,而不是停在一个永久空页;每个周期最多处理一页,
+  // 但游标会在有限步内轮转全部 key,不会被头部的 open/held 记录饿死。
+  if (cursor && pageData.raw.length === 0) pageData = await page(false)
+  const next = pageData.raw.length === DISPUTE_HOLD_PAGE_SIZE
+    ? pageData.raw[pageData.raw.length - 1]._id : null
+  return { data: pageData.data, next }
+}
+
+async function getOptionalDoc(collection, id) {
+  // 空数组才代表不存在;权限、网络、索引等其他数据库错误保持抛出,
+  // 由 reconcileOneDisputeHold 记录并让游标在后续周期重试。
+  const result = await collection.where({ _id: id }).limit(1).get()
+  return result.data[0] || null
+}
+
+// 投诉与冻结是跨集合不变量:有 open 订单投诉 => hold=true;没有 open 投诉
+// => hold 最终应为 false。每个候选订单用事务重新读取并修复,避免 count 之后
+// 直接 update 把并发新投诉刚建立的冻结清掉。clearOrphans=false 的前置扫描
+// 只补 open 投诉缺失的 hold,把 pending_confirm 的残留冻结留给本轮旧逻辑清除,
+// 从而保持“清除后下一轮再自动确认”的安全间隔。
+async function reconcileOneDisputeHold(orderId, clearOrphans) {
+  let tx
+  let committed = false
+  try {
+    tx = await startDbTransaction()
+    const order = await getOptionalDoc(tx.collection('orders'), orderId)
+    if (!order) {
+      await rollbackQuietly(tx, { orderId })
+      return { changed: false, skipped: true }
+    }
+    const open = (await tx.collection('complaints').where({ orderId, status: 'open' }).count()).total
+    const shouldHold = open > 0
+    if (!shouldHold && !clearOrphans) {
+      await rollbackQuietly(tx, { orderId })
+      return { changed: false, hold: order.disputeHold === true }
+    }
+    if ((order.disputeHold === true) !== shouldHold) {
+      const upd = await tx.collection('orders').doc(orderId).update({ data: { disputeHold: shouldHold } })
+      if (upd.stats.updated !== 1) throw new Error('disputeHold changed concurrently')
+      await tx.commit()
+      committed = true
+      return { changed: true, hold: shouldHold }
+    }
+    await tx.commit()
+    committed = true
+    return { changed: false, hold: shouldHold }
+  } catch (e) {
+    if (!committed) await rollbackQuietly(tx, { orderId })
+    log.error('dispute hold reconcile failed, will retry', { orderId }, e)
+    return { changed: false, failed: true }
+  }
+}
+
+async function reconcileDisputeHolds(clearOrphans, result, cursors, scanOpen = true) {
+  const ids = new Set()
+  if (clearOrphans) {
+    try {
+      const page = await readCursorPage('orders', { disputeHold: true }, cursors.held)
+      cursors.held = page.next
+      for (const o of page.data) ids.add(o._id)
+    } catch (e) {
+      log.error('dispute hold held-page scan failed, will retry', {}, e)
+      result.disputeHoldRepairFailed++
+    }
+  }
+  if (scanOpen) {
+    try {
+      const page = await readCursorPage('complaints', { status: 'open' }, cursors.open)
+      cursors.open = page.next
+      for (const c of page.data) if (c.orderId) ids.add(c.orderId)
+    } catch (e) {
+      log.error('dispute hold open-page scan failed, will retry', {}, e)
+      result.disputeHoldRepairFailed++
+    }
+  }
+
+  for (const orderId of ids) {
+    const repaired = await reconcileOneDisputeHold(orderId, clearOrphans)
+    if (repaired.failed) result.disputeHoldRepairFailed++
+    else if (repaired.changed && repaired.hold) result.disputeHoldsSet++
+    else if (repaired.changed && repaired.hold === false) result.disputeHoldsCleared++
+  }
+  result.disputeHoldCursors = cursors
+}
+
 exports.main = async () => {
+  // timer/worker invocation has no user identity.拒绝带 OPENID 的小程序客户端
+  // 请求,并在任何业务查询/写入前退出;这只是应用层来源闸,不能替代云端 ACL
+  // 与 trigger 配置。
+  const context = cloud.getWXContext() || {}
+  if (context.OPENID) return { ok: false, sourceRejected: true, msg: '仅允许定时任务调用' }
+
   const now = Date.now()
   const result = {
     closed: 0, expectClosed: 0,
     autoConfirmed: 0, autoConfirmHeld: 0, autoConfirmFailed: 0,
+    disputeHoldsSet: 0, disputeHoldsCleared: 0, disputeHoldRepairFailed: 0,
+    disputeHoldCursors: { held: null, open: null, autoConfirm: null },
+    disputeHoldCursorReadFailed: false,
     statsCredited: 0, statsFailed: 0, statsFailedIds: [],
     reviewStatsCredited: 0, reviewStatsFailed: 0,
     privacyCleaned: 0, mediaCleanupRetried: 0, mediaApplyRetried: 0,
     uploadLogsResolved: 0, uploadOrphansCleaned: 0, error: ''
   }
+
+  let disputeHoldCursors = { held: null, open: null, autoConfirm: null }
+  let disputeHoldCursorReadFailed = false
+  try {
+    disputeHoldCursors = await readDisputeHoldCursors()
+  } catch (e) {
+    disputeHoldCursorReadFailed = true
+    result.disputeHoldRepairFailed++
+    result.disputeHoldCursorReadFailed = true
+    log.error('dispute hold cursor read failed, will retry next run', {}, e)
+  }
+  result.disputeHoldCursors = disputeHoldCursors
 
   try {
     // 1) 超时未接单 -> 自动关闭
@@ -56,34 +205,50 @@ exports.main = async () => {
     // 投诉冻结:有未结投诉的单不自动确认;disputeHold 进翻转的原子条件,
     //    堵住"查完投诉数之后、状态翻转之前"新投诉入场的竞态(complain 先打标记再建投诉)
     try {
-      const stale = (await db.collection('orders').where({
-        status: STATUS.PENDING_CONFIRM,
-        finishedAt: _.lt(new Date(now - 72 * 3600 * 1000))
-      }).limit(100).get()).data
+      if (disputeHoldCursorReadFailed) {
+        // 没有可靠游标时连自动确认也跳过,避免本轮读不到投诉候选却把订单
+        // 翻成 completed;下一轮成功读游标后同一订单仍会被安全处理。
+        result.autoConfirmFailed++
+      } else {
+        // 先把所有状态的 open 投诉补上冻结,再取 pending_confirm 快照。残留 hold
+        // 不在这里清,保证清除与自动确认至少隔一个 cron 周期。
+        await reconcileDisputeHolds(false, result, disputeHoldCursors)
 
-      for (const o of stale) {
-        try {
-          const openComplaints = (await db.collection('complaints')
-            .where({ orderId: o._id, status: 'open' }).count()).total
-          if (openComplaints > 0) { result.autoConfirmHeld++; continue }
-          if (o.disputeHold) {
-            // 投诉已关闭(或建投诉中途失败)的残留标记:本轮只清标记不翻转,下一轮再确认。
-            // 不敢清完就翻——清与翻之间可能有新投诉入场,分轮走让翻转永远面对最新判断
-            await db.collection('orders').where({ _id: o._id, disputeHold: true })
-              .update({ data: { disputeHold: false } })
-            result.autoConfirmHeld++
-            continue
+        // 不在数据库查询上用 status+finishedAt 的固定前100条:长期被投诉冻结的
+        // 头部订单会永久占住窗口。纯 _id 游标先扫描所有 pending_confirm 记录,
+        // 再在应用层按时间筛选,游标因此会继续越过 held/recent 候选。
+        const stalePage = await readCursorPage(
+          'orders', { status: STATUS.PENDING_CONFIRM }, disputeHoldCursors.autoConfirm
+        )
+        disputeHoldCursors.autoConfirm = stalePage.next
+        const stale = stalePage.data.filter(o => {
+          const finishedAt = new Date(o.finishedAt).getTime()
+          return !isNaN(finishedAt) && finishedAt < now - 72 * 3600 * 1000
+        })
+
+        for (const o of stale) {
+          try {
+            const openComplaints = (await db.collection('complaints')
+              .where({ orderId: o._id, status: 'open' }).count()).total
+            if (openComplaints > 0) { result.autoConfirmHeld++; continue }
+            if (o.disputeHold) {
+              // 投诉已关闭(或历史失败留下)的残留标记:本轮只清标记不翻转,下一轮再确认。
+              // 清除本身也走事务,避免 count 后新投诉入场却被旧 cron 清掉。
+              await reconcileOneDisputeHold(o._id, true)
+              result.autoConfirmHeld++
+              continue
+            }
+            const res = await db.collection('orders').where({
+              _id: o._id, status: STATUS.PENDING_CONFIRM, disputeHold: _.neq(true)
+            }).update({
+              data: { status: STATUS.COMPLETED, autoConfirmed: true, statsCredited: false, confirmedAt: db.serverDate() }
+            })
+            // 计实际翻转数,不用 stale.length(并发下会虚报,)
+            if (res.stats.updated > 0) result.autoConfirmed++
+          } catch (e) {
+            result.autoConfirmFailed++
+            log.error('auto confirm failed, continue next order', { orderId: o._id }, e)
           }
-          const res = await db.collection('orders').where({
-            _id: o._id, status: STATUS.PENDING_CONFIRM, disputeHold: _.neq(true)
-          }).update({
-            data: { status: STATUS.COMPLETED, autoConfirmed: true, statsCredited: false, confirmedAt: db.serverDate() }
-          })
-          // 计实际翻转数,不用 stale.length(并发下会虚报,)
-          if (res.stats.updated > 0) result.autoConfirmed++
-        } catch (e) {
-          result.autoConfirmFailed++
-          log.error('auto confirm failed, continue next order', { orderId: o._id }, e)
         }
       }
     } catch (e) {
@@ -91,6 +256,10 @@ exports.main = async () => {
       result.autoConfirmFailed++
       log.error('auto confirm phase failed', {}, e)
     }
+
+    // 对非 pending_confirm 订单也做一次有界不变量补偿:管理端或历史失败造成
+    // 的孤立 hold 不应永远挡住重新投诉/业务恢复;补偿失败保留下一轮线索。
+    if (!disputeHoldCursorReadFailed) await reconcileDisputeHolds(true, result, disputeHoldCursors, false)
 
     // 2b) 师傅完成数补账:状态翻转与统计累计解耦——翻转只打 statsCredited:false,
     // 这里统一记账;手动确认与自动确认共用同一把认领锁,去掉 autoConfirmed

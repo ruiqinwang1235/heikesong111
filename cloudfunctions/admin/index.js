@@ -1,4 +1,5 @@
 // 管理操作(白名单校验):师傅审核/资格撤销、手动开通会员、订单/商品/投诉总览、数据库初始化
+const crypto = require('crypto')
 const cloud = require('wx-server-sdk')
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV })
 const db = cloud.database()
@@ -11,6 +12,44 @@ const deleteFilesStrict = require('./storage')(cloud)
 const log = require('./logger')('admin')
 
 function bad(msg) { return { ok: false, msg } }
+
+// 会员、投诉处理都跨集合写入,必须显式走云数据库事务。
+// 不提供“事务不可用时的分步降级”:那会把一次成功拆成可留下孤立状态的两次写。
+async function startDbTransaction() {
+  if (typeof db.startTransaction !== 'function') throw new Error('database transaction unavailable')
+  const tx = await db.startTransaction()
+  if (!tx || typeof tx.collection !== 'function' || typeof tx.commit !== 'function' || typeof tx.rollback !== 'function') {
+    throw new Error('database transaction API incomplete')
+  }
+  return tx
+}
+
+async function rollbackQuietly(tx, fields) {
+  if (!tx) return
+  try { await tx.rollback() } catch (e) { log.error('transaction rollback failed, needs reconcile', fields || {}, e) }
+}
+
+async function getOptionalDoc(collection, id) {
+  // where().get() represents a missing document as an empty result, while
+  // permission/network errors still reject and reach the transaction failure path.
+  const result = await collection.where({ _id: id }).limit(1).get()
+  return result.data[0] || null
+}
+
+function scopedMemberLogId(openid, requestId) {
+  return 'm_' + crypto.createHash('sha256').update(openid + '|grantMember|' + requestId).digest('hex').slice(0, 48)
+}
+
+function sameMemberGrant(logRow, payload) {
+  return logRow && logRow.masterId === payload.masterId &&
+    Number(logRow.months) === payload.months && Number(logRow.amount) === payload.amount &&
+    (logRow.note || '') === payload.note
+}
+
+function sameComplaintHandling(row, operator, note) {
+  return row && row.status === 'closed' && row.operator === operator &&
+    typeof row.handleNote === 'string' && row.handleNote.trim() === note
+}
 
 // 资质照片换成临时链接下发:配合云存储"仅创建者可读写",管理员也能看图
 async function withQualURLs(masters) {
@@ -222,59 +261,97 @@ const actions = {
     return { ok: true, listingsOffShelf: sync.count }
   },
 
-  // 线下收款后手动开通会员:在现有到期时间(未到期)或今天的基础上顺延 months 个月
-  // 幂等设计:requestId 作 member_logs 文档ID,重复提交在写日志时失败;
-  // 顺延失败则回滚日志,保证"到期日没变就没有日志"
+  // 线下收款后手动开通会员:在现有到期时间(未到期)或今天的基础上顺延 months 个月。
+  // requestId 是客户端重试时保持不变的确定性业务键;日志与到期日必须在同一事务
+  // 中提交,所以不存在“先有账务凭证、权益没开通”或反过来的应用层窗口。
   async grantMember({ masterId, months, amount = 0, note = '', requestId }, openid) {
     const m = parseInt(months, 10)
     if (!masterId || !(m >= 1 && m <= 36)) return bad('月数需在1-36之间')
-    if (!requestId || typeof requestId !== 'string' || requestId.length > 64) return bad('缺少请求标识,请关闭弹窗重试')
+    if (!requestId || typeof requestId !== 'string' || !requestId.trim() || requestId.trim().length > 64) {
+      return bad('缺少请求标识,请关闭弹窗重试')
+    }
+    requestId = requestId.trim()
     // 空串会被 Number 转成 0,先拦掉:账务日志里"没填"和"免费开通0元"必须可区分
     if (amount === '' || amount === null || amount === undefined) return bad('请填写实收金额(免费开通请填0)')
     const amt = Number(amount)
     if (!isFinite(amt) || amt < 0) return bad('金额不合法')
 
-    const master = (await db.collection('masters').doc(masterId).get().catch(() => ({ data: null }))).data
-    if (!master) return bad('师傅不存在')
-    if (master.status !== 'approved') return bad('请先通过该师傅的入驻审核')
-
-    const base = master.memberExpireAt && new Date(master.memberExpireAt) > new Date()
-      ? new Date(master.memberExpireAt) : new Date()
-    const expire = new Date(base.getTime() + m * 30 * 24 * 3600 * 1000)
-
+    if (typeof note !== 'string') return bad('处理备注格式不合法')
+    const payload = { masterId, months: m, amount: amt, note }
+    const memberLogId = scopedMemberLogId(openid, requestId)
+    let tx
+    let committed = false
     try {
-      await db.collection('member_logs').add({
+      tx = await startDbTransaction()
+
+      // 先在事务快照内查确定性键。重复请求不再执行任何写入;同键不同载荷
+      // 明确拒绝,避免把一个已完成的账务键误当成另一笔会员开通。
+      const previous = await getOptionalDoc(tx.collection('member_logs'), memberLogId)
+      if (previous) {
+        await rollbackQuietly(tx, { requestId, masterId })
+        if (!sameMemberGrant(previous, payload)) return bad('请求标识已用于其他开通,请换一个请求标识')
+        return { ok: true, memberExpireAt: previous.newExpireAt, duplicated: true }
+      }
+
+      const master = await getOptionalDoc(tx.collection('masters'), masterId)
+      if (!master) {
+        await rollbackQuietly(tx, { requestId, masterId })
+        return bad('师傅不存在')
+      }
+      if (master.status !== 'approved') {
+        await rollbackQuietly(tx, { requestId, masterId })
+        return bad('请先通过该师傅的入驻审核')
+      }
+
+      const oldExpireAt = master.memberExpireAt || null
+      const oldDate = oldExpireAt ? new Date(oldExpireAt) : null
+      const now = new Date()
+      const base = oldDate && !isNaN(oldDate.getTime()) && oldDate > now ? oldDate : now
+      const expire = new Date(base.getTime() + m * 30 * 24 * 3600 * 1000)
+
+      await tx.collection('member_logs').add({
         data: {
-          _id: requestId,
+          _id: memberLogId,
+          requestId,
           masterId,
           masterName: master.realName,
           months: m,
           amount: amt,
           note,
           operator: openid,
-          oldExpireAt: master.memberExpireAt || null,
+          oldExpireAt,
           newExpireAt: expire,
           createdAt: db.serverDate()
         }
       })
-    } catch (e) {
-      return bad('该笔开通已处理过,请勿重复提交')
-    }
 
-    try {
-      // 条件原子顺延:以读取时的到期日为前置条件,两管理员并发开通时
-      // 后一笔命中 0 行报冲突,不会静默丢掉一笔顺延
-      const res = await db.collection('masters').where({
-        _id: masterId,
-        memberExpireAt: master.memberExpireAt || null
-      }).update({ data: { memberExpireAt: expire } })
-      if (res.stats.updated === 0) throw new Error('memberExpireAt changed concurrently')
+      // 以读取到的到期日和 approved 前置态作为同一事务内的条件闸。
+      // 不同管理员并发时,云数据库会让一个事务冲突回滚,不会两次顺延同一份
+      // 旧快照;同 requestId 的并发还额外受 member_logs 唯一键保护。
+      const res = await tx.collection('masters').doc(masterId)
+        .update({ data: { memberExpireAt: expire } })
+      if (res.stats.updated !== 1) throw new Error('memberExpireAt changed concurrently')
+
+      await tx.commit()
+      committed = true
+      return { ok: true, memberExpireAt: expire }
     } catch (e) {
-      await db.collection('member_logs').doc(requestId).remove()
-        .catch(err => log.error('member_logs rollback failed, 需人工核对', { requestId }, err))
+      if (!committed) await rollbackQuietly(tx, { requestId, masterId })
+      log.error('member grant transaction failed', { requestId, masterId }, e)
+      try {
+        // commit 冲突或响应超时可能发生在云端已经提交之后。用作用域确定性
+        // 日志键从根库确认结果,相同载荷返回幂等成功,不同载荷明确冲突;
+        // 根库读失败不能被当成“尚未写入”,必须保留可重试错误。
+        const persisted = await getOptionalDoc(db.collection('member_logs'), memberLogId)
+        if (persisted) {
+          if (!sameMemberGrant(persisted, payload)) return bad('请求标识已用于其他开通,请换一个请求标识')
+          return { ok: true, memberExpireAt: persisted.newExpireAt, duplicated: true }
+        }
+      } catch (readError) {
+        log.error('member grant recovery read failed, retry required', { requestId, masterId }, readError)
+      }
       return bad('开通冲突或失败,请刷新后重试')
     }
-    return { ok: true, memberExpireAt: expire }
   },
 
   async orders({ page = 0 }) {
@@ -325,27 +402,63 @@ const actions = {
 
   async handleComplaint({ complaintId, note = '' }, openid) {
     if (!complaintId) return bad('参数错误')
-    if (!note.trim()) return bad('请填写处理记录(用户可能据此追溯)')
-    // 前置态条件更新 + operator 留痕:并发关同一投诉时后写者报冲突,
-    // 不再互相覆盖 handleNote;投诉可能涉及费用纠纷,处理人须可追溯
-    const res = await db.collection('complaints').where({ _id: complaintId, status: 'open' }).update({
-      data: { status: 'closed', handleNote: note, handledAt: db.serverDate(), operator: openid }
-    })
-    if (res.stats.updated === 0) return bad('该投诉已被处理,请刷新')
-    // 投诉闭环推进:该单已无其他未结投诉时解除自动确认冻结,
-    // 订单回到正常轨道——用户可手动确认,已超 72h 的由下一轮 cron 恢复自动确认。
-    // 这里清失败也不阻断关单,cron 的残留标记自愈兜底
-    const c = (await db.collection('complaints').doc(complaintId).get().catch(() => ({ data: null }))).data
-    if (c && c.orderId) {
-      const stillOpen = (await db.collection('complaints')
-        .where({ orderId: c.orderId, status: 'open' }).count()).total
-      if (stillOpen === 0) {
-        await db.collection('orders').where({ _id: c.orderId, disputeHold: true })
-          .update({ data: { disputeHold: false } })
-          .catch(e => log.error('dispute hold clear failed, cron will self-heal', { orderId: c.orderId }, e))
+    if (typeof note !== 'string' || !note.trim()) return bad('请填写处理记录(用户可能据此追溯)')
+    const cleanNote = note.trim()
+    // 关投诉和调整 disputeHold 也必须在一个事务内。若解除冻结失败,投诉状态
+    // 一并回滚保持 open,管理员可以安全重试;若同单仍有 open 投诉则反向修复
+    // hold=true,避免历史数据或并发窗口留下“有投诉但可自动确认”的孤立状态。
+    let tx
+    let committed = false
+    try {
+      tx = await startDbTransaction()
+      const c = await getOptionalDoc(tx.collection('complaints'), complaintId)
+      if (!c) {
+        await rollbackQuietly(tx, { complaintId })
+        return bad('该投诉已被处理,请刷新')
       }
+      if (c.status !== 'open') {
+        await rollbackQuietly(tx, { complaintId })
+        if (sameComplaintHandling(c, openid, cleanNote)) return { ok: true, duplicated: true }
+        return bad('该投诉已被其他处理操作关闭,请刷新')
+      }
+
+      const res = await tx.collection('complaints').where({ _id: complaintId, status: 'open' }).update({
+        data: { status: 'closed', handleNote: cleanNote, handledAt: db.serverDate(), operator: openid }
+      })
+      if (res.stats.updated !== 1) throw new Error('complaint changed concurrently')
+
+      if (c.orderId) {
+        const order = await getOptionalDoc(tx.collection('orders'), c.orderId)
+        if (order) {
+          const stillOpen = (await tx.collection('complaints')
+            .where({ orderId: c.orderId, status: 'open' }).count()).total
+          const shouldHold = stillOpen > 0
+          if ((order.disputeHold === true) !== shouldHold) {
+            const holdRes = await tx.collection('orders').doc(c.orderId).update({
+              data: { disputeHold: shouldHold }
+            })
+            if (holdRes.stats.updated !== 1) throw new Error('disputeHold changed concurrently')
+          }
+        }
+      }
+
+      await tx.commit()
+      committed = true
+      return { ok: true }
+    } catch (e) {
+      if (!committed) await rollbackQuietly(tx, { complaintId })
+      log.error('complaint handling transaction failed', { complaintId }, e)
+      try {
+        // 与投诉提交相同,commit 的响应可能在云端已落库后才超时。只有根库中
+        // operator+规范化处理记录都相同才收敛为幂等成功;其他处理载荷不能冒充。
+        const persisted = await getOptionalDoc(db.collection('complaints'), complaintId)
+        if (sameComplaintHandling(persisted, openid, cleanNote)) return { ok: true, duplicated: true }
+        if (persisted && persisted.status !== 'open') return bad('该投诉已被其他处理操作关闭,请刷新')
+      } catch (readError) {
+        log.error('complaint handling recovery read failed, retry required', { complaintId }, readError)
+      }
+      return bad('处理投诉失败,请刷新后重试')
     }
-    return { ok: true }
   },
 
   // 账号数据删除申请:列表 + 处理留痕(处理人/时间/结果可审计)

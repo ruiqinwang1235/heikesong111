@@ -3,6 +3,10 @@
 const { callFn } = require('../../utils/util')
 const { LISTING_STATUS, conditionName, unitTypeName, hpName, gradeName, yearsName } = require('../../utils/constants')
 
+function newComplaintRequestId() {
+  return 'rp_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10)
+}
+
 Page({
   data: {
     id: '',
@@ -18,7 +22,10 @@ Page({
     loaded: false,
     loadError: false,
     notFoundMsg: '',      // 商品不存在/已删除(分享链接可能指向已删商品)
-    acting: false
+    acting: false,
+    // 举报接口响应超时时保留同一草稿与 requestId,相同内容重试不会新建工单。
+    complaintRequestId: '',
+    complaintDraft: ''
   },
 
   onLoad(options) {
@@ -95,8 +102,13 @@ Page({
       confirmText: '提交举报',
       success: async (r) => {
         if (!r.confirm) return
+        const content = (r.content || '').trim()
+        const requestId = this.data.complaintRequestId && this.data.complaintDraft === content
+          ? this.data.complaintRequestId : newComplaintRequestId()
+        this.setData({ complaintRequestId: requestId, complaintDraft: content })
         try {
-          await callFn('complain', { listingId: this.data.id, content: (r.content || '').trim() })
+          await callFn('complain', { listingId: this.data.id, content, requestId })
+          this.setData({ complaintRequestId: '', complaintDraft: '' })
           wx.showToast({ title: '已收到举报,平台会尽快处理', icon: 'none' })
         } catch (e) { /* 已提示 */ }
       }
