@@ -28,8 +28,12 @@
 
       <!-- 照片 -->
       <view class="photo-grid">
-        <image wx:for="{{photos}}" wx:key="*this" src="{{item}}" mode="aspectFill"
-               bindtap="previewPhoto" data-src="{{item}}"/>
+        <view class="photo-cell" wx:for="{{photos}}" wx:key="*this">
+          <image src="{{item}}" mode="aspectFill" bindtap="previewPhoto" data-src="{{item}}"/>
+          <view class="photo-del" catchtap="removePhoto" data-idx="{{index}}">
+            <view class="ic ic-close-w ic-xs"></view>
+          </view>
+        </view>
         <view class="photo-add" bindtap="addPhoto" wx:if="{{photos.length < 6}}">
           <view class="ic ic-plus-g photo-add-ic"></view>
           <text class="photo-add-lb">拍一张 {{photos.length}}/6</text>
@@ -54,7 +58,7 @@
       </view>
       <view class="li">
         <view class="li-dot li-dot-time"></view>
-        <picker class="flex-1" mode="date" start="{{today}}" bindchange="pickDate">
+        <picker class="flex-1" mode="date" start="{{today}}" end="{{maxDate}}" bindchange="pickDate">
           <text wx:if="{{form.date}}" class="li-main">{{form.date}}</text>
           <text wx:else class="li-ph">选择上门日期</text>
         </picker>

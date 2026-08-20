@@ -17,6 +17,37 @@ function formatDate(t) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
+// 仅解析 picker 返回的 YYYY-MM-DD,避免 new Date('YYYY-MM-DD') 的 UTC 时区偏移。
+function parseDateOnly(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''))
+  if (!m) return null
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+  if (d.getFullYear() !== Number(m[1]) ||
+      d.getMonth() !== Number(m[2]) - 1 ||
+      d.getDate() !== Number(m[3])) return null
+  d.setHours(0, 0, 0, 0)
+  return d
+}
+
+// 以本地日历日计算日期选择器的上界,不是简单给毫秒数加 30 天。
+function addDays(t, days) {
+  const d = t instanceof Date ? new Date(t.getTime()) : new Date(t)
+  if (isNaN(d.getTime()) || !Number.isFinite(days)) return null
+  d.setHours(0, 0, 0, 0)
+  d.setDate(d.getDate() + days)
+  return d
+}
+
+// 预约日期必须是今天至 today + maxDays(含边界)的本地日历日。
+function isDateWithinDays(value, maxDays, now) {
+  const target = parseDateOnly(value)
+  const start = new Date(now || Date.now())
+  if (!target || isNaN(start.getTime()) || !Number.isFinite(maxDays)) return false
+  start.setHours(0, 0, 0, 0)
+  const end = addDays(start, maxDays)
+  return !!end && target.getTime() >= start.getTime() && target.getTime() <= end.getTime()
+}
+
 // 相对时间:"5分钟前 / 3小时前 / 07-26"
 function relTime(t) {
   if (!t) return ''
@@ -65,6 +96,84 @@ function imageExt(tempPath) {
   return ['jpg', 'jpeg', 'png'].indexOf(ext) >= 0 ? ext : 'jpg'
 }
 
+// 师傅入口的唯一状态归一化:未知/缺失档案按游客处理,登录失败由页面单独展示。
+const MASTER_STATES = {
+  GUEST: 'guest',
+  PENDING: 'pending',
+  REJECTED: 'rejected',
+  APPROVED: 'approved'
+}
+
+function getMasterState(master) {
+  const status = master && master.status
+  if (status === MASTER_STATES.PENDING) return MASTER_STATES.PENDING
+  if (status === MASTER_STATES.REJECTED) return MASTER_STATES.REJECTED
+  if (status === MASTER_STATES.APPROVED) return MASTER_STATES.APPROVED
+  return MASTER_STATES.GUEST
+}
+
+// pending 也进入订单池查看审核状态;guest/rejected 才进入资料页。
+function getMasterEntryPath(state) {
+  return state === MASTER_STATES.PENDING || state === MASTER_STATES.APPROVED
+    ? '/pages/pool/pool'
+    : '/pages/masterApply/masterApply'
+}
+
+// 首页和「我的」共用同一组入口文案,防止同一个状态在不同入口给出相反指引。
+const MASTER_ENTRY_COPY = {
+  guest: {
+    entryText: '我要接单', joinText: '去入驻', joinTitle: '我是师傅',
+    joinDescription: '不抽成 · 费用直收',
+    roleTitle: '服务用户', roleDescription: '发布需求,让师傅上门服务', roleAction: '申请师傅入驻'
+  },
+  pending: {
+    entryText: '审核中', joinText: '查看审核', joinTitle: '审核进行中',
+    joinDescription: '资料审核通过后即可接单',
+    roleTitle: '入驻审核中', roleDescription: '审核通过后即可接单', roleAction: '查看审核状态'
+  },
+  rejected: {
+    entryText: '修改资料', joinText: '重新申请', joinTitle: '重新申请入驻',
+    joinDescription: '根据驳回原因修改资料',
+    roleTitle: '入驻未通过', roleDescription: '请修改资料后重新申请', roleAction: '修改资料'
+  },
+  approved: {
+    entryText: '接单大厅', joinText: '去接单', joinTitle: '接单大厅',
+    joinDescription: '待接订单与今日安排',
+    roleTitle: '认证维修师傅', roleDescription: '已认证 · 可接单 · 可查看今日安排', roleAction: '进入接单大厅'
+  }
+}
+
+function getMasterEntryCopy(state) {
+  return MASTER_ENTRY_COPY[state] || MASTER_ENTRY_COPY[MASTER_STATES.GUEST]
+}
+
+function isUserCancel(err) {
+  return /cancel/i.test((err && err.errMsg) || '')
+}
+
+// chooseMedia 失败不能静默;用户主动取消除外,其余失败给出可操作提示。
+function showMediaPickFail(err) {
+  if (isUserCancel(err)) return
+  wx.showToast({ title: '无法打开相册/相机,请检查小程序权限设置', icon: 'none' })
+}
+
+// chooseLocation 的 auth deny 要能直达设置页,其他失败也必须有可见反馈。
+function showLocationPickFail(err) {
+  if (isUserCancel(err)) return
+  const msg = (err && err.errMsg) || ''
+  if (/auth|permission|scope|deny|denied/i.test(msg) && typeof wx.showModal === 'function') {
+    return wx.showModal({
+      title: '需要位置权限',
+      content: '请在设置中允许使用位置信息,以便选择上门地址',
+      confirmText: '去设置',
+      success: r => {
+        if (r.confirm && typeof wx.openSetting === 'function') wx.openSetting()
+      }
+    })
+  }
+  wx.showToast({ title: '无法选择位置,请检查微信位置权限或稍后重试', icon: 'none' })
+}
+
 // 云函数调用统一封装:失败弹toast并reject
 function callFn(name, data) {
   return wx.cloud.callFunction({ name, data }).then(res => {
@@ -83,4 +192,9 @@ function callFn(name, data) {
   })
 }
 
-module.exports = { formatTime, formatDate, relTime, distanceKm, parseCity, isValidPhone, mergeById, imageExt, callFn }
+module.exports = {
+  formatTime, formatDate, parseDateOnly, addDays, isDateWithinDays,
+  relTime, distanceKm, parseCity, isValidPhone, mergeById, imageExt, callFn,
+  MASTER_STATES, getMasterState, getMasterEntryPath, getMasterEntryCopy,
+  isUserCancel, showMediaPickFail, showLocationPickFail
+}

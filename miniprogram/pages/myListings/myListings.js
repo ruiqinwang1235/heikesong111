@@ -13,7 +13,12 @@ Page({
   },
 
   onLoad() { this.loadPage(0) },
-  onPullDownRefresh() { this.loadPage(0).finally(() => wx.stopPullDownRefresh()) },
+  onShow() {
+    // 首次 onShow 紧跟 onLoad,不重复请求;从详情/发布页返回时失效并拉取最新商品状态。
+    if (this._hasShown) this.refresh()
+    this._hasShown = true
+  },
+  onPullDownRefresh() { this.refresh().finally(() => wx.stopPullDownRefresh()) },
   onReachBottom() {
     if (!this.data.noMore && this.data.loaded && !this._loading) {
       this.loadPage(this.data.page + 1)
@@ -56,7 +61,14 @@ Page({
     }
   },
 
-  retryLoad() { this.loadPage(0) },
+  refresh() {
+    // loadPage 在发请求前递增一次代次;同步调用本身就会先于旧响应恢复执行。
+    // 这样每个请求恰好只有一个代次,返回后的旧列表不会覆盖新结果。
+    this.setData({ loaded: false, loadError: false })
+    return this.loadPage(0)
+  },
+
+  retryLoad() { this.refresh() },
   goDetail(e) { wx.navigateTo({ url: `/pages/listingDetail/listingDetail?id=${e.currentTarget.dataset.id}` }) },
   goPublish() { wx.navigateTo({ url: '/pages/publishListing/publishListing' }) },
 
@@ -68,7 +80,7 @@ Page({
       wx.showToast({ title: '操作成功', icon: 'none' })
     } catch (e) { /* 已提示 */ } finally {
       this.setData({ acting: false })
-      this.loadPage(0)
+      this.refresh()
     }
   },
 

@@ -74,14 +74,19 @@
       <view class="card-title">商品照片<text class="text-sub"> 第一张将作为封面,最多6张</text></view>
       <view class="pl-photo-tip">白天光线充足时拍:正面整机照当封面,再拍铭牌/能效标识和细节瑕疵——照片越清楚,买家越敢联系你</view>
       <view class="photo-grid">
-        <image wx:for="{{photos}}" wx:key="*this" src="{{item}}" mode="aspectFill"
-               bindtap="previewPhoto" bindlongpress="removePhoto" data-src="{{item}}" data-idx="{{index}}" />
+        <view class="photo-cell" wx:for="{{photos}}" wx:key="*this">
+          <image src="{{item}}" mode="aspectFill"
+                 bindtap="previewPhoto" bindlongpress="removePhoto" data-src="{{item}}" />
+          <view class="photo-del" catchtap="removePhoto" data-idx="{{index}}">
+            <view class="ic ic-close-w ic-xs"></view>
+          </view>
+        </view>
         <view class="photo-add" bindtap="addPhoto" wx:if="{{photos.length < 6}}">
           <view class="ic ic-plus-g photo-add-ic"></view>
           <view class="photo-add-lb">{{photos.length ? '继续添加' : '添加照片'}}</view>
         </view>
       </view>
-      <view class="text-sub mt8" wx:if="{{photos.length}}">长按照片可移除</view>
+      <view class="text-sub mt8" wx:if="{{photos.length}}">点击右上角或长按照片可移除</view>
     </view>
     <view class="spacer40"></view>
   </view>

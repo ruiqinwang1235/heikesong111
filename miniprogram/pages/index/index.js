@@ -1,5 +1,5 @@
 const { CATEGORIES, ORDER_STATUS } = require('../../utils/constants')
-const { callFn } = require('../../utils/util')
+const { callFn, getMasterState, getMasterEntryPath, getMasterEntryCopy } = require('../../utils/util')
 const config = require('../../utils/config')
 
 // 按设备本地时段问好(真实时间,无虚构信息)
@@ -17,9 +17,12 @@ Page({
     categories: CATEGORIES,
     statusMap: ORDER_STATUS,
     activeOrders: [],
+    masterState: 'guest',
     isApprovedMaster: false,
     masterEntryText: '我要接单',
     masterJoinText: '去入驻',
+    masterJoinTitle: '我是师傅',
+    masterJoinDescription: '不抽成 · 费用直收',
     greeting: '',
     heroImage: '', // 换链成功才有值(https 临时链接),失败/留空走渐变回退版
     statusBarHeight: 44
@@ -58,31 +61,45 @@ Page({
   },
 
   onShow() {
+    // onShow 会重复触发:较早一次登录/订单请求返回时,不能把新一轮状态盖回去。
+    const gen = this._viewGen = (this._viewGen || 0) + 1
     if (typeof this.getTabBar === 'function' && this.getTabBar()) {
       this.getTabBar().setData({ selected: 0 })
     }
     // 问候语随 onShow 刷新:tab 常驻页挂后台数小时再回来,时段可能已跨过
     this.setData({ greeting: greetingText(new Date().getHours()) })
-    this.refreshRole()
-    this.loadActiveOrders()
+    this.refreshRole(gen)
+    this.loadActiveOrders(gen)
   },
 
-  async refreshRole() {
-    const g = await getApp().getUser()
-    const isApprovedMaster = !!(g.master && g.master.status === 'approved')
+  onHide() {
+    // 离开页面后让在途响应失效,返回时由新一轮 onShow 重新确认身份。
+    this._viewGen = (this._viewGen || 0) + 1
+  },
+
+  async refreshRole(gen = this._viewGen) {
+    // 首页是 tab 常驻页,返回时强制重新取师傅档案,入口不会停留在旧的 guest/pending 文案。
+    const g = await getApp().getUser(true)
+    if (gen !== this._viewGen || g.loginError) return
+    const masterState = getMasterState(g.master)
+    const copy = getMasterEntryCopy(masterState)
     this.setData({
-      isApprovedMaster,
-      masterEntryText: isApprovedMaster ? '接单大厅' : '我要接单',
-      masterJoinText: isApprovedMaster ? '去接单' : '去入驻'
+      masterState,
+      isApprovedMaster: masterState === 'approved',
+      masterEntryText: copy.entryText,
+      masterJoinText: copy.joinText,
+      masterJoinTitle: copy.joinTitle,
+      masterJoinDescription: copy.joinDescription
     })
   },
 
-  async loadActiveOrders() {
-    await getApp().getUser()
+  async loadActiveOrders(gen = this._viewGen) {
+    const g = await getApp().getUser()
+    if (gen !== this._viewGen || g.loginError) return
     // 静默失败但留日志:首页进行中订单是辅助信息,不打扰用户
     const res = await callFn('getOrders', { action: 'userList', activeOnly: true })
       .catch(e => { console.error('loadActiveOrders failed', e); return null })
-    if (res) this.setData({ activeOrders: res.data })
+    if (res && gen === this._viewGen) this.setData({ activeOrders: res.data })
   },
 
   goPublish(e) {
@@ -95,12 +112,13 @@ Page({
   },
 
   async goMaster() {
-    const g = await getApp().getUser()
-    if (g.master && g.master.status === 'approved') {
+    const g = await getApp().getUser(true)
+    const path = getMasterEntryPath(getMasterState(g.master))
+    if (path === '/pages/pool/pool') {
       wx.switchTab({ url: '/pages/pool/pool' })
       return
     }
-    wx.navigateTo({ url: '/pages/masterApply/masterApply' })
+    wx.navigateTo({ url: path })
   },
 
   goMarket() {

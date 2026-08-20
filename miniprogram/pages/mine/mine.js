@@ -1,4 +1,6 @@
-const { formatDate, callFn, imageExt } = require('../../utils/util')
+const {
+  formatDate, callFn, imageExt, getMasterState, getMasterEntryPath, getMasterEntryCopy
+} = require('../../utils/util')
 const { categoryShort } = require('../../utils/constants')
 const config = require('../../utils/config')
 
@@ -6,6 +8,7 @@ Page({
   data: {
     user: {},
     master: null,
+    masterState: 'guest',
     isAdmin: false,
     loginError: false,
       avatarUrl: '',
@@ -19,17 +22,24 @@ Page({
   },
 
   async onShow() {
+    const gen = this._viewGen = (this._viewGen || 0) + 1
     if (typeof this.getTabBar === 'function' && this.getTabBar()) {
       this.getTabBar().setData({ selected: 3 })
     }
     const g = await getApp().getUser(true)
+    if (gen !== this._viewGen) return
     // 登录失败:显示重试,不展示"微信用户/非师傅/无管理入口"等错误结论
-    if (g.loginError) return this.setData({ loginError: true })
+    if (g.loginError) {
+      return this.setData({ loginError: true, master: null, masterState: 'guest', avatarUrl: '' })
+    }
     const m = g.master
+    const masterState = getMasterState(m)
+    const copy = getMasterEntryCopy(masterState)
     this.setData({
       loginError: false,
       user: g.user || {},
       master: m,
+      masterState,
       isAdmin: g.isAdmin,
       // 入驻填的名字审核通过才作为展示名:审核前它只是未经核验的自称
       avatarText: (m && m.status === 'approved') ? (m.realName || '师')[0] : ((g.user && g.user.contactName) || '客')[0],
@@ -38,26 +48,30 @@ Page({
       memberExpireText: m && m.memberExpireAt ? formatDate(m.memberExpireAt) : '',
       avgStars: m && m.stats && m.stats.reviewCount
         ? (m.stats.totalStars / m.stats.reviewCount).toFixed(1) : '',
-      isApprovedMaster: !!(m && m.status === 'approved'),
-      roleTitle: m && m.status === 'approved' ? '认证维修师傅' : '服务用户',
-      roleDescription: m && m.status === 'approved' ? '已认证 · 可接单 · 可查看今日安排' : '发布需求,让师傅上门服务',
-      roleAction: m && m.status === 'approved' ? '进入接单大厅' : '申请师傅入驻'
+      isApprovedMaster: masterState === 'approved',
+      roleTitle: copy.roleTitle,
+      roleDescription: copy.roleDescription,
+      roleAction: copy.roleAction
     })
-    this.refreshAvatar(m)
+    this.refreshAvatar(m, gen)
   },
+
+  onHide() { this._viewGen = (this._viewGen || 0) + 1 },
 
   retryLogin() { this.onShow() },
   nav(e) { wx.navigateTo({ url: e.currentTarget.dataset.url }) },
 
   // 展示头像换链:本人是自己文件的创建者,"仅创建者可读写"下可直接读;
   // 不经云函数换链也不泄露给他人(fileID 只在本人登录态里)
-  async refreshAvatar(m) {
+  async refreshAvatar(m, gen = this._viewGen) {
+    if (gen !== this._viewGen) return
     if (!(m && m.status === 'approved' && m.avatarPhoto)) {
-      if (this.data.avatarUrl) this.setData({ avatarUrl: '' })
+      if (gen === this._viewGen && this.data.avatarUrl) this.setData({ avatarUrl: '' })
       return
     }
     try {
       const r = await wx.cloud.getTempFileURL({ fileList: [m.avatarPhoto] })
+      if (gen !== this._viewGen) return
       const url = r.fileList && r.fileList[0] && r.fileList[0].tempFileURL
       this.setData({ avatarUrl: url || '' })
     } catch (e) { /* 换链失败保持文字头像 */ }
@@ -74,8 +88,9 @@ Page({
           wx.showToast({ title: '无法打开相册/相机,请检查小程序权限设置', icon: 'none' })
         }
         return null
-      })
+    })
     if (!sel || !sel.tempFiles || !sel.tempFiles.length) return
+    const viewGen = this._viewGen
     this._avatarUploading = true
     wx.showLoading({ title: '上传中…', mask: true })
     try {
@@ -98,6 +113,7 @@ Page({
       const res = await callFn('applyMaster', { action: 'updateAvatar', avatarPhoto: up.fileID })
       wx.showToast({ title: '头像已更新', icon: 'success' })
       const g = await getApp().getUser(true)
+      if (viewGen !== this._viewGen || g.loginError) return
       this.setData({ master: g.master, avatarUrl: res.avatarUrl || '' })
     } catch (e) { /* callFn 已弹错误提示 */ } finally {
       wx.hideLoading()
@@ -105,12 +121,15 @@ Page({
     }
   },
   switchToPool() { this.goRoleWorkspace() },
-  goRoleWorkspace() {
-    if (getApp().isApprovedMaster()) {
+  async goRoleWorkspace() {
+    const g = await getApp().getUser(true)
+    if (g.loginError) return
+    const path = getMasterEntryPath(getMasterState(g.master))
+    if (path === '/pages/pool/pool') {
       wx.switchTab({ url: '/pages/pool/pool' })
       return
     }
-    wx.navigateTo({ url: '/pages/masterApply/masterApply' })
+    wx.navigateTo({ url: path })
   },
   callService() { wx.makePhoneCall({ phoneNumber: config.SERVICE_PHONE }) },
 

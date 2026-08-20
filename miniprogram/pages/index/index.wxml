@@ -5,7 +5,7 @@
     <image class="hero-bg" src="{{heroImage}}" mode="aspectFill" wx:if="{{heroImage}}" binderror="onHeroImgError" />
     <view class="hero-scrim" wx:if="{{heroImage}}"></view>
     <view class="hero-inner" style="padding-top:{{statusBarHeight}}px">
-      <!-- 角色入口：认证师傅进入接单大厅，其他用户进入入驻申请；认证结果由云函数返回 -->
+      <!-- 角色入口：pending/approved 进入订单池，guest/rejected 进入资料页；认证结果由云函数返回 -->
       <view class="role-tabs">
         <view class="role-tab on">
           <text>找师傅</text>
@@ -67,8 +67,8 @@
       </view>
       <view class="dual-card dual-card--green" hover-class="hv-press" bindtap="goMaster">
         <view class="dual-ic dual-ic--green"><view class="ic ic-join-sq"></view></view>
-        <view class="dual-t">{{isApprovedMaster ? '接单大厅' : '我是师傅'}}</view>
-        <view class="dual-s">{{isApprovedMaster ? '待接订单与今日安排' : '不抽成 · 费用直收'}}</view>
+        <view class="dual-t">{{masterJoinTitle}}</view>
+        <view class="dual-s">{{masterJoinDescription}}</view>
         <view class="dual-go">{{masterJoinText}}<view class="ic ic-chev-o ic-xs"></view></view>
       </view>
     </view>

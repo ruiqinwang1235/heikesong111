@@ -1,6 +1,9 @@
 const { CATEGORIES, SLOTS } = require('../../utils/constants')
-const { parseCity, isValidPhone, callFn, imageExt } = require('../../utils/util')
+const {
+  parseCity, isValidPhone, callFn, imageExt, showMediaPickFail, showLocationPickFail
+} = require('../../utils/util')
 const config = require('../../utils/config')
+const MAX_EXPECT_DAYS = 30
 const DAY_MS = 24 * 60 * 60 * 1000
 const BUSINESS_OFFSET_MS = 8 * 60 * 60 * 1000
 const REGISTER_UPLOAD_BATCH_SIZE = 6
@@ -17,8 +20,13 @@ function formatBusinessDate(nowMs) {
 }
 
 function calendarDayOffset(dateValue) {
-  const [year, month, day] = dateValue.split('-').map(Number)
-  return (Date.UTC(year, month - 1, day) - businessDateKey(Date.now())) / DAY_MS
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateValue || ''))
+  if (!match) return NaN
+  const year = Number(match[1]); const month = Number(match[2]); const day = Number(match[3])
+  const target = Date.UTC(year, month - 1, day)
+  const parsed = new Date(target)
+  if (parsed.getUTCFullYear() !== year || parsed.getUTCMonth() !== month - 1 || parsed.getUTCDate() !== day) return NaN
+  return (target - businessDateKey(Date.now())) / DAY_MS
 }
 
 function samePhotoPaths(left, right) {
@@ -32,6 +40,7 @@ Page({
     symptoms: ['不制冷', '漏水', '异响', '不开机', '遥控失灵'],
     timeSlots: SLOTS.map(s => s.label),
     today: formatBusinessDate(Date.now()),
+    maxDate: formatBusinessDate(Date.now() + MAX_EXPECT_DAYS * DAY_MS),
     photos: [],          // 本地临时路径,提交时统一上传
     form: {
       category: '', desc: '', address: '', addressDetail: '',
@@ -41,7 +50,9 @@ Page({
     submitting: false
   },
 
-  onLoad(options) {
+  onLoad(options = {}) {
+    this._pageVisible = true
+    this.refreshDateBounds()
     if (options.category) this.setData({ 'form.category': options.category })
     // 同一表单会话固定 requestId;云函数响应超时后的重试必须复用它。
     this._requestId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
@@ -67,6 +78,35 @@ Page({
     }
   },
 
+  onShow() {
+    this._pageVisible = true
+    this.refreshDateBounds()
+    this.scheduleSuccessNavigation()
+  },
+
+  refreshDateBounds() {
+    const now = Date.now()
+    const bounds = {
+      today: formatBusinessDate(now),
+      maxDate: formatBusinessDate(now + MAX_EXPECT_DAYS * DAY_MS)
+    }
+    if (bounds.today !== this.data.today || bounds.maxDate !== this.data.maxDate) this.setData(bounds)
+  },
+
+  // 成功结果持久在当前页面实例中:隐藏期间不跳转,返回后再安全导航,不把成功当成失败重提。
+  scheduleSuccessNavigation() {
+    if (!this._successResult || this._successNavigated || this._pageVisible === false) return
+    if (this._successTimer) clearTimeout(this._successTimer)
+    this._successTimer = setTimeout(() => {
+      this._successTimer = null
+      if (this._pageVisible === false || !this._successResult) return
+      const res = this._successResult
+      this._successResult = null
+      this._successNavigated = true
+      wx.redirectTo({ url: `/pages/orderDetail/orderDetail?id=${res.orderId}` })
+    }, 800)
+  },
+
   pickCategory(e) { this.setData({ 'form.category': e.currentTarget.dataset.key }) },
 
   // 快捷故障标签:点一下追加进描述
@@ -77,7 +117,17 @@ Page({
     this.setData({ 'form.desc': d ? `${d},${s}` : s })
   },
   onInput(e) { this.setData({ [`form.${e.currentTarget.dataset.field}`]: e.detail.value }) },
-  pickDate(e) { this.setData({ 'form.date': e.detail.value }) },
+  pickDate(e) {
+    const value = e.detail.value
+    const offset = calendarDayOffset(value)
+    if (!Number.isInteger(offset) || offset < 0) {
+      return wx.showToast({ title: '上门日期需在今天至30天内', icon: 'none' })
+    }
+    if (calendarDayOffset(value) > 30) {
+      return wx.showToast({ title: '上门日期需在今天至30天内', icon: 'none' })
+    }
+    this.setData({ 'form.date': value })
+  },
   pickSlot(e) {
     const s = SLOTS[Number(e.detail.value)]
     this.setData({ 'form.slot': s.label, 'form.slotKey': s.key })
@@ -109,19 +159,17 @@ Page({
       },
       // 用户主动取消也走 fail(errMsg 含 cancel),不提示;隐私指引未生效/权限被拒等
       // 真实失败必须有可见反馈,否则表现为"点了没反应"(对齐 masterApply.onPickFail)
-      fail: err => {
-        if (/cancel/i.test((err && err.errMsg) || '')) return
-        wx.showToast({ title: '无法打开相册/相机,请检查小程序权限设置', icon: 'none' })
-      }
+      fail: showMediaPickFail
     })
   },
 
   removePhoto(e) {
-    const index = Number(e.currentTarget.dataset.index)
-    if (!Number.isInteger(index) || index < 0 || index >= this.data.photos.length) return
-    const nextPhotos = this.data.photos.filter((_photo, i) => i !== index)
+    const idx = Number(e.currentTarget.dataset.idx)
+    if (!Number.isInteger(idx) || idx < 0 || idx >= this.data.photos.length) return
+    const nextPhotos = this.data.photos.filter((_photo, index) => index !== idx)
     this.updatePhotoRevision(nextPhotos)
     this.setData({ photos: nextPhotos })
+    wx.showToast({ title: '已移除该照片', icon: 'none' })
   },
 
   registerUploadedFiles(fileIDs) {
@@ -165,37 +213,38 @@ Page({
         })
         if (!cityName) wx.showToast({ title: '未识别到城市,请重选或换个地点', icon: 'none' })
       },
-      fail: err => {
-        if ((err.errMsg || '').includes('auth')) {
-          wx.showModal({
-            title: '需要位置权限',
-            content: '请在设置中允许使用位置信息,以便选择上门地址',
-            confirmText: '去设置',
-            success: r => { if (r.confirm) wx.openSetting() }
-          })
-        }
-      }
+      fail: showLocationPickFail
     })
   },
 
   async submit() {
-    if (this._publishSucceeded) return
-    const f = this.data.form
+    if (this.data.submitting || this._submitInFlight) return
+    if (this._publishSucceeded || this._successResult) return this.scheduleSuccessNavigation()
+    // 固定一次提交的表单和照片快照,上传期间的输入/移除不会造成字段与文件错位。
+    const f = Object.assign({}, this.data.form)
+    const photos = this.data.photos.slice()
     if (!f.category) return wx.showToast({ title: '请选择服务类型', icon: 'none' })
     if (!f.desc || f.desc.trim().length < 5) return wx.showToast({ title: '请描述故障情况(至少5个字)', icon: 'none' })
     if (!f.location) return wx.showToast({ title: '请选择上门地址', icon: 'none' })
     if (!f.date || !f.slotKey) return wx.showToast({ title: '请选择期望上门时间', icon: 'none' })
-    // 选了今天但时段已结束,前端先拦一道(服务端有同样校验)
-    const endHour = (SLOTS.find(s => s.key === f.slotKey) || {}).endHour || 24
-    const [sy, sm, sd] = f.date.split('-').map(Number)
-    if (calendarDayOffset(f.date) > 30) {
-      return wx.showToast({ title: '最多可预约30天内的时间', icon: 'none' })
+    const dayOffset = calendarDayOffset(f.date)
+    if (!Number.isInteger(dayOffset) || dayOffset < 0) {
+      return wx.showToast({ title: '上门日期需在今天至30天内', icon: 'none' })
     }
+    if (calendarDayOffset(f.date) > 30) {
+      return wx.showToast({ title: '上门日期需在今天至30天内', icon: 'none' })
+    }
+    // 选了今天但时段已结束,前端先拦一道(服务端有同样校验)
+    const slot = SLOTS.find(s => s.key === f.slotKey)
+    if (!slot) return wx.showToast({ title: '请选择有效的上门时段', icon: 'none' })
+    const endHour = slot.endHour
+    const [sy, sm, sd] = f.date.split('-').map(Number)
     if (Date.UTC(sy, sm - 1, sd, endHour - 8) <= Date.now()) {
       return wx.showToast({ title: '该时段已过,请重新选择', icon: 'none' })
     }
     if (!isValidPhone(f.phone)) return wx.showToast({ title: '请填写正确的手机号', icon: 'none' })
 
+    this._submitInFlight = true
     // 订阅"被接单通知"必须在点击的同步上下文里请求(放到 await 之后真机会静默失败)
     const tmplIds = [config.TPL_ORDER_TAKEN, config.TPL_ORDER_FINISH].filter(Boolean)
     if (tmplIds.length) {
@@ -213,7 +262,7 @@ Page({
         wx.showToast({ title: '登录异常,请重启小程序', icon: 'none' })
         throw new Error('未登录')
       }
-      const photoPaths = this.data.photos.slice()
+      const photoPaths = photos
       const photoRevision = this.updatePhotoRevision(photoPaths)
       const canReuseUploads = samePhotoPaths(this._uploadedPhotoPaths, photoPaths) &&
         Array.isArray(this._uploadedFileIDs) && this._uploadedFileIDs.length === photoPaths.length
@@ -270,6 +319,7 @@ Page({
 
       // 服务端确认成功后才清理幂等会话和上传缓存;失败/超时仍可原样重试。
       this._publishSucceeded = true
+      this._successResult = res
       this._requestId = null
       this._uploadedFileIDs = null
       this._uploadedPhotoPaths = null
@@ -278,10 +328,8 @@ Page({
       this._uploadRegistrationState = Object.create(null)
       this._photoRevision = 0
       this._photoRevisionPaths = []
-      wx.showToast({ title: '发布成功', icon: 'success' })
-      setTimeout(() => {
-        wx.redirectTo({ url: `/pages/orderDetail/orderDetail?id=${res.orderId}` })
-      }, 800)
+      if (this._pageVisible !== false) wx.showToast({ title: '发布成功', icon: 'success' })
+      this.scheduleSuccessNavigation()
     } catch (e) {
       // 明确业务拒绝时服务端可能已清理本批 fileIDs,禁止下一轮复用;
       // 写入未知/网络异常没有 ok:false,或带 unknown:true,必须保留缓存复用。
@@ -291,7 +339,16 @@ Page({
         this.registerUploadedFiles(submittedFileIDs)
       }
     } finally {
+      this._submitInFlight = false
       this.setData({ submitting: false })
+    }
+  },
+
+  onHide() {
+    this._pageVisible = false
+    if (this._successTimer) {
+      clearTimeout(this._successTimer)
+      this._successTimer = null
     }
   }
 })

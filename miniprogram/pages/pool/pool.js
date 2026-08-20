@@ -1,4 +1,6 @@
-const { formatDate, relTime, distanceKm, callFn, mergeById } = require('../../utils/util')
+const {
+  formatDate, relTime, distanceKm, callFn, mergeById, getMasterState, MASTER_STATES
+} = require('../../utils/util')
 const { categoryShort, slotShort } = require('../../utils/constants')
 const config = require('../../utils/config')
 
@@ -24,10 +26,16 @@ Page({
   },
 
   onShow() {
+    const roleGen = this._roleGen = (this._roleGen || 0) + 1
     if (typeof this.getTabBar === 'function' && this.getTabBar()) {
       this.getTabBar().setData({ selected: 2 })
     }
-    this.refresh()
+    return this.refresh(roleGen)
+  },
+  onHide() {
+    // 返回页面时必须由新的身份请求和订单请求共同决定界面,旧响应不能复写新状态。
+    this._roleGen = (this._roleGen || 0) + 1
+    this._poolGen = (this._poolGen || 0) + 1
   },
   onPullDownRefresh() { this.refresh().finally(() => wx.stopPullDownRefresh()) },
   onReachBottom() {
@@ -37,41 +45,49 @@ Page({
     }
   },
 
-  async refresh() {
+  async refresh(roleGen) {
+    // 手动下拉/重试不带代次时必须自建新一代;两个并发 refresh 不能共享旧 _roleGen。
+    if (typeof roleGen !== 'number') roleGen = this._roleGen = (this._roleGen || 0) + 1
     const g = await getApp().getUser(true)
+    if (roleGen !== this._roleGen) return
     // 登录失败不能当游客处理,否则已入驻师傅会被误导重新入驻
-    if (g.loginError) return this.setData({ state: 'loginError' })
+    const state = g.loginError ? 'loginError' : getMasterState(g.master)
     const m = g.master
-    if (!m) return this.setData({ state: 'guest' })
-    if (m.status === 'pending') return this.setData({ state: 'pending', master: m })
-    if (m.status === 'rejected') return this.setData({ state: 'rejected', master: m })
+    const reset = {
+      state,
+      master: state === 'loginError' || state === MASTER_STATES.GUEST ? null : m,
+      orders: [], showOrders: [], catTabs: [], activeCat: '', page: 0, noMore: false,
+      loaded: false, loadError: false, memberValid: false, memberExpireText: '', serviceCity: ''
+    }
+    if (state !== MASTER_STATES.APPROVED) return this.setData(reset)
 
     const catTabs = [{ key: '', name: '全部' }].concat(
       (m.categories || []).map(k => ({ key: k, name: categoryShort(k) }))
     )
-    this.setData({
-      state: 'approved',
+    this.setData(Object.assign(reset, {
       master: m,
       catTabs,
       memberExpireText: m.memberExpireAt ? formatDate(m.memberExpireAt) : ''
-    })
-    await this.loadPool(0)
+    }))
+    await this.loadPool(0, roleGen)
   },
 
-  async loadPool(page = 0) {
+  async loadPool(page = 0, roleGen = this._roleGen) {
+    if (roleGen !== this._roleGen) return
     // 代次控制:刷新/切品类会作废在途的旧响应,晚到的旧分页不能覆盖新列表
-    const gen = this._gen = (this._gen || 0) + 1
+    const gen = this._poolGen = (this._poolGen || 0) + 1
     this._loading = true
     if (!this.data.myLocation) {
       try {
         const loc = await wx.getLocation({ type: 'gcj02' })
+        if (roleGen !== this._roleGen || gen !== this._poolGen) return
         this.setData({ myLocation: { latitude: loc.latitude, longitude: loc.longitude } })
       } catch (e) { /* 拒绝定位则不显示距离,距离排序退化为最新排序 */ }
     }
 
     try {
       const res = await callFn('getOrders', { action: 'pool', page, category: this.data.activeCat })
-      if (gen !== this._gen) return
+      if (roleGen !== this._roleGen || gen !== this._poolGen) return
       const my = this.data.myLocation
       const today = formatDate(new Date())
       const tomorrow = formatDate(new Date(Date.now() + 86400000))
@@ -111,9 +127,9 @@ Page({
       })
       this.applySort()
     } catch (e) {
-      if (gen === this._gen) this.setData({ loaded: true, loadError: true })
+      if (roleGen === this._roleGen && gen === this._poolGen) this.setData({ loaded: true, loadError: true })
     } finally {
-      if (gen === this._gen) this._loading = false
+      if (roleGen === this._roleGen && gen === this._poolGen) this._loading = false
     }
   },
 
@@ -128,7 +144,7 @@ Page({
   switchCat(e) {
     const key = e.currentTarget.dataset.key
     if (key === this.data.activeCat) return
-    this.setData({ activeCat: key, loaded: false, orders: [], showOrders: [] }, () => this.loadPool(0))
+    this.setData({ activeCat: key, loaded: false, orders: [], showOrders: [] }, () => this.loadPool(0, this._roleGen))
   },
 
   toggleSort() {
@@ -136,7 +152,7 @@ Page({
     this.applySort()
   },
 
-  retryLoad() { this.loadPool(0) },
+  retryLoad() { this.loadPool(0, this._roleGen) },
   goApply() { wx.navigateTo({ url: '/pages/masterApply/masterApply' }) },
   goDetail(e) { wx.navigateTo({ url: `/pages/orderDetail/orderDetail?id=${e.currentTarget.dataset.id}` }) },
   callService() { wx.makePhoneCall({ phoneNumber: config.SERVICE_PHONE }) },
