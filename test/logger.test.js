@@ -92,6 +92,45 @@ describe('输出格式与 PII 守护', () => {
     expect(line.safe).toEqual({ requestId: 'req-1', correlationId: 'corr-1', orderId: 'o1' })
   })
 
+  test('所有敏感字段类别都按规范化键识别 underscore/hyphen/camelCase', () => {
+    const rawPhone = '13800138000'
+    const rawAddress = '北京市朝阳区建国路88号'
+    const rawFileId = 'cloud://env-1/orders/o-key-shape/photo.jpg'
+    const rawPerson = '张三'
+    const rawEmail = 'person@example.com'
+    const rawIdCard = '11010519491231002X'
+    const [line] = capture('log', () => log.info('key shapes', {
+      phone_number: rawPhone, 'phone-number': rawPhone, phoneNumber: rawPhone,
+      address_detail: rawAddress, 'address-detail': rawAddress, addressDetail: rawAddress,
+      file_id: rawFileId, 'file-id': rawFileId, fileId: rawFileId,
+      cloud_path: rawFileId, 'cloud-path': rawFileId, cloudPath: rawFileId,
+      real_name: rawPerson, 'real-name': rawPerson, realName: rawPerson,
+      contact_name: rawPerson, 'contact-name': rawPerson, contactName: rawPerson,
+      email_address: rawEmail, 'email-address': rawEmail, emailAddress: rawEmail,
+      id_card: rawIdCard, 'id-card': rawIdCard, idCard: rawIdCard,
+      order_id: 'order-safe-shape'
+    }))
+    for (const key of ['phone_number', 'phone-number', 'phoneNumber',
+      'address_detail', 'address-detail', 'addressDetail',
+      'file_id', 'file-id', 'fileId', 'cloud_path', 'cloud-path', 'cloudPath',
+      'real_name', 'real-name', 'realName', 'contact_name', 'contact-name', 'contactName',
+      'email_address', 'email-address', 'emailAddress', 'id_card', 'id-card', 'idCard']) {
+      const kind = key.toLowerCase().includes('phone') ? 'phone'
+        : key.toLowerCase().includes('address') ? 'address'
+          : key.toLowerCase().includes('file') || key.toLowerCase().includes('cloud') ? 'file'
+            : key.toLowerCase().includes('email') ? 'email'
+              : key.toLowerCase().includes('id') ? 'id-card' : 'person'
+      expect(line[key]).toBe(`[REDACTED:${kind}]`)
+    }
+    expect(line.order_id).toBe('order-safe-shape')
+    expect(JSON.stringify(line)).not.toContain(rawPhone)
+    expect(JSON.stringify(line)).not.toContain(rawAddress)
+    expect(JSON.stringify(line)).not.toContain(rawFileId)
+    expect(JSON.stringify(line)).not.toContain(rawPerson)
+    expect(JSON.stringify(line)).not.toContain(rawEmail)
+    expect(JSON.stringify(line)).not.toContain(rawIdCard)
+  })
+
   test('保留 requestId/correlationId/traceId 与业务 ID,且 fields 不能覆盖固定字段', () => {
     const [line] = capture('log', () => log.info('real message', {
       level: 'fake', fn: 'fake', msg: 'fake', ts: 'fake',
@@ -148,6 +187,56 @@ describe('输出格式与 PII 守护', () => {
     expect(b.openid).toBe(expected)
     expect(a.openid).not.toContain(rawOpenid)
     expect(a.openid).not.toMatch(/^[a-f0-9]{64}$/)
+  })
+
+  test('无标签标准长度微信主体出现在 errMsg/stack 时也被 fail-closed 或 HMAC', () => {
+    const rawOpenid = 'oUpF8uMuAJO_M2pxb1Q9zNjWeS6o'
+    const rawUnionid = 'o6_bmjrPTlm6_2sgVt7hMZOPfL2M'
+    const shortBusinessId = 'o-user-raw-001'
+    const sdkError = new Error(`SDK failed for ${rawOpenid}; short=${shortBusinessId}`)
+    sdkError.errMsg = `upstream subject ${rawUnionid}`
+
+    const [weak] = capture('error', () => log.error('unlabelled subject', {}, sdkError))
+    expect(weak.err.errMsg).toContain('[REDACTED:subject]')
+    expect(weak.err.stack).toContain('[REDACTED:subject]')
+    expect(weak.err.stack).toContain(shortBusinessId)
+    expect(JSON.stringify(weak)).not.toContain(rawOpenid)
+    expect(JSON.stringify(weak)).not.toContain(rawUnionid)
+
+    const key = 'strong-subject-key-0123456789abcdef'
+    process.env[HMAC_ENV] = key
+    const [strong] = capture('error', () => log.error('unlabelled subject', {}, sdkError))
+    const openidHmac = `hmac-sha256:${crypto.createHmac('sha256', key)
+      .update(`subject:${rawOpenid}`, 'utf8').digest('hex')}`
+    const unionidHmac = `hmac-sha256:${crypto.createHmac('sha256', key)
+      .update(`subject:${rawUnionid}`, 'utf8').digest('hex')}`
+    expect(strong.err.errMsg).toContain(unionidHmac)
+    expect(strong.err.stack).toContain(openidHmac)
+    expect(strong.err.stack).toContain(shortBusinessId)
+    expect(JSON.stringify(strong)).not.toContain(rawOpenid)
+    expect(JSON.stringify(strong)).not.toContain(rawUnionid)
+  })
+
+  test('全局敏感正则交替调用不会因 lastIndex 残留漏检', () => {
+    const rawPhone = '13800138000'
+    const rawEmail = 'person@example.com'
+    const rawFileId = 'cloud://env-1/orders/o-regex/photo.jpg'
+    const rawOpenid = 'oUpF8uMuAJO_M2pxb1Q9zNjWeS6o'
+    const payload = `phone=${rawPhone} email=${rawEmail} file=${rawFileId} subject=${rawOpenid}`
+    const [first] = capture('log', () => log.info(payload))
+    const [plain] = capture('log', () => log.info('plain message without sensitive values'))
+    const [second] = capture('log', () => log.info(payload))
+    for (const line of [first, second]) {
+      expect(line.msg).toContain('[REDACTED:phone]')
+      expect(line.msg).toContain('[REDACTED:email]')
+      expect(line.msg).toContain('[REDACTED:file]')
+      expect(line.msg).toContain('[REDACTED:subject]')
+      expect(line.msg).not.toContain(rawPhone)
+      expect(line.msg).not.toContain(rawEmail)
+      expect(line.msg).not.toContain(rawFileId)
+      expect(line.msg).not.toContain(rawOpenid)
+    }
+    expect(plain.msg).toBe('plain message without sensitive values')
   })
 
   test('循环引用、BigInt 和抛异常 getter 不会把业务打挂', () => {

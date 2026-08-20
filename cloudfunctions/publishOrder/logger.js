@@ -35,6 +35,10 @@ const ID_CARD_RE = /(?<![\dXx])[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[
 const CLOUD_FILE_RE = /cloud:\/\/[^\s"'<>，。；;,)\]}]+/gi
 const URL_RE = /\bhttps?:\/\/[^\s"'<>，。；;,)\]}]+/gi
 const SUBJECT_LABEL_RE = /((?:open\s*[_-]?id|union\s*[_-]?id)\s*[:=]\s*)([A-Za-z0-9_-]+)/gi
+// Real WeChat OpenID/UnionID values are 28 characters, start with `o`, and use
+// this restricted alphabet. The length/prefix boundary avoids treating short
+// request or order IDs as subjects in unlabelled SDK messages and stacks.
+const WECHAT_SUBJECT_RE = /(?<![A-Za-z0-9_-])o[A-Za-z0-9_-]{27}(?![A-Za-z0-9_-])/g
 const ADDRESS_LABEL_RE = /((?:(?:详细|收货|家庭|联系)?(?:地址|住址|位置|定位)|address|location)\s*(?:是|为|[:：=])\s*)([^,，;；。.!！?？\r\n]+)/gi
 
 const SUBJECT_KEY_RE = /(?:openid|unionid)|^(?:masterid|userid|sellerid|operator|operatorid|viewer|viewerid|actor|actorid|target|owner|ownerid|createdby|updatedby|subjectid|requesterid|reviewerid|approverid|performerid|removedby|lastrunby)$/i
@@ -74,16 +78,27 @@ function pseudonymizeSubject(value) {
   }
 }
 
+function replaceRegex(text, regex, replacement) {
+  regex.lastIndex = 0
+  try { return text.replace(regex, replacement) } finally { regex.lastIndex = 0 }
+}
+
+function testRegex(regex, text) {
+  regex.lastIndex = 0
+  try { return regex.test(text) } finally { regex.lastIndex = 0 }
+}
+
 function sanitizeText(value) {
   let text = safeString(value)
-  text = text.replace(CLOUD_FILE_RE, REDACTED.file)
-  text = text.replace(URL_RE, REDACTED.url)
-  text = text.replace(PHONE_RE, REDACTED.phone)
-  text = text.replace(LANDLINE_RE, REDACTED.phone)
-  text = text.replace(EMAIL_RE, REDACTED.email)
-  text = text.replace(ID_CARD_RE, REDACTED.idCard)
-  text = text.replace(ADDRESS_LABEL_RE, (match, prefix) => prefix + REDACTED.address)
-  text = text.replace(SUBJECT_LABEL_RE, (match, prefix, subject) => prefix + pseudonymizeSubject(subject))
+  text = replaceRegex(text, CLOUD_FILE_RE, REDACTED.file)
+  text = replaceRegex(text, URL_RE, REDACTED.url)
+  text = replaceRegex(text, PHONE_RE, REDACTED.phone)
+  text = replaceRegex(text, LANDLINE_RE, REDACTED.phone)
+  text = replaceRegex(text, EMAIL_RE, REDACTED.email)
+  text = replaceRegex(text, ID_CARD_RE, REDACTED.idCard)
+  text = replaceRegex(text, ADDRESS_LABEL_RE, (match, prefix) => prefix + REDACTED.address)
+  text = replaceRegex(text, SUBJECT_LABEL_RE, (match, prefix, subject) => prefix + pseudonymizeSubject(subject))
+  text = replaceRegex(text, WECHAT_SUBJECT_RE, (subject) => pseudonymizeSubject(subject))
   return text
 }
 
@@ -99,24 +114,21 @@ function keyKind(key) {
   // targetId is a media/business document ID, while target is a user identifier.
   if (SAFE_ID_KEY_RE.test(normalized)) return 'id'
   if (SUBJECT_KEY_RE.test(normalized) || normalized === 'openid' || normalized === 'unionid') return 'subject'
-  if (PHONE_KEY_RE.test(text)) return 'phone'
-  if (ADDRESS_KEY_RE.test(text)) return 'address'
-  if (FILE_KEY_RE.test(text)) return 'file'
-  if (PERSON_KEY_RE.test(text)) return 'person'
-  if (EMAIL_KEY_RE.test(text)) return 'email'
-  if (ID_CARD_KEY_RE.test(text)) return 'idCard'
+  if (PHONE_KEY_RE.test(normalized)) return 'phone'
+  if (ADDRESS_KEY_RE.test(normalized)) return 'address'
+  if (FILE_KEY_RE.test(normalized)) return 'file'
+  if (PERSON_KEY_RE.test(normalized)) return 'person'
+  if (EMAIL_KEY_RE.test(normalized)) return 'email'
+  if (ID_CARD_KEY_RE.test(normalized)) return 'idCard'
   return null
 }
 
 function containsSensitiveKeyText(key) {
   const text = safeString(key)
   const phone = /(?<!\d)1[3-9]\d{9}(?!\d)/.test(text)
-  const email = EMAIL_RE.test(text)
-  EMAIL_RE.lastIndex = 0
-  const cloudFile = CLOUD_FILE_RE.test(text)
-  CLOUD_FILE_RE.lastIndex = 0
-  const url = URL_RE.test(text)
-  URL_RE.lastIndex = 0
+  const email = testRegex(EMAIL_RE, text)
+  const cloudFile = testRegex(CLOUD_FILE_RE, text)
+  const url = testRegex(URL_RE, text)
   return phone || email || cloudFile || url
 }
 
