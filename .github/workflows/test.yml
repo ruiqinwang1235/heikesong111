@@ -16,6 +16,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run lint
-      - run: npm test
+      - run: npm run test:coverage
+      # 模板仓库的占位配置在普通 CI 中必须保持可见但不能让 PR 恒红；严格 --check 见 release-preflight.yml。
+      - run: node scripts/preflight.js --json
       # _shared 母本与各云函数目录副本必须一致(改母本忘跑 sync 脚本时在这里拦下)
       - run: node scripts/sync-shared.js --check

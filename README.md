@@ -66,9 +66,20 @@ aircon-bang/
 npm install
 npm test        # 全量离线测试,不需要微信开发者工具/云环境
 npm run lint
+node scripts/preflight.js --check  # 发布前静态门禁,占位配置会明确失败
 ```
 
 改动 `cloudfunctions/_shared/` 后执行 `node scripts/sync-shared.js`,把母本同步到各云函数目录(CI 会校验一致性)。
+
+### 发布前预检
+
+`node scripts/preflight.js --check` 只读取仓库，不连接网络或真实云环境。它会检查占位 AppID/云环境/运营配置/订阅消息模板、云函数入口和 lockfile、OpenAPI 权限声明、索引声明、媒体审核回调与定时器声明，以及仓库能证明的结构化日志关联键。需要给 CI 或其他工具消费时使用 `node scripts/preflight.js --check --json`；JSON 报告不会回显配置值或个人信息。
+
+离线脚本和两个 GitHub Actions workflow 固定使用 Node 20（`package.json` 与根 lockfile 要求 `>=20 <21`，`setup-node` 使用 `20`），preflight 会检查这组 runtime 契约。它不等于微信云函数控制台的实际运行时已验证；发布前仍要在控制台核实云函数目标运行时，冷启动表现和 SDK 事务行为也不能由本地测试冒充已验证。
+
+模板仓库故意保留占位配置，所以严格模式在普通 PR 中应当失败；普通 CI 只运行非阻断的 `node scripts/preflight.js --json`，严格 `--check` 由手动触发的 `.github/workflows/release-preflight.yml` 使用 runner 临时配置目录执行。也可以用 `--root <临时 fixture> --config-root <临时配置目录>` 对测试配置运行同一门禁；通过只代表静态材料齐全，真实云环境权限、控制台索引/回调/模板、云函数上传和真机流程仍须按后文步骤验证。完整的机器可读声明和边界见 [`docs/DEPLOYMENT_PREFLIGHT.md`](docs/DEPLOYMENT_PREFLIGHT.md)。
+
+CI 通过一次 `npm run test:coverage` 执行全量离线测试和覆盖率检查，Jest 全局门槛为 Lines >= 80%、Statements >= 78%、Branches >= 70%、Functions >= 65%；`npm test` 仍保留为本地不带覆盖率的快捷命令。云控制台、真机和异步回调路径仍不应被离线覆盖率冒充为已验证；新增可离线验证的脚本应先补 fixture 测试，再引入更细的按目录阈值。
 
 ## 部署步骤(第一次约 1-2 小时)
 

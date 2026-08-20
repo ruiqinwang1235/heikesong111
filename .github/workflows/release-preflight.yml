@@ -1,0 +1,32 @@
+name: release-preflight
+
+on:
+  workflow_dispatch:
+
+jobs:
+  strict-preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run test:coverage
+      - run: node scripts/sync-shared.js --check
+      # Secrets are written only to RUNNER_TEMP. They are never committed or printed by the checker.
+      - name: Prepare ephemeral release config
+        env:
+          PREFLIGHT_APPID: ${{ secrets.MINIPROGRAM_APPID }}
+          PREFLIGHT_CLOUD_ENV: ${{ secrets.MINIPROGRAM_CLOUD_ENV }}
+          PREFLIGHT_COMPANY_NAME: ${{ secrets.MINIPROGRAM_COMPANY_NAME }}
+          PREFLIGHT_SERVICE_PHONE: ${{ secrets.MINIPROGRAM_SERVICE_PHONE }}
+          PREFLIGHT_TPL_NEW_ORDER: ${{ secrets.MINIPROGRAM_TPL_NEW_ORDER }}
+          PREFLIGHT_TPL_ORDER_TAKEN: ${{ secrets.MINIPROGRAM_TPL_ORDER_TAKEN }}
+          PREFLIGHT_TPL_ORDER_FINISH: ${{ secrets.MINIPROGRAM_TPL_ORDER_FINISH }}
+          PREFLIGHT_TPL_ORDER_REJECTED: ${{ secrets.MINIPROGRAM_TPL_ORDER_REJECTED }}
+        run: node scripts/write-preflight-config.js "$RUNNER_TEMP/aircon-release-config"
+      - name: Strict static preflight
+        run: node scripts/preflight.js --check --config-root "$RUNNER_TEMP/aircon-release-config"
