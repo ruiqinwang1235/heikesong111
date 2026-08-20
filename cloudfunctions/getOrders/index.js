@@ -7,6 +7,7 @@ const db = cloud.database()
 const _ = db.command
 
 const { STATUS, ACTIVE_STATUSES, normalizeCity } = require('./biz')
+const moderation = require('./moderation')
 
 // 分页大小:响应带 hasMore,前端据此判断而不是对比魔法数字
 const PAGE_SIZE = 20
@@ -81,8 +82,9 @@ const actions = {
     const cats = master.categories || []
     const catFilter = category && cats.includes(category) ? category : _.in(cats)
 
-    const data = (await db.collection('orders').where({
+  const data = (await db.collection('orders').where({
       status: STATUS.PUBLISHED,
+      moderationState: moderation.MODERATION_STATE.APPROVED,
       // 城市按归一化匹配键:师傅手填"青岛"能看到定位"青岛市"的单;
       // 老档案没有 cityKey 时现算兜底(cityName 老订单需 admin backfillCityKeys 回填)
       cityKey: master.cityKey || normalizeCity(master.serviceCity),
@@ -93,6 +95,7 @@ const actions = {
       publishedAt: _.gt(new Date(Date.now() - 48 * 3600 * 1000)),
       expectEnd: _.gt(new Date())
     }).orderBy('publishedAt', 'desc').skip(page * PAGE_SIZE).limit(PAGE_SIZE).get()).data
+      .filter(order => moderation.isPublicApproved(order, moderation.TARGET_TYPE.ORDER))
 
     // 列表不下发照片:池卡片不展示图,原始 fileID 的路径里却带着发单用户 openid,
     // 既泄露持久标识又白费流量;详情页再按需换临时链接。只给 photoCount 供"有图"角标之类使用
@@ -130,7 +133,7 @@ const actions = {
       return { ok: true, data: await withTempPhotoURLs(order), role: isOwner ? 'user' : 'master', review, masterStats }
     }
 
-    if (order.status === STATUS.PUBLISHED) {
+    if (order.status === STATUS.PUBLISHED && moderation.isPublicApproved(order, moderation.TARGET_TYPE.ORDER)) {
       const master = (await db.collection('masters').where({ openid }).get()).data[0]
       // 围观视角与订单池同规则:同城 + 品类在能力范围内
       // 城市比较用归一化键,两侧都带"缺 cityKey 现算"的兜底

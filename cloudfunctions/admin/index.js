@@ -6,6 +6,7 @@ const db = cloud.database()
 const _ = db.command
 
 const { STATUS, normalizeCity, LISTING_STATUS } = require('./biz')
+const moderation = require('./moderation')
 // 集合清单唯一源 _shared/collections.js,与 login.ensureCollections 共用
 const { AUTO_COLLECTIONS } = require('./collections')
 const deleteFilesStrict = require('./storage')(cloud)
@@ -217,9 +218,32 @@ const actions = {
 
   async auditMaster({ masterId, pass, reason = '' }, openid) {
     if (!masterId) return bad('参数错误')
+    let master = null
+    if (pass) {
+      master = await moderation.getTarget(db, moderation.TARGET_TYPE.MASTER_QUALIFICATION, masterId)
+      if (!moderation.isPublicApproved(master, moderation.TARGET_TYPE.MASTER_QUALIFICATION)) {
+        const state = master && master.qualificationModerationState
+        const message = state === moderation.MODERATION_STATE.RISKY
+          ? '资质内容审核未通过,请先处理违规材料'
+          : state === moderation.MODERATION_STATE.REVIEW
+            ? '资质内容需要人工复核,暂不能批准'
+            : state === moderation.MODERATION_STATE.DEAD_LETTER
+              ? '资质审核任务已进入死信,请人工处理后再批准'
+              : state === moderation.MODERATION_STATE.UNKNOWN
+                ? '资质审核结果未知,暂不能批准'
+                : '资质内容尚未完成审核,暂不能批准'
+        return bad(message)
+      }
+    }
     // 前置态条件更新:只有 pending 可被审,防两管理员同时操作互相覆盖
     // operator/auditedAt 审计留痕:资质审核涉及敏感个人信息处理决定,须可追溯
-    const res = await db.collection('masters').where({ _id: masterId, status: 'pending' }).update({
+    const where = { _id: masterId, status: 'pending' }
+    if (pass) {
+      where.qualificationModerationState = moderation.MODERATION_STATE.APPROVED
+      where.qualificationModerationVersion = master.qualificationModerationVersion
+      where.qualificationModerationApprovedVersion = master.qualificationModerationVersion
+    }
+    const res = await db.collection('masters').where(where).update({
       data: Object.assign(
         pass
           ? { status: 'approved', rejectReason: '' }

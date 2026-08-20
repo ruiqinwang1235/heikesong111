@@ -5,6 +5,7 @@ const db = cloud.database()
 
 const { STATUS, normalizeCity } = require('./biz')
 const log = require('./logger')('grabOrder')
+const moderation = require('./moderation')
 
 function bad(msg) { return { ok: false, msg } }
 
@@ -21,12 +22,23 @@ exports.main = async (event) => {
     return bad('会员已到期,请联系平台续费后接单')
   }
 
+  // 取号是独立的业务入口，不能只依赖订单池隐藏：攻击者知道 orderId
+  // 时仍必须满足当前审核版本已聚合通过。缺字段/旧版本一律拒绝。
+  const candidate = await moderation.getTarget(db, moderation.TARGET_TYPE.ORDER, orderId)
+  if (!moderation.isPublicApproved(candidate, moderation.TARGET_TYPE.ORDER)) {
+    return bad('订单正在审核或暂不可接单')
+  }
+  const moderationVersion = candidate.moderationVersion
+
   // 原子抢单:仅当订单仍是"待接单"、同城、未过期且不是自己发的,才写入接单信息
   // cityKey 条件封死绕过订单池直接跨城抢单(归一化匹配键,);
   // publishedAt 条件兜住定时器间隙内的过期单
   const res = await db.collection('orders').where({
     _id: orderId,
     status: STATUS.PUBLISHED,
+    moderationState: moderation.MODERATION_STATE.APPROVED,
+    moderationVersion,
+    moderationApprovedVersion: moderationVersion,
     userOpenid: db.command.neq(OPENID),
     cityKey: master.cityKey || normalizeCity(master.serviceCity),
     category: db.command.in(master.categories || []),

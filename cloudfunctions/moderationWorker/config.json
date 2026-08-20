@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "openapi": [
+      "security.msgSecCheck",
+      "security.mediaCheckAsync"
+    ]
+  },
+  "triggers": [
+    {
+      "name": "moderation-minute",
+      "type": "timer",
+      "config": "0 */1 * * * * *"
+    }
+  ],
+  "access": {
+    "clientCallable": false,
+    "internalTokenEnv": "MODERATION_WORKER_TOKEN"
+  }
+}

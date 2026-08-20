@@ -10,6 +10,7 @@ const crypto = require('crypto')
 
 const { LISTING_STATUS, LISTING_ENUMS } = require('./biz')
 const log = require('./logger')('getListings')
+const moderation = require('./moderation')
 
 // 分页大小:响应带 hasMore,前端据此判断而不是对比魔法数字
 const PAGE_SIZE = 20
@@ -22,11 +23,11 @@ function bad(msg) { return { ok: false, msg } }
 // 不带原始 photos(fileID 路径含卖家 openid)——封面经换链后以 cover 单字段下发
 const LIST_FIELDS = ['_id', 'condition', 'title', 'brand', 'unitType', 'hp', 'priceYuan', 'usedGrade', 'cityName', 'createdAt']
 // 我的列表 = LIST + 状态与原因(卖家管理页要渲染操作按钮和系统下架原因)
-const OWNER_LIST_FIELDS = [...LIST_FIELDS, 'status', 'photosRisk', 'offShelfReason', 'removedReason']
+const OWNER_LIST_FIELDS = [...LIST_FIELDS, 'status', 'photosRisk', 'offShelfReason', 'removedReason', 'moderationState', 'moderationVersion', 'moderationApprovedVersion', 'moderationReason']
 // 围观详情 = LIST + 详情正文;sellerVerified/sellerStats 实时派生不落库
 const DETAIL_PUBLIC_FIELDS = [...LIST_FIELDS, 'listingNo', 'desc', 'photos', 'usedYears', 'status', 'sellerDisplayName']
 // 本人详情 = 围观 + 原因与时间戳
-const DETAIL_OWNER_FIELDS = [...DETAIL_PUBLIC_FIELDS, 'photosRisk', 'offShelfReason', 'removedReason', 'updatedAt', 'offShelfAt', 'relistedAt', 'soldAt', 'removedAt']
+const DETAIL_OWNER_FIELDS = [...DETAIL_PUBLIC_FIELDS, 'photosRisk', 'offShelfReason', 'removedReason', 'updatedAt', 'offShelfAt', 'relistedAt', 'soldAt', 'removedAt', 'moderationState', 'moderationVersion', 'moderationApprovedVersion', 'moderationReason']
 
 function pick(listing, fields) {
   const out = {}
@@ -81,10 +82,14 @@ async function withTempPhotoURLs(data, { strict = false } = {}) {
 // 卖家展示头像实时派生换链(与 sellerVerified 同口径):fileID 路径含卖家 openid,
 // 只下临时链接,换链失败回退空串由前端显示文字头像。
 // 调用时机放在各返回分支里(详情的早退错误路径不白换链)
-async function sellerAvatarUrl(seller) {
-  if (!seller || !seller.avatarPhoto) return ''
+async function sellerAvatarUrl(seller, { restricted = false } = {}) {
+  if (!seller) return ''
+  const avatar = restricted
+    ? seller.avatarPhoto
+    : (moderation.isPublicAvatarApproved(seller) ? seller.avatarApprovedPhoto : '')
+  if (!avatar) return ''
   try {
-    const { fileList } = await cloud.getTempFileURL({ fileList: [seller.avatarPhoto] })
+    const { fileList } = await cloud.getTempFileURL({ fileList: [avatar] })
     return (fileList[0] && fileList[0].tempFileURL) || ''
   } catch (e) { return '' }
 }
@@ -92,10 +97,11 @@ async function sellerAvatarUrl(seller) {
 const actions = {
   // 市场列表:只出在售;condition 合法时叠加新机/二手筛选
   async market({ page = 0, condition = '' }) {
-    const where = { status: LISTING_STATUS.ON_SALE }
+    const where = { status: LISTING_STATUS.ON_SALE, moderationState: moderation.MODERATION_STATE.APPROVED }
     if (condition && LISTING_ENUMS.CONDITIONS.includes(condition)) where.condition = condition
     const rows = (await db.collection('listings').where(where)
       .orderBy('createdAt', 'desc').skip(page * PAGE_SIZE).limit(PAGE_SIZE).get()).data
+      .filter(listing => moderation.isPublicApproved(listing, moderation.TARGET_TYPE.LISTING))
     const data = await withCovers(rows, rows.map(r => pick(r, LIST_FIELDS)), { strict: true })
     return { ok: true, data, hasMore: rows.length === PAGE_SIZE }
   },
@@ -124,12 +130,13 @@ const actions = {
 
     if (isOwner) {
       const data = await withTempPhotoURLs(pick(listing, DETAIL_OWNER_FIELDS))
-      return { ok: true, data, isOwner: true, sellerVerified, sellerStats, sellerAvatar: await sellerAvatarUrl(seller) }
+      return { ok: true, data, isOwner: true, sellerVerified, sellerStats, sellerAvatar: await sellerAvatarUrl(seller, { restricted: true }) }
     }
     if (listing.deleting) return bad('商品不存在或已删除')
     if (listing.status !== LISTING_STATUS.ON_SALE && listing.status !== LISTING_STATUS.SOLD) {
       return bad('该商品已下架')
     }
+    if (!moderation.isPublicApproved(listing, moderation.TARGET_TYPE.LISTING)) return bad('该商品正在审核或暂不可见')
     const data = await withTempPhotoURLs(pick(listing, DETAIL_PUBLIC_FIELDS), { strict: true })
     return { ok: true, data, isOwner: false, sellerVerified, sellerStats, sellerAvatar: await sellerAvatarUrl(seller) }
   },
@@ -141,6 +148,7 @@ const actions = {
     const listing = (await db.collection('listings').doc(listingId).get().catch(() => ({ data: null }))).data
     if (!listing || listing.deleting) return bad('商品不存在或已删除')
     if (listing.status !== LISTING_STATUS.ON_SALE) return bad('该商品已下架或售出')
+    if (!moderation.isPublicApproved(listing, moderation.TARGET_TYPE.LISTING)) return bad('商品正在审核,暂不可联系')
     if (listing.sellerOpenid === openid) return bad('这是您自己发布的商品')
 
     const seller = (await db.collection('masters').where({ openid: listing.sellerOpenid }).get()).data[0]

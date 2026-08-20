@@ -18,11 +18,13 @@ const MAP = {
   // 违规媒体处置:回调实时处置与 cron 补偿重放共用(评审时序重构)
   'mediaApply.js': ['mediaCheckCallback', 'cronTimeout'],
   'collections.js': ['login', 'admin'],
+  'moderation.js': ['admin', 'applyMaster', 'getListings', 'getOrders', 'grabOrder',
+                    'mediaCheckCallback', 'publishListing', 'publishOrder', 'moderationWorker'],
   // 日志同步到全部云函数:console.error 逐步迁移,新函数直接用
   'logger.js': ['login', 'publishOrder', 'getOrders', 'grabOrder', 'finishOrder', 'confirmOrder',
                 'cancelOrder', 'submitReview', 'applyMaster', 'complain', 'requestDeletion',
                 'admin', 'cronTimeout', 'mediaCheckCallback', 'registerUpload',
-                'publishListing', 'getListings', 'updateListing']
+                'publishListing', 'getListings', 'updateListing', 'moderationWorker']
 }
 
 function forEachCopy(fn) {

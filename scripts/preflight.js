@@ -19,7 +19,7 @@ const EXPECTED_FUNCTIONS = [
   'admin', 'applyMaster', 'cancelOrder', 'complain', 'confirmOrder', 'cronTimeout',
   'finishOrder', 'getListings', 'getOrders', 'grabOrder', 'login', 'mediaCheckCallback',
   'publishListing', 'publishOrder', 'registerUpload', 'requestDeletion', 'submitReview',
-  'updateListing'
+  'updateListing', 'moderationWorker'
 ]
 
 const TEMPLATE_DEFINITIONS = [
@@ -31,6 +31,7 @@ const TEMPLATE_DEFINITIONS = [
 
 const REQUIRED_INDEXES = [
   { collection: 'orders', fields: [['status', 'asc'], ['cityKey', 'asc'], ['category', 'asc'], ['publishedAt', 'desc']] },
+  { collection: 'orders', fields: [['status', 'asc'], ['moderationState', 'asc'], ['cityKey', 'asc'], ['category', 'asc'], ['publishedAt', 'desc']] },
   { collection: 'orders', fields: [['userOpenid', 'asc'], ['publishedAt', 'desc']] },
   { collection: 'orders', fields: [['masterOpenid', 'asc'], ['acceptedAt', 'desc']] },
   { collection: 'orders', fields: [['status', 'asc'], ['publishedAt', 'asc']] },
@@ -43,16 +44,26 @@ const REQUIRED_INDEXES = [
   { collection: 'complaints', fields: [['orderId', 'asc'], ['status', 'asc']] },
   { collection: 'complaints', fields: [['fromOpenid', 'asc'], ['createdAt', 'desc']] },
   { collection: 'listings', fields: [['status', 'asc'], ['createdAt', 'desc']] },
+  { collection: 'listings', fields: [['status', 'asc'], ['moderationState', 'asc'], ['createdAt', 'desc']] },
   { collection: 'listings', fields: [['status', 'asc'], ['condition', 'asc'], ['createdAt', 'desc']] },
   { collection: 'listings', fields: [['sellerOpenid', 'asc'], ['createdAt', 'desc']] },
   { collection: 'listings', fields: [['sellerOpenid', 'asc'], ['status', 'asc']] },
-  { collection: 'contact_logs', fields: [['viewerOpenid', 'asc']] }
+  { collection: 'contact_logs', fields: [['viewerOpenid', 'asc']] },
+  { collection: 'moderation_jobs', fields: [['traceId', 'asc'], ['createdAt', 'asc']] },
+  { collection: 'moderation_jobs', fields: [['status', 'asc'], ['nextRetryAt', 'asc'], ['_id', 'asc']] },
+  { collection: 'moderation_callback_inbox', fields: [['status', 'asc'], ['nextRetryAt', 'asc'], ['_id', 'asc']] },
+  { collection: 'outbox_events', fields: [['targetId', 'asc'], ['targetVersion', 'asc'], ['status', 'asc']] }
 ]
 
 const REQUIRED_CALLBACK = {
   name: 'mediaCheckCallback',
   event: 'wxa_media_check',
-  mode: 'cloud-function',
+  mode: 'hmac-adapter',
+  auth: 'hmac-shared-secret',
+  adapter: 'hmac-gateway',
+  secretEnv: 'MODERATION_CALLBACK_HMAC_KEY',
+  adapterRequired: true,
+  clientCallable: false,
   requiredBeforeRelease: true
 }
 
@@ -61,6 +72,15 @@ const REQUIRED_TRIGGER = {
   name: 'hourly-timeout',
   type: 'timer',
   config: '0 0 * * * * *'
+}
+
+const REQUIRED_MODERATION_TRIGGER = {
+  functionName: 'moderationWorker',
+  name: 'moderation-minute',
+  type: 'timer',
+  config: '0 */1 * * * * *',
+  source: 'cloud.timer',
+  clientCallable: false
 }
 
 const GUARDED_LOGGER_FUNCTIONS = [
@@ -304,11 +324,7 @@ function checkManifest(manifest, checks) {
 
   const callbacks = manifest && Array.isArray(manifest.callbacks) ? manifest.callbacks : []
   const callbackMatches = callbacks.some(callback =>
-    isRecord(callback) && REQUIRED_CALLBACK &&
-    callback.name === REQUIRED_CALLBACK.name &&
-    callback.event === REQUIRED_CALLBACK.event &&
-    callback.mode === REQUIRED_CALLBACK.mode &&
-    callback.requiredBeforeRelease === REQUIRED_CALLBACK.requiredBeforeRelease
+    isRecord(callback) && Object.keys(REQUIRED_CALLBACK).every(key => callback[key] === REQUIRED_CALLBACK[key])
   )
   addCheck(
     checks,
@@ -319,15 +335,19 @@ function checkManifest(manifest, checks) {
   )
 
   const triggers = manifest && Array.isArray(manifest.triggers) ? manifest.triggers : []
-  const triggerMatches = triggers.some(trigger =>
+  const cronTriggerMatches = triggers.some(trigger =>
     isRecord(trigger) && Object.keys(REQUIRED_TRIGGER).every(key => trigger[key] === REQUIRED_TRIGGER[key])
   )
+  const moderationTriggerMatches = triggers.some(trigger =>
+    isRecord(trigger) && Object.keys(REQUIRED_MODERATION_TRIGGER).every(key => trigger[key] === REQUIRED_MODERATION_TRIGGER[key])
+  )
+  const triggerMatches = cronTriggerMatches && moderationTriggerMatches
   addCheck(
     checks,
     'manifest.triggers',
     triggerMatches ? 'pass' : 'fail',
-    triggerMatches ? '定时器触发器声明完整' : '缺少 cronTimeout 定时器触发器声明',
-    triggerMatches ? undefined : { required: [REQUIRED_TRIGGER.name] }
+    triggerMatches ? '定时器与内容审核 worker 触发器声明完整' : '缺少 cronTimeout 或 moderationWorker 定时器触发器声明',
+    triggerMatches ? undefined : { required: [REQUIRED_TRIGGER.name, REQUIRED_MODERATION_TRIGGER.name] }
   )
 
   const observability = manifest && isRecord(manifest.observability) ? manifest.observability : {}
@@ -680,12 +700,64 @@ function checkTrigger(rootDir, checks) {
     trigger.name === REQUIRED_TRIGGER.name &&
     trigger.type === REQUIRED_TRIGGER.type &&
     trigger.config === REQUIRED_TRIGGER.config)
+  const workerRel = 'cloudfunctions/moderationWorker/config.json'
+  const workerResult = readJson(rootDir, workerRel)
+  const workerConfig = workerResult.value
+  const workerTriggers = isRecord(workerConfig) && Array.isArray(workerConfig.triggers) ? workerConfig.triggers : []
+  const workerMatch = workerTriggers.some(trigger => isRecord(trigger) &&
+    trigger.name === REQUIRED_MODERATION_TRIGGER.name &&
+    trigger.type === REQUIRED_MODERATION_TRIGGER.type &&
+    trigger.config === REQUIRED_MODERATION_TRIGGER.config)
+  const workerClientClosed = isRecord(workerConfig) && isRecord(workerConfig.access) && workerConfig.access.clientCallable === false
+  const configMatch = match && workerMatch && workerClientClosed
   addCheck(
     checks,
     'cloudfunctions.trigger',
-    match ? 'pass' : 'fail',
-    match ? 'cronTimeout 定时器配置与发布声明一致' : 'cronTimeout 缺少约定的 hourly-timeout 定时器配置',
-    match ? undefined : { files: [rel] }
+    configMatch ? 'pass' : 'fail',
+    configMatch ? 'cronTimeout 与 moderationWorker 定时器配置完整且 worker 关闭客户端调用' : 'cronTimeout/moderationWorker 定时器或 worker ACL 声明缺失',
+    configMatch ? undefined : { files: [rel, workerRel] }
+  )
+}
+
+function checkModerationContracts(rootDir, checks, sources) {
+  const shared = readText(rootDir, 'cloudfunctions/_shared/moderation.js') || ''
+  const callbackSource = sources.mediaCheckCallback || ''
+  const workerSource = sources.moderationWorker || ''
+  const callbackConfigResult = readJson(rootDir, 'cloudfunctions/mediaCheckCallback/config.json')
+  const callbackConfig = callbackConfigResult.value
+  const callback = isRecord(callbackConfig) && isRecord(callbackConfig.callback) ? callbackConfig.callback : {}
+  const problems = []
+  for (const status of ['queued', 'submitting', 'pending_callback', 'pass', 'review', 'risky', 'unknown', 'dead_letter', 'superseded']) {
+    if (!shared.includes("'" + status + "'")) problems.push('moderation_jobs.status:' + status)
+  }
+  if (!shared.includes('MODERATION_CALLBACK_HMAC_KEY') || !shared.includes('verifyCallbackEnvelope')) problems.push('callback HMAC fail-closed')
+  if (!shared.includes('payloadDigest') || !shared.includes('signatureDigest') || /\n\s+payload:\s+extracted\.payload\b/.test(shared)) {
+    problems.push('callback inbox payload minimization')
+  }
+  if (callbackConfigResult.error || callback.ingress !== 'hmac-adapter' ||
+      callback.adapterRequired !== true || callback.auth !== 'hmac-shared-secret' ||
+      callback.secretEnv !== 'MODERATION_CALLBACK_HMAC_KEY' ||
+      !callbackConfig.access || callbackConfig.access.clientCallable !== false) {
+    problems.push('mediaCheckCallback HMAC adapter/client ACL')
+  }
+  if (!callbackSource.includes('captureCallback') || callbackSource.includes('applyMediaRisk')) problems.push('callback capture-only boundary')
+  if (!workerSource.includes('getWXContext') || !workerSource.includes('MODERATION_WORKER_TOKEN') ||
+      !workerSource.includes('moderation-minute') || !workerSource.includes('cloud.timer')) {
+    problems.push('moderationWorker source gate')
+  }
+  if (workerSource.includes('console.log') || workerSource.includes('console.warn') || workerSource.includes('console.error')) {
+    problems.push('moderationWorker bare console')
+  }
+  for (const name of ['publishOrder', 'publishListing']) {
+    const source = sources[name] || ''
+    if (/\bremove\s*\(/.test(source) && /risky/i.test(source)) problems.push(name + ':risky target removal')
+  }
+  addCheck(
+    checks,
+    'moderation.contracts',
+    problems.length ? 'fail' : 'pass',
+    problems.length ? '内容审核 fail-closed/回调 adapter/worker 契约缺失' : '内容审核任务、回调脱敏、adapter 与 worker 来源闸静态声明完整',
+    problems.length ? { invalid: sorted(problems) } : undefined
   )
 }
 
@@ -794,6 +866,7 @@ function runPreflight(options = {}) {
   scanOpenapiPermissions(rootDir, checks, cloud.observed)
   checkTemplateSources(checks, cloud.sources)
   checkTrigger(rootDir, checks)
+  checkModerationContracts(rootDir, checks, cloud.sources)
   checkObservability(rootDir, checks, cloud.sources)
 
   const failures = checks.filter(check => check.status === 'fail')

@@ -13,10 +13,10 @@ node scripts/preflight.js --check --json
 ## 这套门禁能证明什么
 
 - `project.config.json` 的 AppID 已不是占位值且符合形状，`miniprogram/utils/config.js` 的云环境、运营主体、客服电话和四个订阅消息模板已填写。
-- 小程序/云函数根目录一致；18 个云函数目录都拥有 `index.js`、`package.json`、`package-lock.json`，且 package metadata 与 lockfile 根依赖一致。
+- 小程序/云函数根目录一致；19 个云函数目录都拥有 `index.js`、`package.json`、`package-lock.json`，且 package metadata 与 lockfile 根依赖一致。
 - `cloud.openapi.*` 的静态调用与对应云函数 `config.json` 的 `permissions.openapi` 完全一致。
 - 订单池、订单、师傅、投诉、商品和取号查询所需的索引已经在仓库声明；声明与当前 README 的部署清单保持同一组字段和方向。
-- `mediaCheckCallback` 的 `wxa_media_check` 外部回调声明、`cronTimeout` 的每小时定时器声明存在且与代码目录对应。
+- `mediaCheckCallback` 只接受受控 HMAC adapter 转发的 `wxa_media_check` envelope；`moderationWorker` 的分钟级 timer、内部来源闸和 `clientCallable=false` 声明存在且与代码目录对应。原生微信回调不能直接绕过 adapter。
 - `cloudfunctions/_shared/logger.js` 导出结构化 logger，并能输出带 `level`、`fn`、`msg`、`ts` 固定字段的单行 JSON；预检通过一次受控 logger 行为探针验证这一必要契约，不绑定具体源码表达式。关键业务函数的 logger 副本和关联键锚点也受静态检查。`publishOrder` 的客户端/云函数 `requestId` 是 T0-01 的硬依赖；若当前代码尚未合入该业务实现，预检应当失败，不能用已有 `orderId/traceId` 冒充完成。
 
 四个模板键的对应关系如下，客户端配置键和云端 `config/app` 文档字段必须在真实部署时填入同一业务模板：
@@ -27,6 +27,10 @@ node scripts/preflight.js --check --json
 | `TPL_ORDER_TAKEN` | `tplOrderTaken` | `grabOrder` |
 | `TPL_ORDER_FINISH` | `tplOrderFinish` | `finishOrder` |
 | `TPL_ORDER_REJECTED` | `tplOrderRejected` | `confirmOrder` |
+
+审核部署约束：`MODERATION_CALLBACK_HMAC_KEY` 与 `MODERATION_WORKER_TOKEN` 都必须由真实环境注入且至少 32 字节。微信原生 `wxa_media_check` 事件先由受控 HMAC adapter 验签/规范化后再转发到 `mediaCheckCallback`；本仓库没有把原生事件伪称为自带该密钥。worker 原生 timer 采用约定的 `source=cloud.timer`、`triggerName=moderation-minute` 事件形状；手工内部调用必须携带强 token，客户端即使伪造同形状也会因云上下文 `OPENID` 被拒绝。真实 adapter、timer payload、ACL 和密钥配置仍未验证。
+
+`outbox_events` 仅是审核通过后的确定性业务事件 release 记录，不是完整通知发送/重试系统，也不代表微信订阅消息最终送达。
 
 ## 关联键与日志边界
 
@@ -39,9 +43,9 @@ node scripts/preflight.js --check --json
 以下项目必须在真实云环境和真机上另行完成，不能因为 `preflight` 通过就视为已验证：
 
 - 真实 AppID、云环境权限、云存储“仅创建者可读写”权限、数据库集合权限和实际索引已在云控制台生效；
-- `wxa_media_check` 消息推送已经启用并能到达 `mediaCheckCallback`；
+- 微信原生 `wxa_media_check` 消息推送、HMAC adapter 的真实签名/转发/送达链路、`mediaCheckCallback` 的 ACL 已启用并能到达回调入口；
 - 订阅消息模板已申请、字段匹配、用户已授权且线上能送达；
-- 所有云函数已“上传并部署：云端安装依赖”，`cronTimeout` 触发器已上传并运行；
+- 所有云函数已“上传并部署：云端安装依赖”，`cronTimeout` 与 `moderationWorker` 触发器已上传并运行；timer payload 是否真实符合 `source=cloud.timer/triggerName=moderation-minute` 仍未验证；
 - 两部手机的登录、并发抢单、媒体审核回调、订单闭环、买空调取号和删除账号流程。
 
 <!-- PREFLIGHT-MANIFEST
@@ -60,6 +64,7 @@ node scripts/preflight.js --check --json
     "grabOrder",
     "login",
     "mediaCheckCallback",
+    "moderationWorker",
     "publishListing",
     "publishOrder",
     "registerUpload",
@@ -79,13 +84,32 @@ node scripts/preflight.js --check --json
     { "clientKey": "TPL_ORDER_REJECTED", "serverKey": "tplOrderRejected", "functionName": "confirmOrder" }
   ],
   "callbacks": [
-    { "name": "mediaCheckCallback", "event": "wxa_media_check", "mode": "cloud-function", "requiredBeforeRelease": true }
+    {
+      "name": "mediaCheckCallback",
+      "event": "wxa_media_check",
+      "mode": "hmac-adapter",
+      "auth": "hmac-shared-secret",
+      "adapter": "hmac-gateway",
+      "secretEnv": "MODERATION_CALLBACK_HMAC_KEY",
+      "adapterRequired": true,
+      "clientCallable": false,
+      "requiredBeforeRelease": true
+    }
   ],
   "triggers": [
-    { "functionName": "cronTimeout", "name": "hourly-timeout", "type": "timer", "config": "0 0 * * * * *" }
+    { "functionName": "cronTimeout", "name": "hourly-timeout", "type": "timer", "config": "0 0 * * * * *" },
+    {
+      "functionName": "moderationWorker",
+      "name": "moderation-minute",
+      "type": "timer",
+      "config": "0 */1 * * * * *",
+      "source": "cloud.timer",
+      "clientCallable": false
+    }
   ],
   "indexes": [
     { "collection": "orders", "fields": [["status", "asc"], ["cityKey", "asc"], ["category", "asc"], ["publishedAt", "desc"]] },
+    { "collection": "orders", "fields": [["status", "asc"], ["moderationState", "asc"], ["cityKey", "asc"], ["category", "asc"], ["publishedAt", "desc"]] },
     { "collection": "orders", "fields": [["userOpenid", "asc"], ["publishedAt", "desc"]] },
     { "collection": "orders", "fields": [["masterOpenid", "asc"], ["acceptedAt", "desc"]] },
     { "collection": "orders", "fields": [["status", "asc"], ["publishedAt", "asc"]] },
@@ -98,18 +122,31 @@ node scripts/preflight.js --check --json
     { "collection": "complaints", "fields": [["orderId", "asc"], ["status", "asc"]] },
     { "collection": "complaints", "fields": [["fromOpenid", "asc"], ["createdAt", "desc"]] },
     { "collection": "listings", "fields": [["status", "asc"], ["createdAt", "desc"]] },
+    { "collection": "listings", "fields": [["status", "asc"], ["moderationState", "asc"], ["createdAt", "desc"]] },
     { "collection": "listings", "fields": [["status", "asc"], ["condition", "asc"], ["createdAt", "desc"]] },
     { "collection": "listings", "fields": [["sellerOpenid", "asc"], ["createdAt", "desc"]] },
     { "collection": "listings", "fields": [["sellerOpenid", "asc"], ["status", "asc"]] },
-    { "collection": "contact_logs", "fields": [["viewerOpenid", "asc"]] }
+    { "collection": "contact_logs", "fields": [["viewerOpenid", "asc"]] },
+    { "collection": "moderation_jobs", "fields": [["traceId", "asc"], ["createdAt", "asc"]] },
+    { "collection": "moderation_jobs", "fields": [["status", "asc"], ["nextRetryAt", "asc"], ["_id", "asc"]] },
+    { "collection": "moderation_callback_inbox", "fields": [["status", "asc"], ["nextRetryAt", "asc"], ["_id", "asc"]] },
+    { "collection": "outbox_events", "fields": [["targetId", "asc"], ["targetVersion", "asc"], ["status", "asc"]] }
   ],
   "observability": {
     "structuredLogger": "cloudfunctions/_shared/logger.js",
     "fixedFields": ["level", "fn", "msg", "ts"],
     "correlationKeys": ["orderId", "listingId", "requestId", "traceId"],
     "requestIdFlows": ["publishListing", "admin.grantMember"],
-    "traceIdFlows": ["publishOrder", "applyMaster", "mediaCheckCallback", "cronTimeout"],
-    "notProven": ["generic correlationId propagation", "cloud console state", "real-device flow"]
+    "traceIdFlows": ["publishOrder", "applyMaster", "mediaCheckCallback", "moderationWorker"],
+    "notProven": [
+      "generic correlationId propagation",
+      "cloud console state",
+      "real-device flow",
+      "native wxa_media_check to HMAC adapter delivery",
+      "moderationWorker native timer payload and ACL",
+      "MODERATION_CALLBACK_HMAC_KEY/MODERATION_WORKER_TOKEN production secret provisioning",
+      "outbox event final notification delivery"
+    ]
   }
 }
 PREFLIGHT-MANIFEST -->
