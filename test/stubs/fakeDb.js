@@ -18,20 +18,13 @@ function fakeDb(fixtures, state) {
     inc: (v) => ({ __cmd: 'inc', v }),
     pull: (v) => ({ __cmd: 'pull', v })
   }
-  // 等值匹配:Date 按时间值比较(真库行为);其余严格相等
+  // 点号字段按真库路径读取;Date 按时间值比较,其余严格相等
   const valEq = (a, b) => {
     if (a instanceof Date || b instanceof Date) {
       return a != null && b != null && new Date(a).getTime() === new Date(b).getTime()
     }
     return a === b
   }
-  const matches = (row, q) => Object.entries(q).every(([k, v]) => {
-    if (v && v.__cmd === 'in') return v.v.includes(row[k])
-    if (v && v.__cmd === 'neq') return row[k] !== v.v
-    if (v && v.__cmd === 'gt') return row[k] > v.v
-    if (v && v.__cmd === 'lt') return row[k] < v.v
-    return valEq(row[k], v)
-  })
   const setPath = (obj, dotted, val) => {
     const parts = dotted.split('.')
     let o = obj
@@ -39,6 +32,14 @@ function fakeDb(fixtures, state) {
     o[parts[parts.length - 1]] = val
   }
   const getPath = (obj, dotted) => dotted.split('.').reduce((o, p) => (o || {})[p], obj)
+  const matches = (row, q) => Object.entries(q).every(([k, v]) => {
+    const actual = getPath(row, k)
+    if (v && v.__cmd === 'in') return v.v.includes(actual)
+    if (v && v.__cmd === 'neq') return actual !== v.v
+    if (v && v.__cmd === 'gt') return actual > v.v
+    if (v && v.__cmd === 'lt') return actual < v.v
+    return valEq(actual, v)
+  })
   const applyUpdate = (row, data) => {
     for (const [k, v] of Object.entries(data)) {
       if (v && v.__cmd === 'inc') setPath(row, k, (getPath(row, k) || 0) + v.v)

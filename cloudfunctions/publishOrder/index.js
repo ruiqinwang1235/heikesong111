@@ -3,14 +3,324 @@ const cloud = require('wx-server-sdk')
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV })
 const db = cloud.database()
 const _ = db.command
+const crypto = require('crypto')
 
 const { CATEGORY_KEYS, CATEGORY_NAMES, SLOTS, STATUS, normalizeCity } = require('./biz')
 const { makeBizNo, nextBizNo } = require('./bizNo')
 const textSafe = require('./textSafe')(cloud)
 const verifyImages = require('./mediaFile')(cloud)
 const log = require('./logger')('publishOrder')
+const REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+const DAY_MS = 24 * 60 * 60 * 1000
+const BUSINESS_OFFSET_MS = 8 * 60 * 60 * 1000
 
 function bad(msg) { return { ok: false, msg } }
+
+function normalizeRequestId(requestId) {
+  return typeof requestId === 'string' ? requestId.trim() : requestId
+}
+
+function businessDateKey(nowMs) {
+  const shifted = new Date(nowMs + BUSINESS_OFFSET_MS)
+  return Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate())
+}
+
+function isRequestPhotoPath(fileID, namespace) {
+  const marker = fileID.indexOf(namespace)
+  if (marker < 0) return false
+  // uploadFile 返回 cloud://<env>/path;也兼容测试/内部调用直接传 /path。
+  // 不能接受把合法命名空间藏在任意前缀或查询字符串中。
+  const prefix = fileID.slice(0, marker)
+  if (prefix && !/^cloud:\/\/[^/]+$/.test(prefix)) return false
+  const relative = fileID.slice(marker + namespace.length)
+  return relative && !relative.split('/').some(segment => segment === '.' || segment === '..')
+}
+
+// 请求幂等 ID:用户作用域哈希作文档 _id,避免裸 requestId 跨用户撞号/冒领。
+// 同一个 OPENID+requestId 永远映射到同一个订单,依靠 _id 唯一约束挡住并发 add。
+function makeOrderId(openid, requestId) {
+  return crypto.createHash('sha256').update(openid + ':' + normalizeRequestId(requestId)).digest('hex').slice(0, 32)
+}
+
+function makeLegacyRequestId() {
+  // 旧调用方没有重试幂等保障:每次调用都生成新键,不能把业务内容指纹冒充请求键。
+  return 'legacy-' + crypto.randomBytes(16).toString('hex')
+}
+
+// 每张图一条确定性审核任务:重试先看任务状态,并发用 pending -> submitting 条件更新抢占。
+function makeMediaCheckId(orderId, fileID) {
+  return crypto.createHash('sha256').update(orderId + ':' + fileID).digest('hex').slice(0, 32)
+}
+
+// 通知状态键只使用十六进制,可安全拼成 CloudBase 的点号路径。
+function makeNotifyKey(masterId) {
+  return crypto.createHash('sha256').update(String(masterId)).digest('hex').slice(0, 32)
+}
+
+function makeRequestFingerprint({ category, desc, photos, location, address, addressDetail, cityName, expectDate, slotKey, phone, contactName }) {
+  const payload = {
+    category,
+    desc: typeof desc === 'string' ? desc.trim() : desc,
+    photos: Array.isArray(photos) ? photos : photos || [],
+    location: location && { latitude: location.latitude, longitude: location.longitude },
+    address: address || '',
+    addressDetail: addressDetail || '',
+    cityName: cityName || '',
+    expectDate: expectDate || '',
+    slotKey: slotKey || '',
+    phone: phone || '',
+    contactName: contactName || ''
+  }
+  return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+}
+
+function makeStoredOrderFingerprint(order) {
+  const coordinates = order.location && order.location.coordinates
+  return makeRequestFingerprint({
+    category: order.category,
+    desc: order.desc,
+    photos: order.photos,
+    location: coordinates
+      ? { latitude: coordinates[1], longitude: coordinates[0] }
+      : order.location,
+    address: order.address,
+    addressDetail: order.addressDetail,
+    cityName: order.cityName,
+    expectDate: order.expectDate,
+    slotKey: order.expectSlot,
+    phone: order.userPhone,
+    contactName: order.userName
+  })
+}
+
+function isUnknownExternalError(e) {
+  const msg = String(e && (e.errMsg || e.message) || e || '')
+  const code = Number(e && e.errCode)
+  return e && (e.unknown === true || e.retryable === true) ||
+    !Number.isNaN(code) && code < 0 ||
+    /timeout|timed out|network|socket|ECONN|ETIMEDOUT|EAI_AGAIN|unknown/i.test(msg)
+}
+
+async function getById(collectionName, id) {
+  // where 查询对没有文档返回空数组,而数据库/权限故障直接抛出;
+  // 不能把任意读故障当成不存在,否则后续 add 失败时可能误删原单照片。
+  return (await db.collection(collectionName).where({ _id: id }).limit(1).get()).data[0] || null
+}
+
+async function getOrder(orderId) {
+  return getById('orders', orderId)
+}
+
+// 先固定通知目标再建单,把"要通知谁"和订单一起落库。
+// 后续发送只允许把本订单的某个目标从 pending 原子抢到 sending,重试不会再抢到 sent/sending。
+async function makeNotificationPlan(cityKey) {
+  try {
+    const cfg = (await db.collection('config').doc('app').get()).data
+    if (!cfg || !cfg.tplNewOrder) return { state: 'disabled', templateId: '', targets: [] }
+    const masters = (await db.collection('masters').where({
+      status: 'approved',
+      cityKey,
+      memberExpireAt: _.gt(new Date())
+    }).orderBy('lastNotifiedAt', 'asc').limit(20).get()).data
+    const seen = new Set()
+    const targets = masters.filter(m => {
+      const id = m._id || m.openid
+      if (!id || !m.openid || seen.has(String(id))) return false
+      seen.add(String(id))
+      return true
+    }).map(m => ({ masterId: m._id || m.openid, openid: m.openid }))
+    return { state: 'ready', templateId: cfg.tplNewOrder, targets }
+  } catch (e) {
+    // 不确定目标不能伪装成确定的空集合;订单保留 unavailable,由后续 outbox/worker 接管。
+    const error = String(e && (e.errMsg || e.message) || e || 'notification plan unavailable').slice(0, 200)
+    log.error('notification plan unavailable', { cityKey, error }, e)
+    return { state: 'unavailable', templateId: '', targets: [], error }
+  }
+}
+
+function makeNotificationStates(targets) {
+  const states = {}
+  for (const target of targets) states[makeNotifyKey(target.masterId)] = 'pending'
+  return states
+}
+
+async function markMediaState(checkId, status, message) {
+  await db.collection('media_checks').where({ _id: checkId, status: 'submitting' })
+    .update({ data: { status, error: String(message || '').slice(0, 200), outcomeAt: db.serverDate() } })
+    .catch(e => log.error('media check failure state update failed', { checkId }, e))
+}
+
+// 送检任务是独立的确定性文档。先写 submitting 再调用微信接口:
+// - 并发/超时重试看到 submitting/pending 会跳过外部调用;
+// - 可判定的失败落 failed,之后重试复用同一任务 _id,不会堆出重复 media_checks;
+// - 外部调用已开始但网络结果未知落 unknown,不自动重送,避免"已接收但响应丢失"重复审核;
+// - 外部调用成功但状态回写失败时保留 submitting,优先保证不重复送检。
+async function ensureMediaCheck(order, fileID) {
+  const checks = db.collection('media_checks')
+  const checkId = makeMediaCheckId(order._id, fileID)
+  let record = await getById('media_checks', checkId)
+  let claimed = false
+
+  if (!record) {
+    // 兼容本改造前已经存在的无确定性 _id 记录,不要为同一张图再发起一次审核。
+    const legacy = (await checks.where({ type: 'order', targetId: order._id, fileID }).limit(1).get()).data[0]
+    if (legacy) return
+    try {
+      await checks.add({
+        data: {
+          _id: checkId,
+          requestId: order.requestId,
+          type: 'order',
+          targetId: order._id,
+          fileID,
+          status: 'submitting',
+          createdAt: db.serverDate()
+        }
+      })
+      record = { _id: checkId, status: 'submitting' }
+      claimed = true
+    } catch (e) {
+      // 并发方已经抢先创建时,按现有状态决定是否继续;普通写失败则本次 fail-open。
+      record = await getById('media_checks', checkId)
+      if (!record) {
+        log.error('media check claim failed', { orderId: order._id, checkId }, e)
+        return
+      }
+    }
+  }
+
+  // pending/processing/终态及另一请求正在提交时均不重复调用外部审核 API。
+  if (!claimed) {
+    if (record.status !== 'failed') return
+    const claim = await checks.where({ _id: checkId, status: 'failed' })
+      .update({ data: { status: 'submitting', retryAt: db.serverDate(), error: '' } })
+      .catch(e => {
+        log.error('media check retry claim failed', { orderId: order._id, checkId }, e)
+        return { stats: { updated: 0 } }
+      })
+    if (!claim.stats || claim.stats.updated !== 1) return
+  }
+
+  let externalStarted = false
+  let externalResponseReceived = false
+  try {
+    const temp = await cloud.getTempFileURL({ fileList: [fileID] })
+    const file = (temp.fileList || [])[0]
+    if (!file || !file.tempFileURL) {
+      await markMediaState(checkId, 'failed', 'temporary URL unavailable')
+      return
+    }
+    externalStarted = true
+    const check = await cloud.openapi.security.mediaCheckAsync({
+      mediaUrl: file.tempFileURL,
+      mediaType: 2,
+      version: 2,
+      scene: 3,
+      openid: order.userOpenid
+    })
+    externalResponseReceived = true
+    const traceId = check.traceId || check.trace_id
+    if (!traceId) {
+      await markMediaState(checkId, 'unknown', 'media check traceId missing')
+      return
+    }
+    await checks.where({ _id: checkId, status: 'submitting' }).update({
+      data: { traceId, status: 'pending', submittedAt: db.serverDate(), error: '' }
+    })
+  } catch (e) {
+    const unknown = externalStarted && (externalResponseReceived || isUnknownExternalError(e))
+    await markMediaState(checkId, unknown ? 'unknown' : 'failed',
+      e.errMsg || e.message || e)
+    log.error('mediaCheckAsync submit failed', { orderId: order._id, checkId }, e)
+  }
+}
+
+async function ensureMediaChecks(order) {
+  if (!Array.isArray(order.photos) || !order.photos.length) return
+  await Promise.all(order.photos.map(fileID => ensureMediaCheck(order, fileID)))
+}
+
+async function ensureNotification(order, target) {
+  const key = makeNotifyKey(target.masterId)
+  const statePath = 'notificationStates.' + key
+  let claimed = false
+  let sendStarted = false
+  let sent = false
+  try {
+    // failed 只表示微信明确拒绝,允许下一次请求重试; unknown/sending 永不自动重发。
+    let claim = await db.collection('orders').where({ _id: order._id, [statePath]: 'pending' })
+      .update({ data: { [statePath]: 'sending' } })
+    if (!claim.stats || claim.stats.updated !== 1) {
+      claim = await db.collection('orders').where({ _id: order._id, [statePath]: 'failed' })
+        .update({ data: { [statePath]: 'sending' } })
+    }
+    if (!claim.stats || claim.stats.updated !== 1) return
+    claimed = true
+
+    // 选中即打卡,与旧逻辑一致;只有本订单成功抢到目标才会更新一次。
+    await db.collection('masters').where({ _id: target.masterId })
+      .update({ data: { lastNotifiedAt: db.serverDate() } })
+    sendStarted = true
+    await cloud.openapi.subscribeMessage.send({
+      touser: target.openid,
+      templateId: order.notificationTemplateId,
+      page: 'pages/pool/pool',
+      data: {
+        thing4: { value: order.categoryName },
+        thing1: { value: (order.address || order.cityName).slice(0, 20) },
+        thing7: { value: order.expectTime.slice(0, 20) }
+      }
+    })
+    sent = true
+    const done = await db.collection('orders').where({ _id: order._id, [statePath]: 'sending' })
+      .update({ data: { [statePath]: 'sent' } })
+    if (!done.stats || done.stats.updated !== 1) throw new Error('notification sent state not persisted')
+  } catch (e) {
+    if (claimed && !sendStarted) {
+      // 外部调用尚未开始,确定不会产生通知,可安全回到 pending。
+      await db.collection('orders').where({ _id: order._id, [statePath]: 'sending' })
+        .update({ data: { [statePath]: 'pending' } })
+        .catch(err => log.error('notification retry state update failed', { orderId: order._id, masterId: target.masterId }, err))
+    } else if (claimed && !sent) {
+      // 外部已开始但结果未知时必须封存 unknown;确定性拒绝才进入 failed 重试。
+      const msg = String(e.errMsg || e.message || e)
+      const code = Number(e && e.errCode)
+      const unknown = e && (e.unknown === true || e.retryable === true) ||
+        !Number.isNaN(code) && code < 0 ||
+        /timeout|timed out|network|socket|ECONN|ETIMEDOUT|EAI_AGAIN|unknown/i.test(msg)
+      const nextState = unknown ? 'unknown' : 'failed'
+      await db.collection('orders').where({ _id: order._id, [statePath]: 'sending' })
+        .update({ data: { [statePath]: nextState, notificationError: msg.slice(0, 200) } })
+        .catch(err => log.error('notification outcome state update failed', { orderId: order._id, masterId: target.masterId }, err))
+    } else if (claimed) {
+      // 外部发送已经成功但 sent 标记失败,不回退到 pending,避免重试造成重复通知。
+      log.error('notification sent but final state update failed', { orderId: order._id, masterId: target.masterId }, e)
+    }
+  }
+}
+
+async function ensureNotifications(order) {
+  const targets = Array.isArray(order.notificationTargets) ? order.notificationTargets : []
+  if (order.notificationPlanState !== 'ready' || !order.notificationTemplateId || !targets.length || !order.notificationStates) return
+  const tasks = targets.map(target => ensureNotification(order, target))
+  let notifyTimer = null
+  try {
+    await Promise.race([
+      Promise.all(tasks),
+      new Promise(resolve => { notifyTimer = setTimeout(resolve, 3000) })
+    ])
+  } finally {
+    if (notifyTimer) clearTimeout(notifyTimer)
+  }
+}
+
+async function ensureSideEffects(order) {
+  // 两条链路互不阻断;各自内部记录可重试/已完成状态。
+  await Promise.all([
+    ensureMediaChecks(order).catch(e => log.error('media side effects failed', { orderId: order._id }, e)),
+    ensureNotifications(order).catch(e => log.error('notification side effects failed', { orderId: order._id }, e))
+  ])
+}
 
 // 订单号规则收进 _shared/bizNo:AC+北京时间年月日时分+8位 crypto 随机,
 // 落库前查重重试;保留本地包装只为兼容 _internals 单测口径
@@ -19,7 +329,37 @@ const makeOrderNo = (nowMs, rand) => makeBizNo('AC', nowMs, rand)
 exports.main = async (event) => {
   const start = Date.now()
   const { OPENID } = cloud.getWXContext()
-  const { category, desc, photos = [], location, address, addressDetail = '', cityName, expectDate, slotKey, phone, contactName } = event
+  const { requestId, category, desc, photos = [], location, address, addressDetail = '', cityName, expectDate, slotKey, phone, contactName } = event
+
+  const requestFingerprint = makeRequestFingerprint({
+    category, desc, photos, location, address, addressDetail, cityName, expectDate, slotKey, phone, contactName
+  })
+  // 新客户端总会传 requestId;无字段旧直调每次生成随机兼容键,不提供重试幂等保障。
+  // 显式空串仍按缺失拒绝,显式字符串先 trim 再参与哈希与存储。
+  const normalizedRequestId = requestId === undefined
+    ? makeLegacyRequestId()
+    : normalizeRequestId(requestId)
+  const legacyRequest = requestId === undefined
+  if (typeof normalizedRequestId !== 'string' || !normalizedRequestId) return bad('请求标识缺失,请返回重试')
+  if (!legacyRequest && !REQUEST_ID_PATTERN.test(normalizedRequestId)) return bad('请求标识格式不合法,请重试')
+  // 随机 legacy 键无法证明客户端照片属于哪个请求命名空间,旧调用带照片必须拒绝且不清理。
+  if (legacyRequest && photos.length) return bad('旧客户端暂不支持带照片发单,请升级后重试')
+  const orderId = makeOrderId(OPENID, normalizedRequestId)
+
+  // 必须在限频、照片清理和其他校验之前命中:云函数成功但响应超时后,
+  // 重试不能因后置闸门变化而误删原单照片或返回失败。
+  const existed = await getOrder(orderId)
+  if (existed) {
+    if (existed.userOpenid !== OPENID || (existed.requestId && existed.requestId !== normalizedRequestId)) {
+      return bad('请求标识冲突,请返回重试')
+    }
+    const existingFingerprint = existed.requestFingerprint || makeStoredOrderFingerprint(existed)
+    if (existingFingerprint !== requestFingerprint) {
+      return bad('请求标识已用于其他内容,请重新提交')
+    }
+    await ensureSideEffects(existed)
+    return { ok: true, orderId, orderNo: existed.orderNo, duplicated: true }
+  }
 
   if (!CATEGORY_KEYS.includes(category)) return bad('请选择服务类型')
   if (!desc || desc.trim().length < 5) return bad('请描述一下故障情况(至少5个字)')
@@ -35,7 +375,7 @@ exports.main = async (event) => {
   // 匹配键与展示名分离:"青岛市"/"青岛"归一到同一个 cityKey,池/通知/抢单按键匹配
   const cityKey = normalizeCity(cityName)
   if (!cityKey) return bad('地址无法识别城市,请重新选择')
-  // 结构化时间校验:必须是白名单时段、未过期、30天以内
+  // 结构化时间校验:必须是白名单时段、未过期;上门日期按北京时间日历日放宽到今天+30整天
   const slot = SLOTS[slotKey]
   if (!slot || !/^\d{4}-\d{2}-\d{2}$/.test(expectDate || '')) return bad('请选择期望上门时间')
   const [ey, em, ed] = expectDate.split('-').map(Number)
@@ -45,17 +385,19 @@ exports.main = async (event) => {
   if (probe.getUTCFullYear() !== ey || probe.getUTCMonth() !== em - 1 || probe.getUTCDate() !== ed) {
     return bad('日期不合法')
   }
-  const slotStartMs = Date.UTC(ey, em - 1, ed, slot.start - 8)
   const slotEndMs = Date.UTC(ey, em - 1, ed, slot.end - 8)
-  if (slotEndMs <= Date.now()) return bad('期望时间已过,请重新选择')
-  if (slotStartMs > Date.now() + 30 * 24 * 3600 * 1000) return bad('最多可预约30天内的时间')
+  const nowMs = Date.now()
+  if (slotEndMs <= nowMs) return bad('期望时间已过,请重新选择')
+  const dateOffsetDays = (Date.UTC(ey, em - 1, ed) - businessDateKey(nowMs)) / DAY_MS
+  if (dateOffsetDays > 30) return bad('最多可预约30天内的时间')
   const expectTime = `${expectDate} ${slot.label}`
 
   if (!/^1[3-9]\d{9}$/.test(phone)) return bad('请填写正确的手机号')
   if (photos.length > 6) return bad('照片最多6张')
   // 照片归属与类型校验:必须是本人命名空间下上传的图片文件
+  const photoNamespace = `/orders/${OPENID}/${normalizedRequestId}/`
   for (const fid of photos) {
-    if (typeof fid !== 'string' || !fid.includes(`/orders/${OPENID}/`) || !/\.(jpg|jpeg|png)$/i.test(fid)) {
+    if (typeof fid !== 'string' || !isRequestPhotoPath(fid, photoNamespace) || !/\.(jpg|jpeg|png)$/i.test(fid)) {
       return bad('照片校验失败,请重新上传')
     }
   }
@@ -87,12 +429,16 @@ exports.main = async (event) => {
   await db.collection('users').where({ openid: OPENID })
     .update({ data: { phone, contactName: contactName || '' } })
 
+  // 通知目标与订单一起固定,否则重试期间轮转游标变化会向另一批师傅发通知。
+  const notificationPlan = await makeNotificationPlan(cityKey)
+
   // 单号落库前查重:撞候选换新,连续撞满明确失败而不是静默重复
   const orderNo = await nextBizNo('AC', async no =>
     (await db.collection('orders').where({ orderNo: no }).count()).total > 0)
   if (!orderNo) return badAndClean('单号生成失败,请重新提交')
 
   const order = {
+    _id: orderId,
     orderNo,
     userOpenid: OPENID,
     userPhone: phone,
@@ -115,75 +461,54 @@ exports.main = async (event) => {
     reviewed: false,
     publishedAt: db.serverDate()
   }
-  const res = await db.collection('orders').add({ data: order })
-  log.info('order published', { orderId: res._id, orderNo, openid: OPENID, photoCount: photos.length, ms: Date.now() - start })
-
-  // 图片异步送检:结果回调到 mediaCheckCallback 云函数(需在云开发控制台配置消息推送,见 README)
-  // 送检失败不阻断发单(fail-open,与文本检测策略一致)
-  if (photos.length) {
-    try {
-      const { fileList } = await cloud.getTempFileURL({ fileList: photos })
-      for (const f of fileList) {
-        if (!f.tempFileURL) continue
-        const check = await cloud.openapi.security.mediaCheckAsync({
-          mediaUrl: f.tempFileURL,
-          mediaType: 2,        // 2=图片
-          version: 2,
-          scene: 3,            // 3=论坛(用户发布的公开内容)
-          openid: OPENID
-        })
-        const traceId = check.traceId || check.trace_id
-        if (traceId) {
-          await db.collection('media_checks').add({
-            data: { traceId, type: 'order', targetId: res._id, fileID: f.fileID, status: 'pending', createdAt: db.serverDate() }
-          })
-        }
-      }
-    } catch (e) { log.error('mediaCheckAsync submit failed', { orderId: res._id }, e) }
-  }
-
-  // 尽力而为:给同城有效会员师傅推订阅消息(模板ID配置在 config/app 文档,未配置则跳过)
-  // 轮转选取:按 lastNotifiedAt 升序取 20——从未被通知过的(缺字段)排最前,
-  // 之后按上次通知时间轮流;同城师傅超过 20 位时不再有人永远收不到推送。
-  // 选中即打卡(与送达与否无关,公平的是"被选中的机会"),发送前落库挡住并发同选题重选
-  // 响应时延上限:发送与 3s 超时竞速,微信接口抖动不再把发单响应拖到客户端超时;
-  // 超时未完成的发送会丢(尽力而为语义不变),彻底解耦待 outbox 方案( 后续)
-  let notifyTimer = null
+  // 内部幂等/副作用 bookkeeping 不进入 getOrders 的公开订单形状,但与订单原子同写。
+  Object.assign(order, {
+    requestId: normalizedRequestId,
+    requestFingerprint,
+    notificationPlanState: notificationPlan.state,
+    notificationPlanError: notificationPlan.error || '',
+    notificationTemplateId: notificationPlan.templateId,
+    notificationTargets: notificationPlan.targets,
+    notificationStates: makeNotificationStates(notificationPlan.targets)
+  })
+  let saved = null
   try {
-    const cfg = (await db.collection('config').doc('app').get()).data
-    if (cfg.tplNewOrder) {
-      const masters = (await db.collection('masters').where({
-        status: 'approved',
-        cityKey,
-        memberExpireAt: _.gt(new Date())
-      }).orderBy('lastNotifiedAt', 'asc').limit(20).get()).data
-      if (masters.length) {
-        await db.collection('masters').where({ _id: _.in(masters.map(m => m._id)) })
-          .update({ data: { lastNotifiedAt: db.serverDate() } })
-        const sends = masters.map(m =>
-          cloud.openapi.subscribeMessage.send({
-            touser: m.openid,
-            templateId: cfg.tplNewOrder,
-            page: 'pages/pool/pool',
-            // 字段名需与申请的模板一致,申请后按实际字段调整这里
-            data: {
-              thing4: { value: CATEGORY_NAMES[category] },
-              thing1: { value: (address || cityName).slice(0, 20) },
-              thing7: { value: expectTime.slice(0, 20) }
-            }
-          }).catch(() => {}))
-        await Promise.race([
-          Promise.all(sends),
-          new Promise(resolve => { notifyTimer = setTimeout(resolve, 3000) })
-        ])
-      }
+    await db.collection('orders').add({ data: order })
+    saved = order
+  } catch (e) {
+    // _id 冲突 = 并发方已经落库;核对归属后继续补齐其尚未完成的副作用。
+    let dup
+    try {
+      dup = await getOrder(orderId)
+    } catch (readError) {
+      // add 抛错后无法证明写入没有发生;二次读取也失败时绝不能删除可能已被订单引用的照片。
+      log.error('order write outcome unknown; follow-up read failed', { orderId, openid: OPENID }, readError)
+      return { ok: false, msg: '发布状态未知,请重试', unknown: true }
     }
-  } catch (e) { /* 未配置或发送失败不影响发单 */ } finally {
-    if (notifyTimer) clearTimeout(notifyTimer)   // 不留悬挂定时器
+    if (!dup) {
+      // add 结果未知且读后不见不等于未落库;保留照片,同 requestId 的下一次调用负责收敛。
+      log.error('order write outcome unknown; order not visible after add failure', { orderId, openid: OPENID }, e)
+      return { ok: false, msg: '发布状态未知,请重试', unknown: true }
+    }
+    if (dup.userOpenid !== OPENID || (dup.requestId && dup.requestId !== normalizedRequestId)) {
+      return bad('请求标识冲突,请返回重试')
+    }
+    if ((dup.requestFingerprint || makeStoredOrderFingerprint(dup)) !== requestFingerprint) {
+      return bad('请求标识已用于其他内容,请重新提交')
+    }
+    saved = dup
   }
 
-  return { ok: true, orderId: res._id, orderNo }
+  log.info('order published', { orderId, orderNo: saved.orderNo, openid: OPENID, photoCount: saved.photos.length, ms: Date.now() - start })
+  await ensureSideEffects(saved)
+
+  return {
+    ok: true,
+    orderId,
+    orderNo: saved.orderNo,
+    ...(saved === order ? {} : { duplicated: true })
+  }
 }
 
 // 仅供离线单测使用( 时区回归),云端运行不受影响
-exports._internals = { makeOrderNo }
+exports._internals = { makeOrderNo, makeOrderId, makeMediaCheckId, makeNotifyKey, makeRequestFingerprint, makeStoredOrderFingerprint }
