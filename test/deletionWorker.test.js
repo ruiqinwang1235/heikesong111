@@ -353,5 +353,7 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     expect(deleted).toContain(ordinary)
     expect(deleted).not.toContain(reserved)
     expect(fx.listings).toHaveLength(0)
+    expect(fx.media_checks).toHaveLength(1)
+    expect(fx.media_checks[0]).toMatchObject({ fileID: reserved, cleanupPending: true })
   })
 })

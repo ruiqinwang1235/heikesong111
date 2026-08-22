@@ -76,8 +76,18 @@ function setPathData(field, value) {
 
 async function loadReservedCleanupFiles(db) {
   // T0-05 cleanupPending 文件归媒体清理阶段,删除阶段不得再删同一 fileID。
-  const rows = (await db.collection('media_checks').where({ cleanupPending: true }).limit(100).get()).data
-  return new Set((rows || []).map(row => row.fileID).filter(Boolean))
+  // 必须分页扫完,不能用固定前 100 条让后续记录与删除阶段重叠。
+  const reserved = new Set()
+  let afterId = null
+  for (;;) {
+    let query = db.collection('media_checks').where({ cleanupPending: true }).orderBy('_id', 'asc').limit(100)
+    if (afterId) query = db.collection('media_checks').where({ cleanupPending: true, _id: db.command.gt(afterId) }).orderBy('_id', 'asc').limit(100)
+    const rows = (await query.get()).data || []
+    rows.forEach(row => { if (row.fileID) reserved.add(row.fileID) })
+    if (rows.length < 100) break
+    afterId = rows[rows.length - 1]._id
+  }
+  return reserved
 }
 
 async function tryDeleteFiles(deleteFilesStrict, files, failedFiles, tag, seen, reserved) {
@@ -205,7 +215,8 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
     } else if (step.action === 'delete_listings') {
       if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'listing photos', deletedFiles, reservedFiles))) continue
       await db.collection('listings').doc(row._id).remove()
-      await db.collection('media_checks').where({ targetId: row._id }).remove()
+      // cleanupPending 记录属于 T0-05 媒体清理阶段,保留到阶段 4 再删文件并清标记。
+      await db.collection('media_checks').where({ targetId: row._id, cleanupPending: db.command.neq(true) }).remove()
       summary.listingsRemoved++
       if (row.photos) summary.filesDeleted += (row.photos || []).filter(Boolean).length
       processedTargets.listings.push(row._id)
