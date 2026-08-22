@@ -92,9 +92,14 @@ const GUARDED_LOGGER_FUNCTIONS = [
 const REQUEST_ID_ANCHORS = {
   publishListing: ['requestId', 'listingId'],
   admin: ['requestId'],
-  publishOrder: ['orderId', 'traceId'],
+  publishOrder: ['orderId', 'traceId', 'correlationId'],
+  grabOrder: ['correlationId'],
   mediaCheckCallback: ['traceId']
 }
+
+const COVERAGE_THRESHOLD = { lines: 80, statements: 78, branches: 70, functions: 65 }
+const REQUIRED_CI_COMMANDS = ['npm run lint', 'npm run test:coverage', 'sync-shared.js --check', 'preflight.js']
+const OBSERVABILITY_FUNCTIONS = ['publishOrder', 'grabOrder']
 
 const PLACEHOLDER_RE = /(?:touristappid|your[_ -]?cloud|todo|tbd|replace|placeholder|example|sample|xxxx|待填|占位|示例|某某|你的)/i
 
@@ -353,7 +358,7 @@ function checkManifest(manifest, checks) {
   )
 
   const observability = manifest && isRecord(manifest.observability) ? manifest.observability : {}
-  const requiredKeys = ['orderId', 'listingId', 'requestId', 'traceId']
+  const requiredKeys = ['orderId', 'listingId', 'requestId', 'correlationId', 'traceId']
   const fixedFieldsOk = sameArray(observability.fixedFields, ['level', 'fn', 'msg', 'ts'])
   const correlationKeys = Array.isArray(observability.correlationKeys) ? observability.correlationKeys : []
   const correlationDiff = compareSet(correlationKeys, requiredKeys)
@@ -365,7 +370,7 @@ function checkManifest(manifest, checks) {
     observationFail ? 'fail' : 'pass',
     observationFail
       ? '可观测性发布声明缺少结构化日志或关联键基线'
-      : '结构化日志与 requestId/orderId/listingId/traceId 关联键声明完整',
+      : '结构化日志与 requestId/correlationId/orderId/listingId/traceId 关联键声明完整',
     observationFail ? Object.assign({}, correlationDiff.missing.length ? { missing: correlationDiff.missing } : {}) : undefined
   )
 }
@@ -766,6 +771,61 @@ function checkModerationContracts(rootDir, checks, sources) {
   )
 }
 
+function checkCoverageAndCi(rootDir, checks) {
+  const packageResult = readJson(rootDir, 'package.json')
+  const pkg = packageResult.value
+  const scripts = isRecord(pkg) && isRecord(pkg.scripts) ? pkg.scripts : {}
+  const threshold = isRecord(pkg) && isRecord(pkg.jest) && isRecord(pkg.jest.coverageThreshold)
+    ? pkg.jest.coverageThreshold.global
+    : null
+  const thresholdProblems = []
+  if (!isRecord(threshold)) thresholdProblems.push('coverageThreshold.missing')
+  else {
+    for (const [key, min] of Object.entries(COVERAGE_THRESHOLD)) {
+      if (typeof threshold[key] !== 'number' || threshold[key] < min) thresholdProblems.push(`coverageThreshold.${key}`)
+    }
+  }
+  if (typeof scripts['test:coverage'] !== 'string' || !scripts['test:coverage'].includes('--coverage')) {
+    thresholdProblems.push('scripts.test:coverage')
+  }
+  const collectFrom = isRecord(pkg) && isRecord(pkg.jest) && Array.isArray(pkg.jest.collectCoverageFrom)
+    ? pkg.jest.collectCoverageFrom
+    : []
+  if (!collectFrom.includes('cloudfunctions/_shared/**/*.js') || !collectFrom.includes('miniprogram/utils/**/*.js')) {
+    thresholdProblems.push('collectCoverageFrom')
+  }
+  addCheck(
+    checks,
+    'quality.coverageThreshold',
+    thresholdProblems.length ? 'fail' : 'pass',
+    thresholdProblems.length
+      ? 'Jest coverageThreshold 或 test:coverage 未按第 8 节门槛执行'
+      : 'Jest coverageThreshold 与 test:coverage 按 Lines/Statements/Branches/Functions 门槛执行',
+    thresholdProblems.length ? { invalid: sorted(thresholdProblems) } : undefined
+  )
+
+  const ciProblems = []
+  for (const rel of RUNTIME_WORKFLOWS) {
+    const source = readText(rootDir, rel)
+    if (source === null) {
+      ciProblems.push(`${rel}:missing`)
+      continue
+    }
+    for (const command of REQUIRED_CI_COMMANDS) {
+      if (!source.includes(command)) ciProblems.push(`${rel}:${command}`)
+    }
+  }
+  addCheck(
+    checks,
+    'quality.ciCommands',
+    ciProblems.length ? 'fail' : 'pass',
+    ciProblems.length
+      ? 'CI workflow 未同时执行 lint、test:coverage、sync-shared 与 preflight'
+      : '两个 CI workflow 均执行 lint、覆盖率门槛、sync-shared 与 preflight',
+    ciProblems.length ? { invalid: sorted(ciProblems) } : undefined
+  )
+}
+
 function checkObservability(rootDir, checks, sources) {
   const loggerRel = 'cloudfunctions/_shared/logger.js'
   const loggerSource = readText(rootDir, loggerRel)
@@ -823,6 +883,75 @@ function checkObservability(rootDir, checks, sources) {
     anchorProblems.length ? { missing: sorted(anchorProblems) } : undefined
   )
 
+  const protocolProblems = []
+  const obsRel = 'cloudfunctions/_shared/observability.js'
+  const obsSource = readText(rootDir, obsRel)
+  if (obsSource === null) protocolProblems.push(`${obsRel}:missing`)
+  else {
+    try {
+      const moduleObject = { exports: {} }
+      new vm.Script(obsSource, { filename: obsRel }).runInNewContext({
+        module: moduleObject, exports: moduleObject.exports, console
+      }, { timeout: 1000 })
+      const obs = moduleObject.exports
+      const requiredFns = ['resolveRequestContext', 'attachIds', 'withIds', 'makeBusinessEvent', 'makeOutboxRecord', 'makeMetricSample']
+      for (const fn of requiredFns) if (typeof obs[fn] !== 'function') protocolProblems.push(`${obsRel}:${fn}`)
+      if (typeof obs.makeBusinessEvent === 'function') {
+        const leaked = obs.makeBusinessEvent({
+          type: obs.EVENT_TYPES && obs.EVENT_TYPES.ORDER_PUBLISHED,
+          ctx: { correlationId: 'corr-preflight', requestId: 'req-preflight' },
+          fields: { orderId: 'order-1', openid: 'o-secret', phone: '13800138000', address: '某路1号', fileID: 'cloud://x/y' }
+        })
+        const serialized = JSON.stringify(leaked || {})
+        if (!leaked || leaked.correlationId !== 'corr-preflight' || leaked.requestId !== 'req-preflight') {
+          protocolProblems.push(`${obsRel}:event-ids`)
+        }
+        if (serialized.includes('o-secret') || serialized.includes('13800138000') || serialized.includes('某路1号') || serialized.includes('cloud://')) {
+          protocolProblems.push(`${obsRel}:event-pii`)
+        }
+      }
+      if (typeof obs.makeOutboxRecord === 'function') {
+        const outbox = obs.makeOutboxRecord({
+          ctx: { correlationId: 'corr-preflight', requestId: 'req-preflight' },
+          kind: 'subscribe.new_order',
+          attempt: 1,
+          authResult: 'authorized',
+          apiResult: 'accepted'
+        })
+        if (!outbox || outbox.apiResult !== 'accepted' || outbox.delivered || outbox.deliveryState) {
+          protocolProblems.push(`${obsRel}:outbox-delivery-claim`)
+        }
+      }
+    } catch (error) {
+      protocolProblems.push(`${obsRel}:probe-error`)
+    }
+  }
+
+  const clientRel = 'miniprogram/utils/observability.js'
+  const clientSource = readText(rootDir, clientRel)
+  const utilSource = readText(rootDir, 'miniprogram/utils/util.js') || ''
+  if (clientSource === null) protocolProblems.push(`${clientRel}:missing`)
+  else if (!/function prepareCallPayload/.test(clientSource) || !/correlationId/.test(clientSource)) {
+    protocolProblems.push(`${clientRel}:prepareCallPayload`)
+  }
+  if (!/require\('\.\/observability'\)/.test(utilSource) || !/\bprepareCallPayload\b/.test(utilSource)) {
+    protocolProblems.push('miniprogram/utils/util.js:callFn')
+  }
+  for (const name of OBSERVABILITY_FUNCTIONS) {
+    const source = sources[name] || ''
+    if (!source.includes("require('./observability')")) protocolProblems.push(`${name}:observability missing`)
+    if (!/\bresolveRequestContext\b/.test(source) || !/\battachIds\b/.test(source)) protocolProblems.push(`${name}:attach`)
+  }
+  addCheck(
+    checks,
+    'observability.protocol',
+    protocolProblems.length ? 'fail' : 'pass',
+    protocolProblems.length
+      ? '关联协议、业务事件或 outbox 约定缺失，或事件字段仍含 PII'
+      : '客户端写操作关联协议与云函数事件/outbox 约定可被仓库证明，且不把 API accepted 写成送达',
+    protocolProblems.length ? { invalid: sorted(protocolProblems) } : undefined
+  )
+
   const publishOrderSource = stripJsComments(sources.publishOrder || '')
   const publishPageRel = 'miniprogram/pages/publish/publish.js'
   const publishPageSource = stripJsComments(readText(rootDir, publishPageRel) || '')
@@ -873,6 +1002,7 @@ function runPreflight(options = {}) {
   checkTrigger(rootDir, checks)
   checkModerationContracts(rootDir, checks, cloud.sources)
   checkObservability(rootDir, checks, cloud.sources)
+  checkCoverageAndCi(rootDir, checks)
 
   const failures = checks.filter(check => check.status === 'fail')
   const warnings = checks.filter(check => check.status === 'warn')
@@ -886,7 +1016,7 @@ function runPreflight(options = {}) {
     limitations: [
       '本门禁不连接微信/云开发，不验证真实 AppID、云环境权限、数据库索引已在控制台创建、回调已启用或模板已审核。',
       '本门禁不执行真机流程；媒体回调、订阅消息送达、云函数上传与定时器运行仍需部署后验证。',
-      'correlationId 的跨客户端/云函数/微信回调全链路传播未由当前仓库证明；仓库可证明的关联键是 requestId、orderId、listingId 与 traceId。'
+      '仓库可证明客户端写操作经 callFn 传播 correlationId/requestId，并进入日志、moderation_jobs 与 outbox/事件约定；微信 API accepted 不代表最终送达，真实云端发送仍未验收。'
     ]
   }
 }
@@ -957,6 +1087,7 @@ if (require.main === module) main()
 
 module.exports = {
   CI_NODE_VERSION,
+  COVERAGE_THRESHOLD,
   EXPECTED_FUNCTIONS,
   NODE_ENGINE_CONTRACT,
   REQUIRED_INDEXES,

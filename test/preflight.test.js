@@ -12,10 +12,12 @@ function copyFixture() {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'aircon-preflight-'))
   fs.cpSync(ROOT, fixture, {
     recursive: true,
-    filter: source => !source.endsWith(`${path.sep}node_modules`) &&
-      !source.includes(`${path.sep}node_modules${path.sep}`) &&
-      !source.endsWith(`${path.sep}.git`) &&
-      !source.includes(`${path.sep}.git${path.sep}`)
+    filter: source => {
+      const rel = path.relative(ROOT, source)
+      if (!rel || rel.startsWith('..')) return true
+      const top = rel.split(path.sep)[0]
+      return !['node_modules', '.git', '.tmp', '.npm-cache', 'coverage'].includes(top)
+    }
   })
   return fixture
 }
@@ -341,6 +343,43 @@ describe('deployment preflight', () => {
     const permissionCheck = report.checks.find(check => check.id === 'cloudfunctions.permissions')
     expect(permissionCheck.status).toBe('fail')
     expect(permissionCheck.details.invalid).toContain('publishOrder:missing security.mediaCheckAsync')
+  })
+
+  test('覆盖率门槛与 CI 命令缺失会阻断', () => {
+    const fixture = copyFixture()
+    fixtures.push(fixture)
+    configureFixture(fixture)
+    const packagePath = path.join(fixture, 'package.json')
+    const packageJson = JSON.parse(fs.readFileSync(packagePath, 'utf8'))
+    delete packageJson.jest.coverageThreshold
+    packageJson.scripts['test:coverage'] = 'jest'
+    fs.writeFileSync(packagePath, `${JSON.stringify(packageJson, null, 2)}\n`)
+    const workflowPath = path.join(fixture, '.github', 'workflows', 'test.yml')
+    fs.writeFileSync(workflowPath, fs.readFileSync(workflowPath, 'utf8').replace('npm run test:coverage', 'npm test'))
+    const report = runPreflight({ rootDir: fixture })
+    expect(report.checks.find(check => check.id === 'quality.coverageThreshold').status).toBe('fail')
+    expect(report.checks.find(check => check.id === 'quality.ciCommands').status).toBe('fail')
+  })
+
+  test('关联协议模块缺失或事件泄漏 PII 会阻断', () => {
+    const fixture = copyFixture()
+    fixtures.push(fixture)
+    configureFixture(fixture)
+    fs.writeFileSync(path.join(fixture, 'cloudfunctions', '_shared', 'observability.js'), `
+module.exports = {
+  EVENT_TYPES: { ORDER_PUBLISHED: 'order.published' },
+  resolveRequestContext: () => ({ correlationId: 'c', requestId: 'r' }),
+  attachIds: (result) => result,
+  withIds: (ctx, fields) => fields,
+  makeBusinessEvent: ({ fields }) => fields,
+  makeOutboxRecord: () => ({ apiResult: 'accepted', delivered: true }),
+  makeMetricSample: () => ({})
+}
+`)
+    const report = runPreflight({ rootDir: fixture })
+    const check = report.checks.find(item => item.id === 'observability.protocol')
+    expect(check.status).toBe('fail')
+    expect(check.details.invalid.some(item => item.includes('event-pii') || item.includes('outbox-delivery-claim'))).toBe(true)
   })
 
   test('--check --json 输出可解析且失败时返回非零', () => {

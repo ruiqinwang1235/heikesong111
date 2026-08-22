@@ -22,6 +22,17 @@
     "moduleNameMapper": {
       "^wx-server-sdk$": "<rootDir>/test/stubs/wx-server-sdk.js"
     },
+    "collectCoverageFrom": [
+      "cloudfunctions/_shared/**/*.js",
+      "cloudfunctions/*/index.js",
+      "miniprogram/utils/**/*.js",
+      "scripts/preflight.js",
+      "scripts/sync-shared.js",
+      "scripts/write-preflight-config.js"
+    ],
+    "coveragePathIgnorePatterns": [
+      "/node_modules/"
+    ],
     "coverageThreshold": {
       "global": {
         "lines": 80,

@@ -451,6 +451,8 @@ async function ensureOutboxEvent(db, order) {
     targetType: TARGET_TYPE.ORDER,
     targetId: order._id,
     orderId: order._id,
+    requestId: order.requestId || '',
+    correlationId: order.correlationId || '',
     targetVersion,
     status: 'blocked_moderation',
     targetRefs,
@@ -621,17 +623,17 @@ async function initializeTarget(db, targetType, targetId, initialVersion = 1) {
   return getTarget(db, targetType, targetId)
 }
 
-function jobSpecForText({ targetType, targetId, targetVersion, content, fields, requestId, orderId, listingId }) {
+function jobSpecForText({ targetType, targetId, targetVersion, content, fields, requestId, orderId, listingId, correlationId }) {
   return {
     targetType, targetId, targetVersion, assetKey: 'text', slot: 'body', kind: 'text',
-    textRef: textRef(content, fields), requestId, orderId, listingId
+    textRef: textRef(content, fields), requestId, orderId, listingId, correlationId
   }
 }
 
-function jobSpecForMedia({ targetType, targetId, targetVersion, fileID, slot, requestId, orderId, listingId, legacyType }) {
+function jobSpecForMedia({ targetType, targetId, targetVersion, fileID, slot, requestId, orderId, listingId, legacyType, correlationId }) {
   return {
     targetType, targetId, targetVersion, assetKey: hashText(fileID), slot, kind: 'media', fileID,
-    requestId, orderId, listingId, legacyType
+    requestId, orderId, listingId, legacyType, correlationId
   }
 }
 
@@ -645,7 +647,8 @@ async function ensureTargetJobs(db, options) {
     jobs.push((await ensureModerationJob(db, jobSpecForText({
       targetType: options.targetType, targetId: options.targetId, targetVersion, content,
       fields: options.textFields, requestId: options.requestId,
-      orderId: options.orderId, listingId: options.listingId
+      orderId: options.orderId, listingId: options.listingId,
+      correlationId: options.correlationId
     }))).job)
   }
   const photos = Array.isArray(options.photos) ? options.photos : []
@@ -653,7 +656,8 @@ async function ensureTargetJobs(db, options) {
     jobs.push((await ensureModerationJob(db, jobSpecForMedia({
       targetType: options.targetType, targetId: options.targetId, targetVersion,
       fileID: photos[index], slot: `photo:${index}`, requestId: options.requestId,
-      orderId: options.orderId, listingId: options.listingId, legacyType: options.legacyType
+      orderId: options.orderId, listingId: options.listingId, legacyType: options.legacyType,
+      correlationId: options.correlationId
     }))).job)
   }
   await attachJobs(db, options.targetType, options.targetId, targetVersion, jobs.map(job => job._id))
