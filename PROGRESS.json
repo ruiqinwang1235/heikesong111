@@ -4,11 +4,11 @@
   "title": "关键一致性事务化 / 投诉冻结不变量 worker",
   "role": "implementer",
   "state": "in_progress",
-  "updatedAt": "2026-08-22T18:03:22.000Z",
+  "updatedAt": "2026-08-22T18:06:33.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "11e38ea",
-  "current": { "id": "D5", "summary": "fresh createdAt sweep + overCapacity 已测，等待复审" },
-  "next": "审查复核新投诉 5 分钟公平性与链式 orderBy",
+  "head": "183cda8",
+  "current": { "id": "D5", "summary": "同轮 processBudget=5pages 与 stale lastCheckedAt 已测，待独立 audit" },
+  "next": "独立审查复核，不标 passed",
   "blockers": [],
   "acceptance": [
     {
@@ -24,7 +24,7 @@
       "kind": "deliverable",
       "text": "订单投诉创建与 disputeHold 放入同一事务",
       "status": "done",
-      "evidence": "test/complain.test.js; test/invariant.test.js after-apply",
+      "evidence": "test/complain.test.js",
       "note": "基线"
     },
     {
@@ -48,8 +48,8 @@
       "kind": "deliverable",
       "text": "投诉事务同时写入带确定性 ID 的不变量检查事件，并配置使用复合索引、稳定游标、租约和有界批次的分钟级补偿 worker；记录 lastCheckedAt、异常证据和处置结果，不能依赖现有每小时 cron 才发现孤立状态",
       "status": "done",
-      "evidence": "seedFreshOpen createdAt.gt(now-5min)+优先 claim; overCapacity; fakeDb 双 orderBy; complaints status+createdAt+_id 索引; test/invariant.test.js",
-      "note": "不声称 passed/merge。真实云 orderBy/索引仍 U1"
+      "evidence": "processBudget=seedPages*batch; isAppliedSuccess 要求本轮 lastCheckedAt; fresh insert/same createdAt; 100 hold 同轮修完; test/invariant.test.js",
+      "note": "待独立 audit，不声称 passed"
     },
     {
       "id": "D6",
@@ -72,8 +72,8 @@
       "kind": "check",
       "text": "任一未结订单投诉都对应 disputeHold=true；故意构造的孤立冻结标志或孤立投诉在 5 分钟内被不变量任务发现，并按可证明规则修复或转人工",
       "status": "done",
-      "evidence": "test/invariant.test.js 新投诉不跟游标整圈; overCapacity=true when backlog>budget; 44/780",
-      "note": "离线公平性+容量告警；真实 P95 见 U3"
+      "evidence": "test/invariant.test.js 同轮 100 clear; stale lastOutcome 不冒充成功; 44/785",
+      "note": "离线；真实 P95 见 U3"
     },
     {
       "id": "C3",
@@ -85,24 +85,23 @@
     }
   ],
   "unverified": [
-    { "id": "U1", "text": "真实 wx-server-sdk@2.6.3 多 orderBy 与复合索引选择", "reason": "仓库按官方链式 orderBy 声明；未连真库" },
-    { "id": "U2", "text": "invariantWorker 控制台触发器与 ACL", "reason": "仅 config.json" },
-    { "id": "U3", "text": "5 分钟发现 SLA 预发布 P95", "reason": "离线只证明 fresh sweep + 容量告警" },
+    { "id": "U1", "text": "真实 wx-server-sdk 多 orderBy/复合索引", "reason": "未连真库" },
+    { "id": "U2", "text": "invariantWorker timer/ACL", "reason": "仅 config.json" },
+    { "id": "U3", "text": "5 分钟发现 SLA 预发布 P95", "reason": "离线吞吐/公平性证明，无真实调度" },
     { "id": "U4", "text": "真实 AppID / 云环境 / 真机", "reason": "preflight 占位失败" }
   ],
   "tests": {
     "command": "eslint . && sync-shared --check && jest --runInBand && preflight --check",
-    "passed": 780,
+    "passed": 785,
     "failed": 0,
-    "ranAt": "2026-08-22T18:03:22.000Z",
+    "ranAt": "2026-08-22T18:06:33.000Z",
     "suites": 44,
     "preflight": "27 passed, 2 failed (placeholder AppID/values)"
   },
   "filesChanged": [
     "cloudfunctions/_shared/invariant.js",
     "test/invariant.test.js",
-    "scripts/preflight.js",
-    "docs/DEPLOYMENT_PREFLIGHT.md",
-    "README.md"
+    "PROGRESS.json",
+    "STATUS.md"
   ]
 }

@@ -421,10 +421,14 @@ async function rollbackQuietly(tx, log, fields) {
   }
 }
 
-function isAppliedSuccess(row) {
+function isAppliedSuccess(row, nowMs) {
   if (!row || row.status === CHECK_STATUS.LEASED) return false
   if (APPLIED_OUTCOMES.indexOf(row.lastOutcome) < 0) return false
-  return !row.leaseOwner
+  if (row.leaseOwner) return false
+  const checked = asDate(row.lastCheckedAt)
+  // 必须是本轮事务写入的 lastCheckedAt,避免把上次成功的 stale lastOutcome 当成这次已提交。
+  if (!checked || checked.getTime() < Number(nowMs) - 2000) return false
+  return true
 }
 
 function decideHold(order, openCount) {
@@ -542,7 +546,7 @@ async function processClaimedCheck(db, check, owner, nowMs, log) {
     } catch (readError) {
       if (log) log.error('invariant failure reread failed', { checkId: check._id, orderId }, readError)
     }
-    if (isAppliedSuccess(persisted)) {
+    if (isAppliedSuccess(persisted, nowMs)) {
       return {
         outcome: persisted.lastOutcome,
         evidence: persisted.evidence || null,
@@ -673,6 +677,7 @@ async function runWorker(opts) {
   const owner = opts.owner || 'invariantWorker'
   const batchSize = opts.batchSize || BATCH_SIZE
   const seedPages = opts.seedPages || SEED_PAGES_PER_RUN
+  const processBudget = seedPages * batchSize
   const nowMs = Date.now()
   const result = {
     seededOpen: 0,
@@ -695,9 +700,10 @@ async function runWorker(opts) {
     discoveryBudget: {
       seedPagesPerRun: seedPages,
       batchSize,
-      itemsPerMinute: seedPages * batchSize,
+      processBudget,
+      itemsPerMinute: processBudget,
       slaMinutes: DISCOVERY_BUDGET.slaMinutes,
-      maxBacklogForSla: seedPages * batchSize * DISCOVERY_BUDGET.slaMinutes
+      maxBacklogForSla: processBudget * DISCOVERY_BUDGET.slaMinutes
     }
   }
   let state = { openCursor: null, heldCursor: null }
@@ -715,14 +721,14 @@ async function runWorker(opts) {
   result.openCursor = state.openCursor
   result.heldCursor = state.heldCursor
   try {
-    await recoverExpiredLeases(db, log, nowMs, batchSize, result)
+    await recoverExpiredLeases(db, log, nowMs, processBudget, result)
     const openBacklog = (await db.collection('complaints').where({ status: 'open' }).count()).total
     const heldBacklog = (await db.collection('orders').where({ disputeHold: true }).count()).total
     result.openBacklog = openBacklog
     result.heldBacklog = heldBacklog
     result.overCapacity = openBacklog > result.discoveryBudget.maxBacklogForSla ||
       heldBacklog > result.discoveryBudget.maxBacklogForSla
-    await seedFreshOpen(db, nowMs, seedPages * batchSize, result)
+    await seedFreshOpen(db, nowMs, processBudget, result)
     await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result)
     let openCursor = state.openCursor
     let heldCursor = state.heldCursor
@@ -732,7 +738,7 @@ async function runWorker(opts) {
     }
     result.openCursor = openCursor
     result.heldCursor = heldCursor
-    await claimAndProcessDue(db, owner, nowMs, batchSize, log, result)
+    await claimAndProcessDue(db, owner, nowMs, processBudget, log, result)
     await saveWorkerState(db, {
       openCursor: result.openCursor,
       heldCursor: result.heldCursor

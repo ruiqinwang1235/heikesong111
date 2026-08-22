@@ -383,6 +383,45 @@ describe('catch 不得无条件回写', () => {
   })
 })
 
+describe('isAppliedSuccess 拒绝 stale lastOutcome', () => {
+  test('旧成功态没有本轮 lastCheckedAt 不算这次已提交', () => {
+    const invariant = loadInvariant()
+    expect(invariant.isAppliedSuccess({
+      status: 'settled', lastOutcome: 'clear_hold', leaseOwner: '',
+      lastCheckedAt: new Date(NOW - 10 * 60 * 1000)
+    }, NOW)).toBe(false)
+    expect(invariant.isAppliedSuccess({
+      status: 'settled', lastOutcome: 'clear_hold', leaseOwner: '',
+      lastCheckedAt: new Date(NOW)
+    }, NOW)).toBe(true)
+  })
+
+  test('stale lastOutcome=ok 的 queued 行在 catch 中不冒充本轮成功', async () => {
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: true }],
+      complaints: []
+    }
+    global.__failUpdate = (col) => {
+      if (col !== 'orders') return false
+      const row = fx.invariant_checks[0]
+      if (row) {
+        row.status = 'queued'
+        row.leaseOwner = ''
+        row.lastOutcome = 'ok'
+        row.lastCheckedAt = new Date(NOW - 10 * 60 * 1000)
+        row.lastError = ''
+      }
+      return true
+    }
+    const { result } = await runShared(fx)
+    expect(fx.orders[0].disputeHold).toBe(true)
+    expect(fx.invariant_checks[0].lastOutcome).toBe('ok')
+    expect(fx.invariant_checks[0].status).toBe('queued')
+    expect(fx.invariant_events.some(e => e.action === 'check_or_repair_failed')).toBe(false)
+    expect(result.repairedClear).toBe(0)
+  })
+})
+
 describe('fakeDb 链式 orderBy 与复合索引一致', () => {
   test('后一个 orderBy 是 tie-break 而不是覆盖前一个', async () => {
     const due = new Date(NOW - 1000)
@@ -438,6 +477,61 @@ describe('稳定 _id 游标与 backlog', () => {
     for (let i = 0; i < 5; i++) await runShared(fx, { batchSize: 8 })
     expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
     expect(fx.invariant_checks.every(c => c.status === 'settled' && c.lastOutcome === 'clear_hold')).toBe(true)
+  })
+
+  test('同轮 5 page seed 后按 processBudget 修完,不是只 claim 1 页', async () => {
+    const orders = []
+    for (let i = 0; i < 100; i++) {
+      orders.push({ _id: 'p' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: true })
+    }
+    const fx = { orders, complaints: [] }
+    const { result } = await runShared(fx, { batchSize: 20 })
+    expect(result.seedPages).toBe(5)
+    expect(result.discoveryBudget.processBudget).toBe(100)
+    expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
+    expect(result.repairedClear).toBe(100)
+  })
+
+  test('保存游标后插入更小 _id 的新投诉:fresh sweep 本分钟仍打 hold', async () => {
+    const oldCreated = new Date(NOW - 10 * 60 * 1000)
+    const complaints = []
+    const orders = []
+    for (let i = 0; i < 15; i++) {
+      const id = 'm' + String(i).padStart(3, '0')
+      complaints.push({ _id: id, orderId: 'old-' + id, status: 'open', createdAt: oldCreated })
+      orders.push({ _id: 'old-' + id, status: 'accepted', disputeHold: true })
+    }
+    const fx = {
+      orders,
+      complaints,
+      invariant_worker_state: [{ _id: 'default', openCursor: 'm010', heldCursor: null }]
+    }
+    await runShared(fx, { batchSize: 5, run: { seedPages: 1 } })
+    fx.complaints.push({
+      _id: 'aaa-inserted', orderId: 'inserted', status: 'open', createdAt: new Date(NOW)
+    })
+    fx.orders.push({ _id: 'inserted', status: 'accepted', disputeHold: false })
+    const second = await runShared(fx, { batchSize: 5, run: { seedPages: 1 } })
+    expect(second.result.freshOpenCandidates).toBeGreaterThanOrEqual(1)
+    expect(fx.orders.find(o => o._id === 'inserted').disputeHold).toBe(true)
+  })
+
+  test('同值 createdAt 的两条新投诉都不会被后一个 _id 挤掉', async () => {
+    const stamp = new Date(NOW - 500)
+    const fx = {
+      orders: [
+        { _id: 'n1', status: 'accepted', disputeHold: false },
+        { _id: 'n2', status: 'accepted', disputeHold: false }
+      ],
+      complaints: [
+        { _id: 'z-new', orderId: 'n1', status: 'open', createdAt: stamp },
+        { _id: 'a-new', orderId: 'n2', status: 'open', createdAt: stamp }
+      ],
+      invariant_worker_state: [{ _id: 'default', openCursor: 'zzz', heldCursor: null }]
+    }
+    await runShared(fx, { batchSize: 10, run: { seedPages: 1 } })
+    expect(fx.orders.find(o => o._id === 'n1').disputeHold).toBe(true)
+    expect(fx.orders.find(o => o._id === 'n2').disputeHold).toBe(true)
   })
 
   test('发现预算每轮多页推进:backlog>batch 在 SLA 分钟内全部入队', async () => {
@@ -514,10 +608,10 @@ describe('稳定 _id 游标与 backlog', () => {
       complaints: [],
       invariant_worker_state: [{ _id: 'default', heldCursor: 'o999', openCursor: null }]
     }
-    await runShared(fx, { batchSize: 10 })
+    await runShared(fx, { batchSize: 10, run: { seedPages: 1 } })
     expect(fx.orders.filter(o => o.disputeHold === false).length).toBe(10)
-    await runShared(fx, { batchSize: 10 })
-    await runShared(fx, { batchSize: 10 })
+    await runShared(fx, { batchSize: 10, run: { seedPages: 1 } })
+    await runShared(fx, { batchSize: 10, run: { seedPages: 1 } })
     expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
   })
 })
