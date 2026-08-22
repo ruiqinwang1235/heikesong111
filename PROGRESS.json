@@ -6,9 +6,9 @@
   "state": "passed",
   "updatedAt": "2026-08-22T17:41:07.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "3f4ae8b",
-  "current": { "id": "C2", "summary": "离线验收通过，待本地 commit" },
-  "next": "本地 commit 后把 SHA 回写审查会话",
+  "head": "c0456c3",
+  "current": { "id": "C2", "summary": "已本地提交 c0456c3，待审查合入" },
+  "next": "审查会话复核 diff / 测试 / 未验证项",
   "blockers": [],
   "acceptance": [
     {
