@@ -35,7 +35,7 @@
 
 权威数据在 [`cloudfunctions/_shared/deletionMatrix.js`](../cloudfunctions/_shared/deletionMatrix.js)（`MATRIX_VERSION = 3`）。`residualScan` 扫描 `scanIdentityFields`，并按 `HOST_LINKED_SCAN_PLAN` 核验主体宿主记录上的 `moderation_jobs.fileID` 与非 cleanupPending 的 `media_checks.fileID`(含 targetId===OPENID，cleanupPending 也要改伪名)。`fileID` 路径子串不是 PII 检测器。宿主扫描是「属主字段分页 → targetId 等值分页」，禁止全表扫 `moderation_jobs`。
 
-`docBudget` 单轮读预算（见 `DOC_BUDGET_CONTRACT`）包含：`resolveTarget`/`readEscrowRecord`、阻断门、身份 `pageBy`/`users.count` 各计 1 次查询、每个 reserved fileID、宿主 job/media/residual。pending reserved 续跑不再重扣整页。不含工单租约、账本追加、文档 update/remove。
+`docBudget` 单轮读预算（见 `DOC_BUDGET_CONTRACT`）包含：`resolveTarget`/`readEscrowRecord`、阻断门、身份/via/host/residual 的每次 `pageBy` 或点查计 1、每个 reserved fileID、`users.count`。工单游标只存 `pendingRowId`/`reservedFileIdx`/`reservedIndexes`，禁止写入 fileID。不含租约、账本、mutation。
 
 | 集合 | 身份字段 | 可扫描? | 原始 PII / 自由文本 / 位置 | 云文件 | 保留期 | 法律保留 | 处置 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
