@@ -23,12 +23,18 @@ test('login 与 admin 都消费共享清单,无本地硬编码集合数组', () 
 test('源码引用的所有集合都在清单内(唯一源不漏项)', () => {
   const known = new Set([...AUTO_COLLECTIONS, ...MANUAL_COLLECTIONS])
   const referenced = new Set()
-  for (const dir of fs.readdirSync(ROOT)) {
-    const f = path.join(ROOT, dir, 'index.js')
-    if (!fs.existsSync(f)) continue
-    const src = fs.readFileSync(f, 'utf8')
-    for (const m of src.matchAll(/\.collection\('([^']+)'\)/g)) referenced.add(m[1])
+  function walk(dir) {
+    for (const name of fs.readdirSync(dir)) {
+      if (name === 'node_modules') continue
+      const p = path.join(dir, name)
+      if (fs.statSync(p).isDirectory()) walk(p)
+      else if (name.endsWith('.js')) {
+        const src = fs.readFileSync(p, 'utf8')
+        for (const m of src.matchAll(/\.collection\('([^']+)'\)/g)) referenced.add(m[1])
+      }
+    }
   }
+  walk(ROOT)
   // 断言双向:引用的都登记过;清单里也没有已无人引用的僵尸项
   expect([...referenced].filter(n => !known.has(n))).toEqual([])
   expect(AUTO_COLLECTIONS.filter(n => !referenced.has(n))).toEqual([])
