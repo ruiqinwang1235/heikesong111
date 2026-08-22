@@ -4,14 +4,14 @@
   "title": "删除流程全量与去标识化",
   "role": "implementer",
   "state": "passed",
-  "updatedAt": "2026-08-22T15:22:10.000Z",
+  "updatedAt": "2026-08-22T16:10:00.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "0f32f70",
+  "head": "9397de9",
   "current": {
-    "id": "C2",
-    "summary": "rebase onto 3f4ae8b and finalize T0-05/T0-08 matrix"
+    "id": "C5",
+    "summary": "cron/media boundary, residual matrix, and audit-ledger mutation guards audited"
   },
-  "next": "await review of 615cbaf; do not push",
+  "next": "review follow-up boundary commits; production ACL/storage immutability remains unverified",
   "blockers": [],
   "acceptance": [
     {
@@ -28,7 +28,7 @@
       "text": "最小 audit_ledger：确定性事件 ID、动作/决定/原因码、伪名主体，禁止原始 PII",
       "status": "done",
       "evidence": "cloudfunctions/_shared/auditLedger.js; test/auditLedger.test.js",
-      "note": "append-only helpers reject update/remove; client source denied"
+      "note": "updateLedger/removeLedger unconditionally throw; application-layer only, cloud ACL unverified"
     },
     {
       "id": "D3",
@@ -36,7 +36,7 @@
       "text": "T0-06B 全集合删除：随机工单 ID、稳定游标、小批量、租约、残留核验",
       "status": "done",
       "evidence": "cloudfunctions/_shared/deletionWorker.js; residualScanPlan()",
-      "note": "covers T0-05/T0-08 subject-scannable identity fields"
+      "note": "residualScanPlan generated from every matrix scanIdentityFields entry; non-scannable rows document handledViaHost"
     },
     {
       "id": "D4",
@@ -91,7 +91,7 @@
       "kind": "check",
       "text": "executed 后无法用原 OPENID/联系方式检索非例外字段",
       "status": "done",
-      "evidence": "deletionWorker.residualScan + residualScanPlan(); test/deletionWorker.test.js T0-05/T0-08 集合终审",
+      "evidence": "deletionWorker.residualScan + deletionMatrix.residualScanPlan; matrix-to-plan regression test",
       "note": "exceptions documented as handledViaHost"
     },
     {
@@ -115,7 +115,7 @@
       "kind": "check",
       "text": "重复点击、双 worker、批次中断、文件部分失败最终收敛",
       "status": "done",
-      "evidence": "test/deletionWorker.test.js 中断后从游标续跑; test/requestDeletion.test.js 重复申请",
+      "evidence": "test/deletionWorker.test.js cleanupPending ownership and cursor/lease convergence tests",
       "note": ""
     }
   ],
@@ -139,13 +139,18 @@
       "id": "U4",
       "text": "真实微信云/AppID/设备与平台日志删除",
       "reason": "无真实云环境，禁止宣称已验证"
+    },
+    {
+      "id": "U5",
+      "text": "audit_ledger cloud database rules deny client update/remove",
+      "reason": "repository has explicit application guard only; real cloud ACL/immutable storage unverified"
     }
   ],
   "tests": {
-    "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; npx jest --runInBand",
+    "command": "TMPDIR=/tmp npx eslint . ; TMPDIR=/tmp node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand",
     "passed": 756,
     "failed": 0,
-    "ranAt": "2026-08-22T15:21:31.000Z",
+    "ranAt": "2026-08-22T16:00:00.000Z",
     "suites": 45,
     "eslint": 0,
     "syncShared": "ok"
@@ -156,6 +161,9 @@
     "cloudfunctions/cronTimeout/index.js",
     "docs/DELETION_MATRIX.md",
     "test/auditLedger.test.js",
-    "test/deletionWorker.test.js"
+    "test/deletionWorker.test.js",
+    "cloudfunctions/cronTimeout/deletionWorker.js",
+    "STATUS.md",
+    "PROGRESS.json"
   ]
 }
