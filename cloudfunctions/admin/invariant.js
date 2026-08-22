@@ -93,13 +93,20 @@ const QUERY_CONTRACTS = Object.freeze({
     range: '_id',
     orderBy: '_id'
   }),
-  // 5 分钟窗口内的新 open 投诉:与 _id 轮转扫描独立,避免新行卡在游标后一整圈。
-  // wx-server-sdk DatabaseQuery.orderBy 可链式叠加,对应复合索引 status+createdAt+_id。
+  // 窗口内最新 open 投诉:createdAt 降序,避免 ASC+limit 丢掉刚插入的行。
   freshOpen: Object.freeze({
     collection: 'complaints',
     equality: { status: 'open' },
     range: 'createdAt',
-    orderBy: ['createdAt', '_id']
+    orderBy: ['createdAt', '_id'],
+    direction: 'desc'
+  }),
+  freshHeld: Object.freeze({
+    collection: 'orders',
+    equality: { disputeHold: true },
+    range: '_id',
+    orderBy: ['_id'],
+    direction: 'desc'
   })
 })
 
@@ -201,7 +208,8 @@ async function enqueueCheck(store, db, payload) {
     }
     if (payload.force !== true && existing.status === CHECK_STATUS.QUEUED) {
       const next = asDate(existing.nextCheckAt)
-      if (next && next.getTime() > Date.now()) {
+      const nowMs = payload.nowMs == null ? Date.now() : Number(payload.nowMs)
+      if (next && next.getTime() > nowMs) {
         return { checkId, existed: true, leased: false, scheduled: true }
       }
     }
@@ -332,7 +340,8 @@ async function enqueueOpenRow(db, row, result, nowMs, reason, counterKey) {
     orderId: row.orderId,
     complaintId: row._id,
     reason,
-    dueAt: new Date(nowMs)
+    dueAt: new Date(nowMs),
+    nowMs
   })
   if (queued && !queued.existed) {
     result[counterKey]++
@@ -348,7 +357,7 @@ async function enqueueOpenRow(db, row, result, nowMs, reason, counterKey) {
   } else if (queued && queued.existed && !queued.leased && !queued.scheduled && !queued.manual) {
     result[counterKey]++
   }
-  if (queued && reason === 'seed_fresh_open' && result.freshCheckIds) {
+  if (queued && result.freshCheckIds && !queued.scheduled && !queued.leased && !queued.manual) {
     result.freshCheckIds.push(queued.checkId)
   }
 }
@@ -356,16 +365,52 @@ async function enqueueOpenRow(db, row, result, nowMs, reason, counterKey) {
 async function seedFreshOpen(db, nowMs, limit, result) {
   const since = new Date(nowMs - DISCOVERY_SLA_MS)
   const filter = { status: 'open', createdAt: db.command.gt(since) }
-  result.freshOpenSelect = { status: 'open', range: 'createdAt', orderBy: ['createdAt', '_id'] }
+  result.freshOpenSelect = {
+    status: 'open', range: 'createdAt', orderBy: ['createdAt', '_id'], direction: 'desc'
+  }
   const page = (await db.collection('complaints')
     .where(filter)
-    .orderBy('createdAt', 'asc')
-    .orderBy('_id', 'asc')
+    .orderBy('createdAt', 'desc')
+    .orderBy('_id', 'desc')
     .limit(limit)
     .get()).data
   result.freshOpenCandidates = page.length
   for (const row of page) {
     await enqueueOpenRow(db, row, result, nowMs, 'seed_fresh_open', 'seededOpen')
+  }
+}
+
+async function seedFreshHeld(db, nowMs, limit, result) {
+  result.freshHeldSelect = { disputeHold: true, range: '_id', orderBy: ['_id'], direction: 'desc' }
+  const page = (await db.collection('orders')
+    .where({ disputeHold: true })
+    .orderBy('_id', 'desc')
+    .limit(limit)
+    .get()).data
+  result.freshHeldCandidates = page.length
+  for (const row of page) {
+    const queued = await enqueueCheck(db, db, {
+      orderId: row._id,
+      reason: 'seed_fresh_held',
+      dueAt: new Date(nowMs),
+      nowMs
+    })
+    if (queued && !queued.existed) {
+      result.seededHeld++
+      await writeEvent(db, db, {
+        checkId: queued.checkId,
+        kind: EVENT_KIND.SEED,
+        action: 'seed_fresh_held',
+        attempt: 0,
+        orderId: row._id,
+        outcome: OUTCOME.OK
+      })
+    } else if (queued && queued.existed && !queued.leased && !queued.scheduled && !queued.manual) {
+      result.seededHeld++
+    }
+    if (queued && result.freshCheckIds && !queued.scheduled && !queued.leased && !queued.manual) {
+      result.freshCheckIds.push(queued.checkId)
+    }
   }
 }
 
@@ -386,7 +431,8 @@ async function seedPage(db, kind, cursor, batchSize, result, nowMs) {
     const queued = await enqueueCheck(db, db, {
       orderId: row._id,
       reason: 'seed_held_order',
-      dueAt: new Date(nowMs)
+      dueAt: new Date(nowMs),
+      nowMs
     })
     if (queued && !queued.existed) {
       result.seededHeld++
@@ -615,6 +661,9 @@ async function readScheduledPage(db, rangeField, horizon, batchSize) {
 }
 
 async function claimOne(db, check, owner, nowMs, log, result) {
+  if (!result.claimedThisRun) result.claimedThisRun = Object.create(null)
+  if (result.claimedThisRun[check._id]) return
+  result.claimedThisRun[check._id] = true
   const claim = await db.collection('invariant_checks').where({
     _id: check._id,
     status: CHECK_STATUS.QUEUED
@@ -642,31 +691,62 @@ async function claimOne(db, check, owner, nowMs, log, result) {
   else result.checked++
 }
 
-async function claimFreshChecks(db, ids, owner, nowMs, log, result) {
+function remainingBudget(result, workBudget) {
+  return Math.max(0, workBudget - (Number(result.claimed) || 0))
+}
+
+function mergeDueRetryFair(due, retry, budget) {
+  const seen = new Set()
+  const merged = []
+  let di = 0
+  let ri = 0
+  while (merged.length < budget && (di < due.length || ri < retry.length)) {
+    if (ri < retry.length) {
+      const row = retry[ri++]
+      if (!seen.has(row._id)) {
+        seen.add(row._id)
+        merged.push(row)
+      }
+    }
+    if (merged.length >= budget) break
+    if (di < due.length) {
+      const row = due[di++]
+      if (!seen.has(row._id)) {
+        seen.add(row._id)
+        merged.push(row)
+      }
+    }
+  }
+  return merged
+}
+
+async function claimFreshChecks(db, ids, owner, nowMs, log, result, workBudget) {
   for (const id of ids || []) {
+    if (remainingBudget(result, workBudget) <= 0) break
     const check = await getOptionalDoc(db.collection('invariant_checks'), id)
     if (!check || check.status !== CHECK_STATUS.QUEUED) continue
     await claimOne(db, check, owner, nowMs, log, result)
   }
 }
 
-async function claimAndProcessDue(db, owner, nowMs, batchSize, log, result) {
+async function claimAndProcessDue(db, owner, nowMs, workBudget, log, result) {
+  const left = remainingBudget(result, workBudget)
+  if (left <= 0) {
+    result.dueQueried = 0
+    result.retryQueried = 0
+    return
+  }
   const horizon = dueHorizon(nowMs)
-  const due = await readScheduledPage(db, 'nextCheckAt', horizon, batchSize)
-  const retry = await readScheduledPage(db, 'nextRetryAt', horizon, batchSize)
+  const due = await readScheduledPage(db, 'nextCheckAt', horizon, left)
+  const retry = await readScheduledPage(db, 'nextRetryAt', horizon, left)
   result.dueQueried = due.length
   result.retryQueried = retry.length
   result.dueSelect = { status: CHECK_STATUS.QUEUED, range: 'nextCheckAt', orderBy: ['nextCheckAt', '_id'] }
   result.retrySelect = { status: CHECK_STATUS.QUEUED, range: 'nextRetryAt', orderBy: ['nextRetryAt', '_id'] }
-  const seen = new Set()
-  const merged = []
-  for (const row of due.concat(retry)) {
-    if (seen.has(row._id)) continue
-    seen.add(row._id)
-    merged.push(row)
-    if (merged.length >= batchSize) break
-  }
+  const merged = mergeDueRetryFair(due, retry, left)
+  result.dueRetryMerged = merged.length
   for (const check of merged) {
+    if (remainingBudget(result, workBudget) <= 0) break
     await claimOne(db, check, owner, nowMs, log, result)
   }
 }
@@ -677,7 +757,7 @@ async function runWorker(opts) {
   const owner = opts.owner || 'invariantWorker'
   const batchSize = opts.batchSize || BATCH_SIZE
   const seedPages = opts.seedPages || SEED_PAGES_PER_RUN
-  const processBudget = seedPages * batchSize
+  const workBudget = seedPages * batchSize
   const nowMs = Date.now()
   const result = {
     seededOpen: 0,
@@ -700,10 +780,11 @@ async function runWorker(opts) {
     discoveryBudget: {
       seedPagesPerRun: seedPages,
       batchSize,
-      processBudget,
-      itemsPerMinute: processBudget,
+      workBudget,
+      processBudget: workBudget,
+      itemsPerMinute: workBudget,
       slaMinutes: DISCOVERY_BUDGET.slaMinutes,
-      maxBacklogForSla: processBudget * DISCOVERY_BUDGET.slaMinutes
+      maxBacklogForSla: workBudget * DISCOVERY_BUDGET.slaMinutes
     }
   }
   let state = { openCursor: null, heldCursor: null }
@@ -721,24 +802,28 @@ async function runWorker(opts) {
   result.openCursor = state.openCursor
   result.heldCursor = state.heldCursor
   try {
-    await recoverExpiredLeases(db, log, nowMs, processBudget, result)
+    await recoverExpiredLeases(db, log, nowMs, workBudget, result)
     const openBacklog = (await db.collection('complaints').where({ status: 'open' }).count()).total
     const heldBacklog = (await db.collection('orders').where({ disputeHold: true }).count()).total
     result.openBacklog = openBacklog
     result.heldBacklog = heldBacklog
     result.overCapacity = openBacklog > result.discoveryBudget.maxBacklogForSla ||
       heldBacklog > result.discoveryBudget.maxBacklogForSla
-    await seedFreshOpen(db, nowMs, processBudget, result)
-    await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result)
+    await seedFreshOpen(db, nowMs, workBudget, result)
+    await seedFreshHeld(db, nowMs, workBudget, result)
     let openCursor = state.openCursor
     let heldCursor = state.heldCursor
     for (let page = 0; page < seedPages; page++) {
       openCursor = await seedPage(db, 'open', openCursor, batchSize, result, nowMs)
       heldCursor = await seedPage(db, 'held', heldCursor, batchSize, result, nowMs)
     }
+    // 每轮额外从集合头扫一页:新行插在已保存游标之前时不必等完整轮转。
+    await seedPage(db, 'open', null, batchSize, result, nowMs)
+    await seedPage(db, 'held', null, batchSize, result, nowMs)
     result.openCursor = openCursor
     result.heldCursor = heldCursor
-    await claimAndProcessDue(db, owner, nowMs, processBudget, log, result)
+    await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result, workBudget)
+    await claimAndProcessDue(db, owner, nowMs, workBudget, log, result)
     await saveWorkerState(db, {
       openCursor: result.openCursor,
       heldCursor: result.heldCursor

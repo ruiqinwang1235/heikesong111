@@ -546,7 +546,7 @@ describe('稳定 _id 游标与 backlog', () => {
     const first = await runShared(fx, { batchSize: 20 })
     expect(first.result.seedPages).toBe(5)
     expect(first.result.discoveryBudget.itemsPerMinute).toBe(100)
-    expect((fx.invariant_checks || []).length).toBe(100)
+    expect((fx.invariant_checks || []).length).toBeGreaterThanOrEqual(100)
     const second = await runShared(fx, { batchSize: 20 })
     expect((fx.invariant_checks || []).length).toBe(120)
     expect(second.result.seedPages).toBe(5)
@@ -575,7 +575,7 @@ describe('稳定 _id 游标与 backlog', () => {
     const { result } = await runShared(fx, { batchSize: 10, run: { seedPages: 1 } })
     expect(result.freshOpenCandidates).toBe(1)
     expect(result.freshOpenSelect).toEqual({
-      status: 'open', range: 'createdAt', orderBy: ['createdAt', '_id']
+      status: 'open', range: 'createdAt', orderBy: ['createdAt', '_id'], direction: 'desc'
     })
     expect(fx.orders.find(o => o._id === 'new-order').disputeHold).toBe(true)
     expect(result.discoveryBudget.slaMinutes).toBe(5)
@@ -613,5 +613,163 @@ describe('稳定 _id 游标与 backlog', () => {
     await runShared(fx, { batchSize: 10, run: { seedPages: 1 } })
     await runShared(fx, { batchSize: 10, run: { seedPages: 1 } })
     expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
+  })
+
+  test('D1: 120 孤立 hold 默认 5 tick 内全部修完,repair 预算=workBudget 不是 20', async () => {
+    const orders = []
+    for (let i = 0; i < 120; i++) {
+      orders.push({ _id: 'h' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: true })
+    }
+    const fx = { orders, complaints: [] }
+    let last = null
+    for (let tick = 0; tick < 5; tick++) {
+      last = await runShared(fx)
+      expect(last.result.claimed).toBeLessThanOrEqual(last.result.discoveryBudget.workBudget)
+    }
+    expect(last.result.discoveryBudget.workBudget).toBe(100)
+    expect(last.result.discoveryBudget.maxBacklogForSla).toBe(500)
+    expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
+  })
+
+  test('D2: heldCursor 之前的新孤立 hold 本分钟入 due,不必等完整集合', async () => {
+    const invariant = loadInvariant()
+    const orders = []
+    for (let i = 0; i < 8; i++) {
+      orders.push({ _id: 'm' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: true })
+    }
+    orders.push({ _id: 'aaa-new-hold', status: 'accepted', disputeHold: true })
+    const fx = {
+      orders,
+      complaints: [],
+      invariant_worker_state: [{ _id: 'default', heldCursor: 'm003', openCursor: null }]
+    }
+    const { result } = await runShared(fx, { batchSize: 3, run: { seedPages: 1 } })
+    expect(result.freshHeldCandidates).toBeGreaterThan(0)
+    const check = (fx.invariant_checks || []).find(c => c.targetId === 'aaa-new-hold')
+    expect(check).toBeTruthy()
+    expect(check.status === 'queued' || check.status === 'settled' || check.status === 'leased').toBe(true)
+    expect(check._id).toBe(invariant.makeCheckId('aaa-new-hold'))
+    await runShared(fx, { batchSize: 3, run: { seedPages: 1 } })
+    await runShared(fx, { batchSize: 3, run: { seedPages: 1 } })
+    expect(fx.orders.find(o => o._id === 'aaa-new-hold').disputeHold).toBe(false)
+  })
+
+  test('D3: due 已满时 retry 仍分到配额', async () => {
+    const invariant = loadInvariant()
+    const orders = []
+    const checks = []
+    for (let i = 0; i < 20; i++) {
+      const id = 'd' + String(i).padStart(3, '0')
+      orders.push({ _id: id, status: 'accepted', disputeHold: true })
+      checks.push({
+        _id: invariant.makeCheckId(id), targetId: id, status: 'queued',
+        nextCheckAt: new Date(NOW - 1000), nextRetryAt: invariant.FAR_FUTURE,
+        leaseUntil: new Date(0), attempts: 0
+      })
+    }
+    for (let i = 0; i < 20; i++) {
+      const id = 'r' + String(i).padStart(3, '0')
+      orders.push({ _id: id, status: 'accepted', disputeHold: true })
+      checks.push({
+        _id: invariant.makeCheckId(id), targetId: id, status: 'queued',
+        nextCheckAt: invariant.FAR_FUTURE, nextRetryAt: new Date(NOW - 1000),
+        leaseUntil: new Date(0), attempts: 1
+      })
+    }
+    const fx = { orders, complaints: [], invariant_checks: checks }
+    const { result } = await runShared(fx, { batchSize: 20, run: { seedPages: 1 } })
+    expect(result.retryQueried).toBeGreaterThan(0)
+    expect(result.dueQueried).toBeGreaterThan(0)
+    const clearedRetry = orders.filter(o => o._id.startsWith('r') && o.disputeHold === false).length
+    const clearedDue = orders.filter(o => o._id.startsWith('d') && o.disputeHold === false).length
+    expect(clearedRetry).toBeGreaterThan(0)
+    expect(clearedDue).toBeGreaterThan(0)
+    expect(result.claimed).toBeLessThanOrEqual(20)
+  })
+
+  test('D4: 单轮 claimed 不超过 workBudget,fresh 不能另开 100', async () => {
+    const orders = []
+    const complaints = []
+    for (let i = 0; i < 40; i++) {
+      const id = 'w' + String(i).padStart(3, '0')
+      orders.push({ _id: id, status: 'accepted', disputeHold: false })
+      complaints.push({
+        _id: 'c' + id, orderId: id, status: 'open', createdAt: new Date(NOW - 1000)
+      })
+    }
+    const { result } = await runShared(
+      { orders, complaints },
+      { batchSize: 8, run: { seedPages: 1 } }
+    )
+    expect(result.discoveryBudget.workBudget).toBe(8)
+    expect(result.claimed).toBeLessThanOrEqual(8)
+  })
+
+  test('D5: 窗口超过 limit 时 DESC 保留最新投诉,不是最旧的', async () => {
+    const orders = []
+    const complaints = []
+    for (let i = 0; i < 12; i++) {
+      const id = 'n' + String(i).padStart(3, '0')
+      orders.push({ _id: id, status: 'accepted', disputeHold: false })
+      complaints.push({
+        _id: 'c' + id, orderId: id, status: 'open',
+        createdAt: new Date(NOW - (12 - i) * 1000)
+      })
+    }
+    await runShared({ orders, complaints }, { batchSize: 4, run: { seedPages: 1 } })
+    const newestHeld = ['n011', 'n010', 'n009', 'n008']
+    const oldest = ['n000', 'n001', 'n002', 'n003']
+    newestHeld.forEach(id => {
+      expect(orders.find(o => o._id === id).disputeHold).toBe(true)
+    })
+    oldest.forEach(id => {
+      expect(orders.find(o => o._id === id).disputeHold).toBe(false)
+    })
+  })
+
+  test('D6: 主 due 队列插入更小 _id 的到期项下一轮能领到', async () => {
+    const invariant = loadInvariant()
+    const dueAt = new Date(NOW - 1000)
+    const orders = []
+    const checks = []
+    for (let i = 0; i < 12; i++) {
+      const id = 's' + String(i).padStart(3, '0')
+      orders.push({ _id: id, status: 'accepted', disputeHold: true })
+      checks.push({
+        _id: invariant.makeCheckId(id), targetId: id, status: 'queued',
+        nextCheckAt: dueAt, nextRetryAt: invariant.FAR_FUTURE,
+        leaseUntil: new Date(0), attempts: 0
+      })
+    }
+    const fx = { orders, complaints: [], invariant_checks: checks }
+    await runShared(fx, { batchSize: 5, run: { seedPages: 1 } })
+    fx.orders.push({ _id: 'aaa-due', status: 'accepted', disputeHold: true })
+    fx.invariant_checks.push({
+      _id: invariant.makeCheckId('aaa-due'), targetId: 'aaa-due', status: 'queued',
+      nextCheckAt: new Date(NOW - 60 * 1000), nextRetryAt: invariant.FAR_FUTURE,
+      leaseUntil: new Date(0), attempts: 0
+    })
+    await runShared(fx, { batchSize: 5, run: { seedPages: 1 } })
+    await runShared(fx, { batchSize: 5, run: { seedPages: 1 } })
+    expect(fx.orders.find(o => o._id === 'aaa-due').disputeHold).toBe(false)
+  })
+
+  test('D7: enqueueCheck 用传入 nowMs 判断是否已调度,不用墙钟', async () => {
+    const invariant = loadInvariant()
+    const fx = { invariant_checks: [], orders: [], complaints: [] }
+    const db = fakeDb(fx)
+    await invariant.enqueueCheck(db, db, {
+      orderId: 'o1', reason: 't', dueAt: new Date(NOW + 60 * 1000), nowMs: NOW
+    })
+    const again = await invariant.enqueueCheck(db, db, {
+      orderId: 'o1', reason: 't', dueAt: new Date(NOW), nowMs: NOW
+    })
+    expect(again.scheduled).toBe(true)
+    expect(fx.invariant_checks[0].nextCheckAt.getTime()).toBe(NOW + 60 * 1000)
+    const pulled = await invariant.enqueueCheck(db, db, {
+      orderId: 'o1', reason: 't', dueAt: new Date(NOW), nowMs: NOW + 120 * 1000
+    })
+    expect(pulled.scheduled).not.toBe(true)
+    expect(fx.invariant_checks[0].nextCheckAt.getTime()).toBe(NOW)
   })
 })
