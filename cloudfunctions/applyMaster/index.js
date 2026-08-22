@@ -4,12 +4,81 @@ cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV })
 const db = cloud.database()
 
 const { CATEGORY_KEYS, QUAL_TYPE, normalizeCity } = require('./biz')
-const textSafe = require('./textSafe')(cloud)
 const verifyImages = require('./mediaFile')(cloud)
 const deleteFilesStrict = require('./storage')(cloud)
 const log = require('./logger')('applyMaster')
+const moderation = require('./moderation')
 
 function bad(msg) { return { ok: false, msg } }
+
+async function supersedeJobs(ids) {
+  const jobIds = Array.isArray(ids) ? ids.filter(Boolean) : []
+  if (!jobIds.length) return
+  await db.collection('moderation_jobs').where({
+    _id: db.command.in(jobIds),
+    status: db.command.in([
+      moderation.JOB_STATUS.QUEUED,
+      moderation.JOB_STATUS.SUBMITTING,
+      moderation.JOB_STATUS.PENDING_CALLBACK
+    ])
+  }).update({ data: { status: moderation.JOB_STATUS.SUPERSEDED, lease: null, nextRetryAt: null, updatedAt: db.serverDate() } })
+}
+
+async function submitTargetJobs(targetType, targetId, jobs, content) {
+  const textJob = jobs.find(job => job.kind === 'text')
+  let textResult = { status: textJob && textJob.status }
+  if (textJob && textJob.status === moderation.JOB_STATUS.QUEUED) {
+    textResult = await moderation.submitModerationJob({ cloud, db, job: textJob, content, owner: 'applyMaster', log })
+  }
+  if (textResult.status === moderation.JOB_STATUS.PASS) {
+    const target = await moderation.getTarget(db, targetType, targetId)
+    const mediaJobs = []
+    for (const id of (target && target.qualificationModerationJobIds) || (target && target.avatarModerationJobIds) || []) {
+      const result = await db.collection('moderation_jobs').where({ _id: id }).limit(1).get()
+      if (result.data[0] && result.data[0].kind === 'media' && result.data[0].status === moderation.JOB_STATUS.QUEUED) mediaJobs.push(result.data[0])
+    }
+    await Promise.all(mediaJobs.map(job => moderation.submitModerationJob({ cloud, db, job, owner: 'applyMaster', log })))
+  }
+  const current = await moderation.getTarget(db, targetType, targetId)
+  const version = current && (targetType === moderation.TARGET_TYPE.MASTER_AVATAR
+    ? current.avatarModerationVersion : current.qualificationModerationVersion)
+  return {
+    textResult,
+    aggregate: await moderation.recomputeTarget(db, targetType, targetId, version, log)
+  }
+}
+
+async function resumeAvatarModeration(master, avatarPhoto) {
+  const version = master.avatarModerationVersion
+  const prepared = await moderation.ensureTargetJobs(db, {
+    targetType: moderation.TARGET_TYPE.MASTER_AVATAR,
+    targetId: master._id,
+    targetVersion: version,
+    includeText: false,
+    photos: [avatarPhoto],
+    legacyType: 'masterAvatar'
+  })
+  const job = prepared.jobs[0]
+  if (job && job.status === moderation.JOB_STATUS.QUEUED) {
+    await moderation.submitModerationJob({ cloud, db, job, owner: 'applyMaster', log })
+  }
+  const current = await moderation.getTarget(db, moderation.TARGET_TYPE.MASTER_AVATAR, master._id)
+  if (current && current.avatarModerationState === moderation.MODERATION_STATE.RISKY) {
+    return bad('头像内容未通过审核,请更换后重试')
+  }
+  let avatarUrl = ''
+  try {
+    const { fileList } = await cloud.getTempFileURL({ fileList: [avatarPhoto] })
+    avatarUrl = (fileList[0] && fileList[0].tempFileURL) || ''
+  } catch (e) {}
+  return {
+    ok: true,
+    avatarUrl,
+    pending: !(current && current.avatarModerationState === moderation.MODERATION_STATE.APPROVED),
+    msg: current && current.avatarModerationState === moderation.MODERATION_STATE.APPROVED
+      ? undefined : '头像已受理,审核通过后公开'
+  }
+}
 
 // 展示头像(选填):入驻通过后随时补传/更换,对买家公开展示在商品卖家卡与"我的"页。
 // 与资质照片性质不同——公开照片,走与商品照片同口径的送检与违规摘除(type masterAvatar)
@@ -20,6 +89,10 @@ async function updateAvatar(event, OPENID) {
   }
   const master = (await db.collection('masters').where({ openid: OPENID }).get()).data[0]
   if (!master || master.status !== 'approved') return bad('仅认证师傅可设置展示头像')
+  if (master.avatarPhoto === avatarPhoto && Number.isInteger(master.avatarModerationVersion) &&
+      master.avatarModerationVersion > 0) {
+    return resumeAvatarModeration(master, avatarPhoto)
+  }
   // 魔数/大小校验不通过即删文件拒绝( 同口径,避免孤儿堆积)
   const imgErr = await verifyImages([avatarPhoto])
   if (imgErr) {
@@ -27,34 +100,51 @@ async function updateAvatar(event, OPENID) {
     return bad(imgErr)
   }
 
-  // 先落库新头像,再删旧文件( 同口径:反过来会出现"档案指向已删文件"的窗口)
-  const old = master.avatarPhoto
-  await db.collection('masters').doc(master._id).update({ data: { avatarPhoto } })
-  // 作废旧头像的未完成检测,避免旧回调把结果打到新头像上( 同口径)
-  await db.collection('media_checks').where({ targetId: master._id, type: 'masterAvatar', status: 'pending' })
-    .update({ data: { status: 'superseded' } }).catch(e => log.error('supersede avatar checks failed', { stage: 'avatar_checks' }, e))
-  if (old && old !== avatarPhoto) {
-    // 删失败仅留日志:24h 内更换的旧文件由 upload_logs 孤儿清理兜底(scene avatar)
-    try { await deleteFilesStrict([old]) } catch (e) { log.error('clean old avatar failed', { stage: 'avatar_cleanup' }, e) }
-  }
+  // 新头像创建独立版本；只有最后一个已通过版本可公开，旧 callback 不能覆盖新版本。
+  const oldIsApproved = moderation.isPublicAvatarApproved(master)
+  const oldApprovedPhoto = oldIsApproved ? master.avatarApprovedPhoto : ''
+  const oldApprovedVersion = oldIsApproved ? master.avatarApprovedVersion : null
+  const nextVersion = (Number.isInteger(master.avatarModerationVersion) ? master.avatarModerationVersion : 0) + 1
+  await supersedeJobs(master.avatarModerationJobIds)
+  await db.collection('masters').where({ _id: master._id, openid: OPENID }).update({ data: {
+    avatarPhoto,
+    avatarModerationVersion: nextVersion,
+    avatarModerationState: moderation.MODERATION_STATE.PENDING,
+    avatarModerationApprovedVersion: null,
+    avatarApprovedVersion: oldApprovedVersion,
+    avatarApprovedPhoto: oldApprovedPhoto,
+    avatarModerationJobIds: [],
+    avatarModerationReason: '',
+    moderationUpdatedAt: db.serverDate()
+  } })
 
-  // 异步送检(scene 1=资料),违规由 mediaCheckCallback 摘除并删文件
+  // 任务先落库，再获取临时 URL/调用微信；提交前异常保留新头像 pending。
   let avatarUrl = ''
-  try {
-    const { fileList } = await cloud.getTempFileURL({ fileList: [avatarPhoto] })
-    avatarUrl = (fileList[0] && fileList[0].tempFileURL) || ''
-    if (avatarUrl) {
-      const check = await cloud.openapi.security.mediaCheckAsync({
-        mediaUrl: avatarUrl, mediaType: 2, version: 2, scene: 1, openid: OPENID
-      })
-      const traceId = check.traceId || check.trace_id
-      if (traceId) {
-        await db.collection('media_checks').add({
-          data: { traceId, type: 'masterAvatar', targetId: master._id, fileID: avatarPhoto, status: 'pending', createdAt: db.serverDate() }
-        })
-      }
+  const prepared = await moderation.ensureTargetJobs(db, {
+    targetType: moderation.TARGET_TYPE.MASTER_AVATAR,
+    targetId: master._id,
+    targetVersion: nextVersion,
+    includeText: false,
+    photos: [avatarPhoto],
+    legacyType: 'masterAvatar'
+  }).catch(e => {
+    log.error('avatar moderation task create failed', { stage: 'avatar_task_create' }, e)
+    return null
+  })
+  if (prepared) {
+    const job = prepared.jobs[0]
+    if (job && job.status === moderation.JOB_STATUS.QUEUED) {
+      await moderation.submitModerationJob({ cloud, db, job, owner: 'applyMaster', log })
     }
-  } catch (e) { log.error('avatar mediaCheckAsync submit failed', { stage: 'avatar_media_check' }, e) }
+    const current = await moderation.getTarget(db, moderation.TARGET_TYPE.MASTER_AVATAR, master._id)
+    try {
+      const { fileList } = await cloud.getTempFileURL({ fileList: [avatarPhoto] })
+      avatarUrl = (fileList[0] && fileList[0].tempFileURL) || ''
+    } catch (e) { /* the task already recorded the result; do not expose a fileID */ }
+    if (current && current.avatarModerationState === moderation.MODERATION_STATE.RISKY) {
+      return bad('头像内容未通过审核,请更换后重试')
+    }
+  }
 
   return { ok: true, avatarUrl }
 }
@@ -110,11 +200,12 @@ exports.main = async (event) => {
   // 真实类型与大小校验:扩展名可伪造,按文件魔数核验
   const imgErr = await verifyImages(qualPhotos)
   if (imgErr) return badAndClean(imgErr)
-  if (!(await textSafe(`${realName} ${serviceCity} ${companyName} ${intro}`))) return badAndClean('内容含违规信息,请修改后重试')
 
   const existing = (await db.collection('masters').where({ openid: OPENID }).get()).data[0]
   if (existing && existing.status === 'pending') return badAndClean('已提交过申请,请等待审核')
   if (existing && existing.status === 'approved') return badAndClean('您已是平台师傅,无需重复申请')
+  const qualificationVersion = existing && Number.isInteger(existing.qualificationModerationVersion)
+    ? existing.qualificationModerationVersion + 1 : 1
 
   const data = {
     openid: OPENID,
@@ -130,6 +221,11 @@ exports.main = async (event) => {
     status: 'pending',
     rejectReason: '',
     qualRisk: false,
+    qualificationModerationState: moderation.MODERATION_STATE.PENDING,
+    qualificationModerationVersion: qualificationVersion,
+    qualificationModerationApprovedVersion: null,
+    qualificationModerationJobIds: [],
+    moderationUpdatedAt: db.serverDate(),
     memberExpireAt: null,
     stats: { done: 0, reviewCount: 0, totalStars: 0, cancelled: 0 },
     appliedAt: db.serverDate()
@@ -145,7 +241,8 @@ exports.main = async (event) => {
     data.orphanQualPhotos = toClean
 
     // 作废未完成的旧检测,避免旧回调把旧图结果打到新资料上
-    await db.collection('media_checks').where({ targetId: existing._id, status: 'pending' })
+    await supersedeJobs(existing.qualificationModerationJobIds)
+    await db.collection('media_checks').where({ targetId: existing._id, status: db.command.in(['pending', 'processing']) })
       .update({ data: { status: 'superseded' } }).catch(e => log.error('supersede media_checks failed', { stage: 'qualification_checks' }, e))
 
     // 被驳回后重新申请:保留会员/统计字段,覆盖资料
@@ -171,22 +268,33 @@ exports.main = async (event) => {
     masterId = OPENID
   }
 
-  // 资质照片异步送检(scene 1=资料),违规由 mediaCheckCallback 标记 qualRisk 供审核参考
-  try {
-    const { fileList } = await cloud.getTempFileURL({ fileList: qualPhotos })
-    for (const f of fileList) {
-      if (!f.tempFileURL) continue
-      const check = await cloud.openapi.security.mediaCheckAsync({
-        mediaUrl: f.tempFileURL, mediaType: 2, version: 2, scene: 1, openid: OPENID
-      })
-      const traceId = check.traceId || check.trace_id
-      if (traceId) {
-        await db.collection('media_checks').add({
-          data: { traceId, type: 'master', targetId: masterId, fileID: f.fileID, status: 'pending', createdAt: db.serverDate() }
-        })
-      }
+ // 资质照片异步送检(scene 1=资料),违规由 mediaCheckCallback 标记 qualRisk 供审核参考
+  // 任务先落库，再获取临时 URL/调用微信；管理员批准前缺字段或未聚合通过都拒绝。
+  const prepared = await moderation.ensureTargetJobs(db, {
+    targetType: moderation.TARGET_TYPE.MASTER_QUALIFICATION,
+    targetId: masterId,
+    targetVersion: qualificationVersion,
+    content: `${realName} ${serviceCity} ${companyName} ${intro}`,
+    textFields: 'realName,serviceCity,companyName,intro',
+    photos: qualPhotos,
+    legacyType: 'master'
+  }).catch(e => {
+    log.error('qualification moderation task create failed', { stage: 'qualification_task_create' }, e)
+    return null
+  })
+  if (prepared) {
+    const result = await submitTargetJobs(
+      moderation.TARGET_TYPE.MASTER_QUALIFICATION,
+      masterId,
+      prepared.jobs,
+      `${realName} ${serviceCity} ${companyName} ${intro}`
+    )
+    if (result.textResult.status === moderation.JOB_STATUS.RISKY) {
+      await db.collection('masters').where({ _id: masterId, qualificationModerationVersion: qualificationVersion })
+        .update({ data: { qualificationModerationState: moderation.MODERATION_STATE.RISKY, qualRisk: true, rejectReason: '资质内容未通过内容审核', moderationUpdatedAt: db.serverDate() } })
+      return bad('资质内容含违规信息,请修改后重试')
     }
-  } catch (e) { log.error('mediaCheckAsync submit failed', { stage: 'qualification_media_check' }, e) }
+  }
 
   return { ok: true }
 }

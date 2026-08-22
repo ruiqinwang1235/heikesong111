@@ -85,6 +85,17 @@ const actions = {
     await db.collection('media_checks').where({
       targetId: listingId, status: _.in(['pending', 'processing'])
     }).update({ data: { status: 'superseded' } })
+    await db.collection('moderation_jobs').where({
+      targetType: 'listing',
+      targetId: listingId,
+      status: _.in(['queued', 'submitting', 'pending_callback'])
+    }).update({ data: {
+      status: 'superseded',
+      lease: null,
+      nextRetryAt: null,
+      lastError: 'listing deleted',
+      updatedAt: db.serverDate()
+    } })
 
     try {
       await deleteFilesStrict(listing.photos || [])

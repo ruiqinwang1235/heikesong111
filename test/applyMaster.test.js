@@ -262,7 +262,8 @@ describe('updateAvatar 展示头像(入驻后选填,不卡在申请环节)', () 
     expect(r.ok).toBe(true)
     expect(r.avatarUrl).toContain('https://tmp/')
     expect(fx.masters[0].avatarPhoto).toBe(afid('m1', 'new'))
-    expect(global.__deletedFiles).toEqual([afid('m1', 'old')])
+    expect(fx.masters[0].avatarModerationState).toBe('pending')
+    expect(fx.masters[0].avatarModerationVersion).toBe(1)
     expect(fx.media_checks).toHaveLength(1)
     expect(fx.media_checks[0]).toMatchObject({
       type: 'masterAvatar', targetId: 'm1', fileID: afid('m1', 'new'), status: 'pending'

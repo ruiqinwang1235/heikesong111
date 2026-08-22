@@ -106,8 +106,22 @@ describe('auditMaster 前置态条件更新', () => {
     return res
   }
 
-  test('pending 可通过;再审同一人命中 0 行拒绝,状态不被覆盖', async () => {
+  test('资质审核未收敛时禁止静默通过', async () => {
     const fx = fixtures({ status: 'pending' })
+    const r = await audit({ masterId: 'M1', pass: true }, fx)
+    expect(r.ok).toBe(false)
+    expect(r.msg).toContain('审核')
+    expect(fx.masters[0].status).toBe('pending')
+  })
+
+  test('pending 可通过;再审同一人命中 0 行拒绝,状态不被覆盖', async () => {
+    const fx = fixtures({
+      status: 'pending',
+      qualificationModerationState: 'approved',
+      qualificationModerationVersion: 1,
+      qualificationModerationApprovedVersion: 1,
+      qualificationModerationJobIds: ['q1']
+    })
     const r1 = await audit({ masterId: 'M1', pass: true }, fx)
     expect(r1.ok).toBe(true)
     expect(fx.masters[0].status).toBe('approved')

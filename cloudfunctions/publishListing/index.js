@@ -8,9 +8,9 @@ const crypto = require('crypto')
 
 const { LISTING_STATUS, LISTING_ENUMS, normalizeCity } = require('./biz')
 const { makeBizNo, nextBizNo } = require('./bizNo')
-const textSafe = require('./textSafe')(cloud)
 const verifyImages = require('./mediaFile')(cloud)
 const log = require('./logger')('publishListing')
+const moderation = require('./moderation')
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const REQUEST_ID_FIELD = 'requestId'
 const REQUEST_FINGERPRINT_FIELD = 'requestFingerprint'
@@ -137,6 +137,50 @@ function unknownWriteResult(listingId, e) {
   return unknown('发布状态未知,请重试')
 }
 
+async function ensureModeration(listing) {
+  const prepared = await moderation.ensureTargetJobs(db, {
+    targetType: moderation.TARGET_TYPE.LISTING,
+    targetId: listing._id,
+    targetVersion: listing.moderationVersion || 1,
+    content: [listing.title, listing.brand, listing.desc].filter(Boolean).join(' '),
+    textFields: 'title,brand,desc',
+    photos: listing.photos,
+    requestId: listing.requestId,
+    listingId: listing._id,
+    legacyType: 'listing'
+  })
+  const textJob = prepared.jobs.find(job => job.kind === 'text')
+  let textResult = { status: textJob && textJob.status }
+  if (textJob && textJob.status === moderation.JOB_STATUS.QUEUED) {
+    textResult = await moderation.submitModerationJob({
+      cloud, db, job: textJob,
+      content: [listing.title, listing.brand, listing.desc].filter(Boolean).join(' '),
+      owner: 'publishListing', log
+    })
+  }
+  if (textResult.status === moderation.JOB_STATUS.PASS) {
+    const current = await moderation.getTarget(db, moderation.TARGET_TYPE.LISTING, listing._id)
+    const jobs = []
+    for (const id of (current && current.moderationJobIds) || []) {
+      const result = await db.collection('moderation_jobs').where({ _id: id }).limit(1).get()
+      if (result.data[0] && result.data[0].kind === 'media' && result.data[0].status === moderation.JOB_STATUS.QUEUED) jobs.push(result.data[0])
+    }
+    await Promise.all(jobs.map(job => moderation.submitModerationJob({ cloud, db, job, owner: 'publishListing', log })))
+  }
+  const aggregate = await moderation.recomputeTarget(db, moderation.TARGET_TYPE.LISTING, listing._id, listing.moderationVersion || 1, log)
+  if (textResult.status === moderation.JOB_STATUS.RISKY || aggregate.state === moderation.MODERATION_STATE.RISKY) {
+    await moderation.supersedeTargetJobs(
+      db,
+      moderation.TARGET_TYPE.LISTING,
+      listing._id,
+      listing.moderationVersion || 1,
+      'listing moderation rejected target',
+      textJob ? [textJob._id] : []
+    )
+  }
+  return { prepared, textResult, aggregate }
+}
+
 exports.main = async (event) => {
   const start = Date.now()
   const { OPENID } = cloud.getWXContext()
@@ -172,7 +216,22 @@ exports.main = async (event) => {
   } catch (e) {
     return unknownWriteResult(listingId, e)
   }
-  if (existed) return reconcileExistingListing(existed, { OPENID, listingId, normalizedRequestId, requestFingerprint })
+  if (existed) {
+    const result = reconcileExistingListing(existed, { OPENID, listingId, normalizedRequestId, requestFingerprint })
+    if (result.ok) {
+      const moderationResult = await ensureModeration(existed).catch(e => {
+        log.error('existing listing moderation repair failed', { listingId }, e)
+        return null
+      })
+      if (existed.moderationState === moderation.MODERATION_STATE.RISKY ||
+          moderationResult &&
+          (moderationResult.textResult.status === moderation.JOB_STATUS.RISKY ||
+            moderationResult.aggregate.state === moderation.MODERATION_STATE.RISKY)) {
+        return bad('内容含违规信息,请修改后重试')
+      }
+    }
+    return result
+  }
 
   // 卖家资格:仅审核通过的师傅(不要求会员在期;将来点数制/条数分级只改这一处)
   let master
@@ -209,10 +268,6 @@ exports.main = async (event) => {
   // 真实类型与大小校验:扩展名可伪造,按文件魔数核验
   const imgErr = await verifyImages(photos)
   if (imgErr) return badAndClean(imgErr)
-
-  if (!(await textSafe(`${title} ${brand} ${desc}`))) {
-    return badAndClean('内容含违规信息,请修改后重试')
-  }
 
   // 限频防刷:1小时最多发3件
   const recent = await db.collection('listings').where({
@@ -256,6 +311,12 @@ exports.main = async (event) => {
     photosRisk: false,
     deleting: false,
     status: LISTING_STATUS.ON_SALE,
+    // 上架业务状态不代表公开审核通过；缺字段的存量商品必须隐藏。
+    moderationState: moderation.MODERATION_STATE.PENDING,
+    moderationVersion: 1,
+    moderationApprovedVersion: null,
+    moderationJobIds: [],
+    moderationUpdatedAt: db.serverDate(),
     createdAt: db.serverDate()
   }
   // 二手专属结构化参数;新机不写入这两个字段
@@ -280,27 +341,15 @@ exports.main = async (event) => {
   }
   log.info('listing published', { listingId, listingNo, openid: OPENID, photoCount: normalizedPayload.photos.length, ms: Date.now() - start })
 
-  // 图片异步送检:结果回调到 mediaCheckCallback(违规摘图;摘光则自动下架)
-  // 送检失败不阻断发布(fail-open,与文本检测策略一致)
-  try {
-    const { fileList } = await cloud.getTempFileURL({ fileList: normalizedPayload.photos })
-    for (const f of fileList) {
-      if (!f.tempFileURL) continue
-      const check = await cloud.openapi.security.mediaCheckAsync({
-        mediaUrl: f.tempFileURL,
-        mediaType: 2,        // 2=图片
-        version: 2,
-        scene: 3,            // 3=论坛(用户发布的公开内容)
-        openid: OPENID
-      })
-      const traceId = check.traceId || check.trace_id
-      if (traceId) {
-        await db.collection('media_checks').add({
-          data: { traceId, type: 'listing', targetId: listingId, fileID: f.fileID, status: 'pending', createdAt: db.serverDate() }
-        })
-      }
-    }
-  } catch (e) { log.error('mediaCheckAsync submit failed', { listingId }, e) }
+  const moderationResult = await ensureModeration(listing).catch(e => {
+    log.error('listing moderation side effects failed, target remains pending', { listingId }, e)
+    return null
+  })
+  if (moderationResult &&
+      (moderationResult.textResult.status === moderation.JOB_STATUS.RISKY ||
+        moderationResult.aggregate.state === moderation.MODERATION_STATE.RISKY)) {
+    return bad('内容含违规信息,请修改后重试')
+  }
 
   return { ok: true, listingId, listingNo }
 }

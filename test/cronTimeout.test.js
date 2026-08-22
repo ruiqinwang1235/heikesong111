@@ -671,43 +671,23 @@ describe('窗口5c:avatar 场景的上传核销(展示头像)', () => {
   })
 })
 
-describe('窗口4b:违规处置落库失败的补偿重放(评审:applyPending / 卡死 processing)', () => {
+describe('窗口4b:旧 media_checks 业务重放已移交 moderationWorker', () => {
   const f = 'cloud://env.x/listings/m1/a.jpg'
   const stuck = (over = {}) => Object.assign({
     _id: 'c1', traceId: 't1', type: 'listing', targetId: 'l1', fileID: f,
     status: 'processing', suggest: 'risky', applyPending: true, claimedAt: hoursAgo(2)
   }, over)
 
-  test('按认领时存下的 suggest 重放:摘图+删文件+落终态', async () => {
+  test('cronTimeout 不再重放 applyPending,避免绕过 moderation_jobs 状态机', async () => {
     const fx = {
       media_checks: [stuck()],
       listings: [{ _id: 'l1', status: 'on_sale', photos: [f, 'keep.jpg'] }],
       orders: [], complaints: []
     }
     const { res, deleted } = await runCron(fx)
-    expect(res.mediaApplyRetried).toBe(1)
-    expect(fx.listings[0].photos).toEqual(['keep.jpg'])
-    expect(fx.listings[0].photosRisk).toBe(true)
-    expect(deleted).toContain(f)
-    expect(fx.media_checks[0]).toMatchObject({ status: 'risky', applyPending: false })
-  })
-
-  test('目标商品已删除:置 superseded 终态,不永久挂起', async () => {
-    const fx = { media_checks: [stuck()], listings: [], orders: [], complaints: [] }
-    const { res, deleted } = await runCron(fx)
-    expect(res.mediaApplyRetried).toBe(1)
-    expect(fx.media_checks[0].status).toBe('superseded')
-    expect(deleted).toEqual([])
-  })
-
-  test('认领不满1小时的 processing 不动(给实时回调留处理窗口)', async () => {
-    const fx = {
-      media_checks: [stuck({ claimedAt: hoursAgo(0.5) })],
-      listings: [{ _id: 'l1', status: 'on_sale', photos: [f] }],
-      orders: [], complaints: []
-    }
-    const { res } = await runCron(fx)
     expect(res.mediaApplyRetried).toBe(0)
+    expect(fx.listings[0].photos).toEqual([f, 'keep.jpg'])
+    expect(deleted).toEqual([])
     expect(fx.media_checks[0].status).toBe('processing')
   })
 })

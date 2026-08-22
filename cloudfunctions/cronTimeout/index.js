@@ -6,7 +6,6 @@ const _ = db.command
 
 const { STATUS } = require('./biz')
 const deleteFilesStrict = require('./storage')(cloud)
-const applyMediaRisk = require('./mediaApply')(cloud)
 const log = require('./logger')('cronTimeout')
 
 async function startDbTransaction() {
@@ -379,21 +378,9 @@ exports.main = async () => {
         log.error('media cleanup retry failed', { checkId: c._id, fileID: c.fileID }, e)
       }
     }
-    // 4b) 违规处置补偿(评审):mediaCheckCallback 认领后业务文档更新失败(applyPending)
-    //     或认领后崩溃的记录会卡在 processing;超过1小时的按认领时存下的 suggest 重放处置。
-    //     目标文档已删除的由 mediaApply 置 superseded 终态,不会永久重放
-    const stuckApply = (await db.collection('media_checks').where({
-      status: 'processing',
-      claimedAt: _.lt(new Date(now - 3600 * 1000))
-    }).limit(20).get()).data
-    for (const c of stuckApply) {
-      try {
-        const outcome = await applyMediaRisk(c)
-        if (outcome !== 'failed') result.mediaApplyRetried++
-      } catch (e) {
-        log.error('media apply retry failed', { checkId: c._id }, e)
-      }
-    }
+    // 4b) 新审核任务/回调 lease 恢复由 moderationWorker 处理。
+    // cronTimeout 不再重放旧 media_checks 的业务摘图/下架分支，避免绕过
+    // moderation_jobs 的版本、来源和 apply/aggregate 恢复状态机。
     // 5) 上传登记清理:registerUpload 登记满24h仍是 pending 的清单,
     //    核对文件是否已被业务记录引用;未引用的即"上传成功但提交未完成"的孤儿,删除。
     //    正常提交的清单也会走到这里被标记 resolved(其文件全部有引用,零删除)。

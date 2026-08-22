@@ -1,0 +1,13 @@
+{
+  "access": {
+    "clientCallable": false
+  },
+  "callback": {
+    "name": "wxa-media-check",
+    "auth": "hmac-shared-secret",
+    "secretEnv": "MODERATION_CALLBACK_HMAC_KEY",
+    "captureCollection": "moderation_callback_inbox",
+    "ingress": "hmac-adapter",
+    "adapterRequired": true
+  }
+}

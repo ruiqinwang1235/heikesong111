@@ -50,6 +50,32 @@ exports.main = async (event) => {
   })
   if (res.stats.updated === 0) return bad('订单状态已变化,请刷新')
 
+  await db.collection('outbox_events').where({
+    targetType: 'order',
+    targetId: orderId,
+    status: db.command.in(['blocked_moderation', 'released'])
+  }).update({
+    data: {
+      status: 'voided',
+      cancelReason: 'order withdrawn',
+      cancelledAt: db.serverDate(),
+      updatedAt: db.serverDate()
+    }
+  }).catch(e => log.error('cancel outbox failed', { orderId }, e))
+  await db.collection('moderation_jobs').where({
+    targetType: 'order',
+    targetId: orderId,
+    status: db.command.in(['queued', 'submitting', 'pending_callback'])
+  }).update({
+    data: {
+      status: 'superseded',
+      lease: null,
+      nextRetryAt: null,
+      lastError: 'order cancelled',
+      updatedAt: db.serverDate()
+    }
+  }).catch(e => log.error('supersede moderation jobs on cancel failed', { orderId }, e))
+
   // 师傅接单后取消要计数,供后台识别"抢单收手机号后取消"的异常行为
   if (!isOwner && order.status === STATUS.ACCEPTED) {
     await db.collection('masters').where({ openid: OPENID })

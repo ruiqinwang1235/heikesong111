@@ -7,9 +7,9 @@ const crypto = require('crypto')
 
 const { CATEGORY_KEYS, CATEGORY_NAMES, SLOTS, STATUS, normalizeCity } = require('./biz')
 const { makeBizNo, nextBizNo } = require('./bizNo')
-const textSafe = require('./textSafe')(cloud)
 const verifyImages = require('./mediaFile')(cloud)
 const log = require('./logger')('publishOrder')
+const moderation = require('./moderation')
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const DAY_MS = 24 * 60 * 60 * 1000
 const BUSINESS_OFFSET_MS = 8 * 60 * 60 * 1000
@@ -93,14 +93,6 @@ function makeStoredOrderFingerprint(order) {
   })
 }
 
-function isUnknownExternalError(e) {
-  const msg = String(e && (e.errMsg || e.message) || e || '')
-  const code = Number(e && e.errCode)
-  return e && (e.unknown === true || e.retryable === true) ||
-    !Number.isNaN(code) && code < 0 ||
-    /timeout|timed out|network|socket|ECONN|ETIMEDOUT|EAI_AGAIN|unknown/i.test(msg)
-}
-
 async function getById(collectionName, id) {
   // where 查询对没有文档返回空数组,而数据库/权限故障直接抛出;
   // 不能把任意读故障当成不存在,否则后续 add 失败时可能误删原单照片。
@@ -144,100 +136,51 @@ function makeNotificationStates(targets) {
   return states
 }
 
-async function markMediaState(checkId, status, message) {
-  await db.collection('media_checks').where({ _id: checkId, status: 'submitting' })
-    .update({ data: { status, error: String(message || '').slice(0, 200), outcomeAt: db.serverDate() } })
-    .catch(e => log.error('media check failure state update failed', { checkId }, e))
-}
-
-// 送检任务是独立的确定性文档。先写 submitting 再调用微信接口:
-// - 并发/超时重试看到 submitting/pending 会跳过外部调用;
-// - 可判定的失败落 failed,之后重试复用同一任务 _id,不会堆出重复 media_checks;
-// - 外部调用已开始但网络结果未知落 unknown,不自动重送,避免"已接收但响应丢失"重复审核;
-// - 外部调用成功但状态回写失败时保留 submitting,优先保证不重复送检。
-async function ensureMediaCheck(order, fileID) {
-  const checks = db.collection('media_checks')
-  const checkId = makeMediaCheckId(order._id, fileID)
-  let record = await getById('media_checks', checkId)
-  let claimed = false
-
-  if (!record) {
-    // 兼容本改造前已经存在的无确定性 _id 记录,不要为同一张图再发起一次审核。
-    const legacy = (await checks.where({ type: 'order', targetId: order._id, fileID }).limit(1).get()).data[0]
-    if (legacy) return
-    try {
-      await checks.add({
-        data: {
-          _id: checkId,
-          requestId: order.requestId,
-          type: 'order',
-          targetId: order._id,
-          fileID,
-          status: 'submitting',
-          createdAt: db.serverDate()
-        }
-      })
-      record = { _id: checkId, status: 'submitting' }
-      claimed = true
-    } catch (e) {
-      // 并发方已经抢先创建时,按现有状态决定是否继续;普通写失败则本次 fail-open。
-      record = await getById('media_checks', checkId)
-      if (!record) {
-        log.error('media check claim failed', { orderId: order._id, checkId }, e)
-        return
-      }
-    }
-  }
-
-  // pending/processing/终态及另一请求正在提交时均不重复调用外部审核 API。
-  if (!claimed) {
-    if (record.status !== 'failed') return
-    const claim = await checks.where({ _id: checkId, status: 'failed' })
-      .update({ data: { status: 'submitting', retryAt: db.serverDate(), error: '' } })
-      .catch(e => {
-        log.error('media check retry claim failed', { orderId: order._id, checkId }, e)
-        return { stats: { updated: 0 } }
-      })
-    if (!claim.stats || claim.stats.updated !== 1) return
-  }
-
-  let externalStarted = false
-  let externalResponseReceived = false
-  try {
-    const temp = await cloud.getTempFileURL({ fileList: [fileID] })
-    const file = (temp.fileList || [])[0]
-    if (!file || !file.tempFileURL) {
-      await markMediaState(checkId, 'failed', 'temporary URL unavailable')
-      return
-    }
-    externalStarted = true
-    const check = await cloud.openapi.security.mediaCheckAsync({
-      mediaUrl: file.tempFileURL,
-      mediaType: 2,
-      version: 2,
-      scene: 3,
-      openid: order.userOpenid
+// 目标先落库为 pending，再创建全部确定性任务，最后才允许触发任何微信内容安全 API。
+// 文本任务通过后才提交图片任务；任一任务未 pass，目标都不会变成公开 approved。
+// 微信媒体 traceId 只作为外部子标识，记在 moderation_jobs.traceId，不替代 requestId/orderId。
+async function ensureModeration(order) {
+  const prepared = await moderation.ensureTargetJobs(db, {
+    targetType: moderation.TARGET_TYPE.ORDER,
+    targetId: order._id,
+    targetVersion: order.moderationVersion || 1,
+    content: [order.desc, order.address, order.addressDetail, order.userName].filter(Boolean).join(' '),
+    textFields: 'desc,address,addressDetail,userName',
+    photos: order.photos,
+    requestId: order.requestId,
+    orderId: order._id,
+    legacyType: 'order'
+  })
+  const textJob = prepared.jobs.find(job => job.kind === 'text')
+  let textResult = { status: textJob && textJob.status }
+  if (textJob && textJob.status === moderation.JOB_STATUS.QUEUED) {
+    textResult = await moderation.submitModerationJob({
+      cloud, db, job: textJob,
+      content: [order.desc, order.address, order.addressDetail, order.userName].filter(Boolean).join(' '),
+      owner: 'publishOrder', log
     })
-    externalResponseReceived = true
-    const traceId = check.traceId || check.trace_id
-    if (!traceId) {
-      await markMediaState(checkId, 'unknown', 'media check traceId missing')
-      return
-    }
-    await checks.where({ _id: checkId, status: 'submitting' }).update({
-      data: { traceId, status: 'pending', submittedAt: db.serverDate(), error: '' }
-    })
-  } catch (e) {
-    const unknown = externalStarted && (externalResponseReceived || isUnknownExternalError(e))
-    await markMediaState(checkId, unknown ? 'unknown' : 'failed',
-      e.errMsg || e.message || e)
-    log.error('mediaCheckAsync submit failed', { orderId: order._id, checkId }, e)
   }
-}
-
-async function ensureMediaChecks(order) {
-  if (!Array.isArray(order.photos) || !order.photos.length) return
-  await Promise.all(order.photos.map(fileID => ensureMediaCheck(order, fileID)))
+  if (textResult.status === moderation.JOB_STATUS.PASS) {
+    const current = await moderation.getTarget(db, moderation.TARGET_TYPE.ORDER, order._id)
+    const jobs = []
+    for (const id of (current && current.moderationJobIds) || []) {
+      const job = await db.collection('moderation_jobs').where({ _id: id }).limit(1).get()
+      if (job.data[0] && job.data[0].kind === 'media' && job.data[0].status === moderation.JOB_STATUS.QUEUED) jobs.push(job.data[0])
+    }
+    await Promise.all(jobs.map(job => moderation.submitModerationJob({ cloud, db, job, owner: 'publishOrder', log })))
+  }
+  const aggregate = await moderation.recomputeTarget(db, moderation.TARGET_TYPE.ORDER, order._id, order.moderationVersion || 1, log)
+  if (textResult.status === moderation.JOB_STATUS.RISKY || aggregate.state === moderation.MODERATION_STATE.RISKY) {
+    await moderation.supersedeTargetJobs(
+      db,
+      moderation.TARGET_TYPE.ORDER,
+      order._id,
+      order.moderationVersion || 1,
+      'order moderation rejected target',
+      textJob ? [textJob._id] : []
+    )
+  }
+  return { prepared, textResult, aggregate }
 }
 
 async function ensureNotification(order, target) {
@@ -300,6 +243,7 @@ async function ensureNotification(order, target) {
 }
 
 async function ensureNotifications(order) {
+  if (!(await moderation.isOrderOutboxReleased(db, order))) return
   const targets = Array.isArray(order.notificationTargets) ? order.notificationTargets : []
   if (order.notificationPlanState !== 'ready' || !order.notificationTemplateId || !targets.length || !order.notificationStates) return
   const tasks = targets.map(target => ensureNotification(order, target))
@@ -315,11 +259,19 @@ async function ensureNotifications(order) {
 }
 
 async function ensureSideEffects(order) {
-  // 两条链路互不阻断;各自内部记录可重试/已完成状态。
-  await Promise.all([
-    ensureMediaChecks(order).catch(e => log.error('media side effects failed', { orderId: order._id }, e)),
-    ensureNotifications(order).catch(e => log.error('notification side effects failed', { orderId: order._id }, e))
-  ])
+  let moderationResult
+  try {
+    moderationResult = await ensureModeration(order)
+  } catch (e) {
+    // 任务写入/聚合失败不能放行；订单已经落库并保持 pending，下一次请求或 worker 收敛。
+    log.error('moderation side effects failed, target remains pending', { orderId: order._id }, e)
+    return { moderationResult: null, error: e }
+  }
+  const current = moderationResult.aggregate && moderationResult.aggregate.target
+  if (current && moderationResult.aggregate.state === moderation.MODERATION_STATE.APPROVED) {
+    await ensureNotifications(current).catch(e => log.error('notification side effects failed', { orderId: order._id }, e))
+  }
+  return { moderationResult }
 }
 
 // 订单号规则收进 _shared/bizNo:AC+北京时间年月日时分+8位 crypto 随机,
@@ -357,7 +309,13 @@ exports.main = async (event) => {
     if (existingFingerprint !== requestFingerprint) {
       return bad('请求标识已用于其他内容,请重新提交')
     }
-    await ensureSideEffects(existed)
+    const sideEffects = await ensureSideEffects(existed)
+    if (existed.moderationState === moderation.MODERATION_STATE.RISKY ||
+        sideEffects.moderationResult &&
+        (sideEffects.moderationResult.textResult.status === moderation.JOB_STATUS.RISKY ||
+          sideEffects.moderationResult.aggregate.state === moderation.MODERATION_STATE.RISKY)) {
+      return bad('内容含违规信息,请修改后重试')
+    }
     return { ok: true, orderId, orderNo: existed.orderNo, duplicated: true }
   }
 
@@ -414,10 +372,6 @@ exports.main = async (event) => {
     if (imgErr) return badAndClean(imgErr)
   }
 
-  if (!(await textSafe(`${desc} ${address} ${addressDetail} ${contactName || ''}`))) {
-    return badAndClean('内容含违规信息,请修改后重试')
-  }
-
   // 限频防刷:同一用户1小时内最多发3单
   const recent = await db.collection('orders').where({
     userOpenid: OPENID,
@@ -457,6 +411,12 @@ exports.main = async (event) => {
     expectSlot: slotKey,              // 结构化:时段
     expectEnd: new Date(slotEndMs),   // 结构化:时段截止,订单池/抢单据此过滤过期需求
     status: STATUS.PUBLISHED,
+    // 业务 status 与审核目标状态完全分离；公开查询只接受当前版本 approved。
+    moderationState: moderation.MODERATION_STATE.PENDING,
+    moderationVersion: 1,
+    moderationApprovedVersion: null,
+    moderationJobIds: [],
+    moderationUpdatedAt: db.serverDate(),
     masterOpenid: '',
     reviewed: false,
     publishedAt: db.serverDate()
@@ -500,7 +460,15 @@ exports.main = async (event) => {
   }
 
   log.info('order published', { orderId, orderNo: saved.orderNo, openid: OPENID, photoCount: saved.photos.length, ms: Date.now() - start })
-  await ensureSideEffects(saved)
+  const sideEffects = await ensureSideEffects(saved)
+
+  // 明确违规仍给发布者可理解的拒绝；订单与确定性任务都保留，既保留
+  // requestFingerprint/requestId 冲突证据，也让同键重试稳定返回同一拒绝。
+  if (saved === order && sideEffects.moderationResult &&
+      (sideEffects.moderationResult.textResult.status === moderation.JOB_STATUS.RISKY ||
+        sideEffects.moderationResult.aggregate.state === moderation.MODERATION_STATE.RISKY)) {
+    return bad('内容含违规信息,请修改后重试')
+  }
 
   return {
     ok: true,

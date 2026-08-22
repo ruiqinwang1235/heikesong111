@@ -37,7 +37,9 @@ async function callGetOrders(fx, event, openid) {
 const qingdaoOrder = (over = {}) => Object.assign({
   _id: 'o1', status: 'published', userOpenid: 'user-1',
   cityName: '青岛市', cityKey: '青岛', category: 'repair',
-  publishedAt: RECENT(), expectEnd: FUTURE(), photos: []
+  publishedAt: RECENT(), expectEnd: FUTURE(), photos: [],
+  moderationState: 'approved', moderationVersion: 1, moderationApprovedVersion: 1,
+  moderationJobIds: ['job-o1']
 }, over)
 
 describe('订单池按 cityKey 匹配', () => {

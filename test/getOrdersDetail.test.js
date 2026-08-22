@@ -18,7 +18,9 @@ const ORDER_PUBLISHED = {
   address: '某小区', addressDetail: '5栋101', cityName: '广州市',
   photos: ['cloud://x/orders/user-1/a.jpg'],
   location: { type: 'Point', coordinates: [113.264385, 23.129112] },
-  reviewed: false, publishedAt: new Date('2026-08-01')
+  reviewed: false, publishedAt: new Date('2026-08-01'),
+  moderationState: 'approved', moderationVersion: 1, moderationApprovedVersion: 1,
+  moderationJobIds: ['job-published']
 }
 const MASTERS = [
   { _id: 'm1', openid: 'master-1', status: 'approved', serviceCity: '广州市', categories: ['repair'], stats: { done: 8, reviewCount: 5, totalStars: 24 } },

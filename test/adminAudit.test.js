@@ -22,7 +22,13 @@ const BASE = () => ({
 describe('auditMaster 审计字段', () => {
   test('通过审核:写 operator 与 auditedAt', async () => {
     const fx = BASE()
-    fx.masters = [{ _id: 'm1', status: 'pending' }]
+    fx.masters = [{
+      _id: 'm1', status: 'pending',
+      qualificationModerationState: 'approved',
+      qualificationModerationVersion: 1,
+      qualificationModerationApprovedVersion: 1,
+      qualificationModerationJobIds: ['q1']
+    }]
     const r = await callAdmin(fx, { action: 'auditMaster', masterId: 'm1', pass: true })
     expect(r.ok).toBe(true)
     expect(fx.masters[0].status).toBe('approved')

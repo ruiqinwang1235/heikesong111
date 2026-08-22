@@ -71,4 +71,8 @@ const LISTING_ENUMS = {
   USED_YEARS: ['y1', 'y1_3', 'y3_5', 'y5_10', 'y10plus'] // 使用年限档
 }
 
-module.exports = { CATEGORY_KEYS, CATEGORY_NAMES, SLOTS, STATUS, ACTIVE_STATUSES, STATUS_FLOW, QUAL_TYPE, normalizeCity, LISTING_STATUS, LISTING_STATUS_FLOW, LISTING_ENUMS }
+// 内容审核目标状态独立于订单/商品/师傅业务 status。公开读取必须同时满足
+// moderationState=approved 与当前 moderationVersion；缺字段不向后兼容为通过。
+const MODERATION_STATES = ['pending', 'approved', 'review', 'risky', 'unknown', 'dead_letter', 'superseded']
+
+module.exports = { CATEGORY_KEYS, CATEGORY_NAMES, SLOTS, STATUS, ACTIVE_STATUSES, STATUS_FLOW, QUAL_TYPE, normalizeCity, LISTING_STATUS, LISTING_STATUS_FLOW, LISTING_ENUMS, MODERATION_STATES }
