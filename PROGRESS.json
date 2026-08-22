@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:17:55.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "58d0260",
+  "head": "02f8c8f",
   "current": { "id": "D5", "summary": "disputeHoldUpdatedAt fresh held + persisted capacity alarm 已测，待独立 audit" },
   "next": "独立审查复核，不标 passed",
   "blockers": [],

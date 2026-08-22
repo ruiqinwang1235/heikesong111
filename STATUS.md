@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（disputeHoldUpdatedAt fresh held 已测，待独立 audit，不声称 passed/merge）
+- state: `in_progress`（disputeHoldUpdatedAt fresh held 已测 02f8c8f，待独立 audit，不声称 passed/merge）
 - current: 时间戳 fresh held + 持久 capacity_alarm
 - next: 独立审查复核
 - blockers: none
