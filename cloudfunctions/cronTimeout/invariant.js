@@ -914,8 +914,12 @@ async function persistLegacyHeldAlarm(db, result, nowMs) {
   }).catch(() => {})
 }
 
-async function markCheckManual(db, checkId, evidence) {
-  await db.collection('invariant_checks').doc(checkId).update({
+async function claimManualQueued(db, checkId, evidence) {
+  const upd = await db.collection('invariant_checks').where({
+    _id: checkId,
+    status: CHECK_STATUS.QUEUED,
+    leaseOwner: ''
+  }).update({
     data: {
       status: CHECK_STATUS.MANUAL,
       lastOutcome: OUTCOME.MANUAL,
@@ -926,13 +930,17 @@ async function markCheckManual(db, checkId, evidence) {
       updatedAt: db.serverDate()
     }
   })
+  return !!(upd && upd.stats && upd.stats.updated === 1)
 }
 
 function leftoverAccount(result, workBudget) {
   return Math.max(0, workBudget - (Number(result.claimed) || 0) - (Number(result.triagedUnclaimed) || 0))
 }
 
-async function triageUnclaimedSeeded(db, result, nowMs, workBudget) {
+async function triageUnclaimedSeeded(db, result, nowMs, workBudget, opts) {
+  const onAfterEnsureHold = opts && typeof opts.onAfterEnsureHold === 'function'
+    ? opts.onAfterEnsureHold
+    : null
   const ids = result.freshCheckIds || []
   for (const checkId of ids) {
     if (leftoverAccount(result, workBudget) <= 0) break
@@ -945,12 +953,32 @@ async function triageUnclaimedSeeded(db, result, nowMs, workBudget) {
     const order = await getOptionalDoc(db.collection('orders'), check.targetId)
     if (order && order.disputeHold === true) continue
     await ensureHoldOnRoot(db, check.targetId)
-    await markCheckManual(db, checkId, {
+    if (onAfterEnsureHold) await onAfterEnsureHold(check.targetId, checkId)
+    const stillOpen = (await db.collection('complaints')
+      .where({ orderId: check.targetId, status: 'open' }).count()).total
+    if (stillOpen <= 0) continue
+    const evidence = {
       rule: 'budget_unclaimed_set_hold',
       orderId: check.targetId,
       openBacklog: result.openBacklog,
       heldBacklog: result.heldBacklog
-    })
+    }
+    const won = await claimManualQueued(db, checkId, evidence)
+    if (!won) continue
+    await writeEvent(db, db, {
+      checkId,
+      kind: EVENT_KIND.TRIAGE,
+      action: 'budget_unclaimed_set_hold',
+      attempt: 0,
+      orderId: check.targetId,
+      outcome: OUTCOME.MANUAL,
+      evidence: {
+        orderId: check.targetId,
+        outcome: OUTCOME.MANUAL,
+        rule: 'budget_unclaimed_set_hold',
+        attempts: 0
+      }
+    }).catch(() => {})
     result.manualTriage++
     result.triagedUnclaimed = (Number(result.triagedUnclaimed) || 0) + 1
   }
@@ -1063,7 +1091,7 @@ async function runWorker(opts) {
       await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result, workBudget)
       await claimAndProcessDue(db, owner, nowMs, workBudget, log, result)
     }
-    await triageUnclaimedSeeded(db, result, nowMs, workBudget)
+    await triageUnclaimedSeeded(db, result, nowMs, workBudget, opts)
     result.cursorFrozen = false
     result.openCursor = openCursor
     result.heldCursor = heldCursor

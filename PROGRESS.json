@@ -4,13 +4,13 @@
   "title": "关键一致性事务化 / 投诉冻结不变量 worker",
   "role": "implementer",
   "state": "in_progress",
-  "updatedAt": "2026-08-22T19:00:49.000Z",
+  "updatedAt": "2026-08-22T19:11:19.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "a36d8a6",
-  "current": { "id": "C2b", "summary": "5 分钟 P95 保持 blocked；C2a 转人工前先 SET hold" },
-  "next": "独立审查 C2a SET-before-manual；C2/C2b 待预发布 P95",
+  "head": "0f1173d",
+  "current": { "id": "C2b", "summary": "C2/C2b 保持 blocked；triage 条件更新+关单竞态已修" },
+  "next": "独立审查 lease/event/close-race；C2/C2b 待预发布 P95",
   "blockers": [
-    { "id": "C2b", "text": "5 分钟发现/修复无预发布 P95，假时钟不算通过", "since": "2026-08-22T19:00:49.000Z" }
+    { "id": "C2b", "text": "5 分钟发现/修复无预发布 P95，假时钟不算通过", "since": "2026-08-22T19:11:19.000Z" }
   ],
   "acceptance": [
     {
@@ -50,7 +50,7 @@
       "kind": "deliverable",
       "text": "投诉事务同时写入带确定性 ID 的不变量检查事件，并配置使用复合索引、稳定游标、租约和有界批次的分钟级补偿 worker；记录 lastCheckedAt、异常证据和处置结果，不能依赖现有每小时 cron 才发现孤立状态",
       "status": "done",
-      "evidence": "triage only unheld seeded ids; leftoverAccount<=workBudget; ensureHoldOnRoot before manual",
+      "evidence": "claimManualQueued where _id+queued+leaseOwner=''; updated===1; deterministic TRIAGE event; recount open after ensureHold",
       "note": "离线"
     },
     {
@@ -74,8 +74,8 @@
       "kind": "check",
       "text": "任一未结订单投诉都对应 disputeHold=true；孤立 hold/投诉可被 worker 在预算内修复或逐条转人工",
       "status": "done",
-      "evidence": "test/invariant.test.js: timeout-unclaimed opens get ensureHold before manual; manuals have disputeHold=true",
-      "note": "只处理本轮 seed 的未 hold open，不扫全表"
+      "evidence": "test/invariant.test.js close-race + leaseOwner mismatch; TRIAGE event ids unique",
+      "note": "离线。C2/C2b 仍 blocked"
     },
     {
       "id": "C2",
@@ -83,7 +83,7 @@
       "text": "任一未结订单投诉都对应 disputeHold=true；故意构造的孤立冻结标志或孤立投诉在 5 分钟内被不变量任务发现，并按可证明规则修复或转人工",
       "status": "blocked",
       "evidence": "",
-      "note": "等同 C2b。不用假时钟标 done"
+      "note": "不用假时钟标 done。见 U3"
     },
     {
       "id": "C2b",
@@ -91,7 +91,7 @@
       "text": "故意构造的孤立冻结标志或孤立投诉在 5 分钟内被不变量任务发现并修复或转人工",
       "status": "blocked",
       "evidence": "",
-      "note": "生产/预发布 P95 未证。见 U3"
+      "note": "生产/预发布 P95 未证"
     },
     {
       "id": "C3",
@@ -110,9 +110,9 @@
   ],
   "tests": {
     "command": "eslint . && sync-shared --check && jest --runInBand && preflight --check",
-    "passed": 801,
+    "passed": 803,
     "failed": 0,
-    "ranAt": "2026-08-22T19:00:49.000Z",
+    "ranAt": "2026-08-22T19:11:19.000Z",
     "suites": 44,
     "preflight": "27 passed, 2 failed (placeholder AppID/values)"
   },

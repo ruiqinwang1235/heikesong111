@@ -684,6 +684,61 @@ describe('稳定 _id 游标与 backlog', () => {
     manuals.forEach(c => {
       expect(orders.find(o => o._id === c.targetId).disputeHold).toBe(true)
     })
+    const triageEvents = (fx.invariant_events || []).filter(e => e.kind === 'triage' && e.action === 'budget_unclaimed_set_hold')
+    expect(triageEvents.length).toBe(result.triagedUnclaimed)
+    const eventIds = triageEvents.map(e => e._id)
+    expect(new Set(eventIds).size).toBe(eventIds.length)
+  })
+
+  test('ensureHold 后投诉已关则不转人工', async () => {
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
+    }
+    const { result } = await runShared(fx, {
+      batchSize: 2,
+      run: {
+        seedPages: 1,
+        timeoutAfterSeedPages: 1,
+        onAfterEnsureHold: async (orderId) => {
+          const row = fx.complaints.find(c => c.orderId === orderId)
+          if (row) row.status = 'closed'
+        }
+      }
+    })
+    expect(result.claimed).toBe(0)
+    expect(result.triagedUnclaimed).toBe(0)
+    expect(fx.orders[0].disputeHold).toBe(true)
+    const check = (fx.invariant_checks || []).find(c => c.targetId === 'o1' && c.targetType === 'order')
+    expect(check).toBeTruthy()
+    expect(check.status).toBe('queued')
+    expect(check.lastOutcome || '').not.toBe('manual_triage')
+  })
+
+  test('leaseOwner 非空时 where 不匹配,不增加 triage 计数', async () => {
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
+    }
+    const { result } = await runShared(fx, {
+      batchSize: 2,
+      run: {
+        seedPages: 1,
+        timeoutAfterSeedPages: 1,
+        onAfterEnsureHold: async (_orderId, checkId) => {
+          const row = (fx.invariant_checks || []).find(c => c._id === checkId)
+          if (row) {
+            row.status = 'queued'
+            row.leaseOwner = 'other-worker'
+          }
+        }
+      }
+    })
+    expect(result.triagedUnclaimed).toBe(0)
+    expect(fx.orders[0].disputeHold).toBe(true)
+    const check = (fx.invariant_checks || []).find(c => c.targetId === 'o1' && c.targetType === 'order')
+    expect(check.status).toBe('queued')
+    expect(check.leaseOwner).toBe('other-worker')
   })
 
   test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {
