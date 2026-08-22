@@ -1,20 +1,21 @@
 # STATUS — T0-06 删除全量与去标识化
 
-- state: passed (offline-verifiable subset)
-- current: residual walk is budgeted; masters._id point-query isolated
-- next: review session (qiji/claude-opus-5)
-- blockers: none
-- done/total: 13/13
+- state: in_progress (offline gates green; not claiming passed)
+- current: H1–H3 / M1–M3 / M5 review blockers repaired
+- next: review session; platform/PII/cloud storage remain unverified
+- blockers: none for offline code; cannot mark passed
+- done/total: 13/13 offline acceptance; unverified U1–U7 remain
 - role: implementer
 - model: xai-oauth / grok-4.6
-- unverified: key escrow; platform logs; backups; real cloud/AppID; ledger ACL; console indexes
+- unverified: key escrow; platform logs; backups; real cloud/AppID; ledger ACL; console indexes; standalone residualScan without budget
 
-结论：`nextViaHost` 每次 1 条属主记录是正确有界读。processed/via/self 双 pass 会重复，via 跳过 `processedTargets`，解绑幂等。`drainHostJobs` 对无变更 jobs/空宿主按读条数扣预算是合理的。`masters._id` 必须主键点查，否则 afterId 会覆盖成全表 `_id>`。processTicket 里 residual 现在与 sweep 共用 `docBudget` 并持久化 residual 游标。
+H1 文件失败/残留发现后重置身份游标。H2 `pageBy(_id)` 主键点查，afterId 不再覆盖等值。H3 media_checks 按宿主分页，残留排除 cleanupPending；listings.removedBy 伪名化；config.adminOpenids 只作执行前门。M1 jobTake=min(batchSize,jobPage,budget)。M2 空宿主/属主读扣预算。M3 processTicket residual 双游标。M5 取消全局 cleanupPending 预扫，按将删 fileID 查询。
 
 ```
 eslint .            → 0
 sync-shared --check → ok
-jest --runInBand    → 45 suites / 764 passed
+jest --runInBand    → 45 suites / 770 passed
+preflight --check   → 26 pass / 2 expected placeholder fails
 ```
 
 未改审查 worktree。未 push。

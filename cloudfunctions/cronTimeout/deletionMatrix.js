@@ -9,7 +9,7 @@
 // 数据控制者仍可把 subjectId 关联回主体。keyEscrow hosting 仍是
 // application-placeholder,不得宣称生产密钥托管已就绪。
 
-const MATRIX_VERSION = 2
+const MATRIX_VERSION = 3
 
 const DELETION_STATUS = {
   OPEN: 'open',
@@ -157,8 +157,8 @@ const DELETION_MATRIX = [
   },
   {
     collection: 'listings',
-    identityFields: ['sellerOpenid'],
-    scanIdentityFields: ['sellerOpenid'],
+    identityFields: ['sellerOpenid', 'removedBy'],
+    scanIdentityFields: ['sellerOpenid', 'removedBy'],
     rawPiiFields: ['sellerDisplayName'],
     freeTextFields: ['title', 'desc', 'brand', 'sellerDisplayName'],
     locationFields: [],
@@ -168,7 +168,7 @@ const DELETION_MATRIX = [
     legalHold: false,
     retention: 'none_delete_doc',
     handledViaHost: null,
-    notes: '营销内容无对手方法定凭证价值,照片删净后硬删'
+    notes: '营销内容无对手方法定凭证价值,照片删净后硬删。removedBy 是管理员 OPENID,按身份扫描改为伪名;不删他人商品。'
   },
   {
     collection: 'reviews',
@@ -233,7 +233,7 @@ const DELETION_MATRIX = [
     legalHold: false,
     retention: 'technical_legacy_media_trace',
     handledViaHost: 'listing/order/master host records; cleanupPending files belong to cron media-cleanup phase, not deletion file deletes',
-    notes: '商品类随 listing 删除;订单/资质保留 traceId,fileID 含 openid 路径须置空。不按主体扫描。'
+    notes: '按宿主 targetId 分页置空非 cleanupPending 的 fileID;残留核验同样排除 cleanupPending。不按主体身份字段扫描。'
   },
   {
     collection: 'upload_logs',
@@ -423,7 +423,7 @@ const DELETION_MATRIX = [
     legalHold: false,
     retention: 'admin_handover_gate',
     handledViaHost: 'array membership is a pre-execution blocker, not a post-executed residual field',
-    notes: '管理员删号前必须从 adminOpenids 移除或完成交接,否则阻断'
+    notes: '管理员删号前必须从 adminOpenids 移除或完成交接,否则阻断。config.adminOpenids 是执行前门,不是 executed 后残留扫描字段。'
   },
   {
     collection: 'wx_cloud_logs',
@@ -445,6 +445,7 @@ const DELETION_MATRIX = [
 const SCAN_PLAN = [
   { key: 'upload_logs.openid', collection: 'upload_logs', field: 'openid', action: 'delete_uploads' },
   { key: 'listings.sellerOpenid', collection: 'listings', field: 'sellerOpenid', action: 'delete_listings' },
+  { key: 'listings.removedBy', collection: 'listings', field: 'removedBy', action: 'unlink_listing_removed_by' },
   { key: 'contact_logs.viewerOpenid', collection: 'contact_logs', field: 'viewerOpenid', action: 'delete_docs' },
   { key: 'orders.userOpenid', collection: 'orders', field: 'userOpenid', action: 'anonymize_order_user' },
   { key: 'orders.masterOpenid', collection: 'orders', field: 'masterOpenid', action: 'anonymize_order_master' },
@@ -485,7 +486,8 @@ const HOST_LINKED_REQUIRED_INDEXES = [
   { collection: 'orders', fields: [['masterOpenid', 'asc'], ['_id', 'asc']] },
   { collection: 'listings', fields: [['sellerOpenid', 'asc'], ['_id', 'asc']] },
   { collection: 'masters', fields: [['openid', 'asc'], ['_id', 'asc']] },
-  { collection: 'moderation_jobs', fields: [['targetId', 'asc'], ['_id', 'asc']] }
+  { collection: 'moderation_jobs', fields: [['targetId', 'asc'], ['_id', 'asc']] },
+  { collection: 'media_checks', fields: [['targetId', 'asc'], ['_id', 'asc']] }
 ]
 
 const HOST_LINKED_SCAN_PLAN = [

@@ -129,8 +129,9 @@ CI 通过一次 `npm run test:coverage` 执行全量离线测试和覆盖率检�
    - `masters`:`openid↑`(唯一)、`openid↑ + _id↑`(删号按 openid 游标;按 `_id` 点查走内置主键)、`status↑`、`status↑ + cityKey↑ + memberExpireAt↑`(发单后圈同城有效会员推订阅通知)、`status↑ + cityKey↑ + memberExpireAt↑ + lastNotifiedAt↑`(新单通知轮转选取;memberExpireAt 是范围条件,排序在内存完成,单城师傅量大后如变慢再调优)
    - `reviews`:`orderId↑`
    - `complaints`:`orderId↑ + status↑`(投诉单单去重查询)、`fromOpenid↑ + createdAt↓`(24h 限频)
-   - `listings`(买空调频道):**`status↑ + createdAt↓`**(市场"全部"+管理员筛选)、`status↑ + condition↑ + createdAt↓`(新机/二手筛选)、`sellerOpenid↑ + createdAt↓`(我的上架)、`sellerOpenid↑ + _id↑`(删号宿主游标)、`sellerOpenid↑ + status↑`(在售数上限/批量下架/重挂复核)
+   - `listings`(买空调频道):**`status↑ + createdAt↓`**(市场"全部"+管理员筛选)、`status↑ + condition↑ + createdAt↓`(新机/二手筛选)、`sellerOpenid↑ + createdAt↓`(我的上架)、`sellerOpenid↑ + _id↑`(删号宿主游标)、`removedBy↑ + _id↑`(管理员下架人伪名化)、`sellerOpenid↑ + status↑`(在售数上限/批量下架/重挂复核)
    - `moderation_jobs`:`targetId↑ + _id↑`(删号按宿主文档解绑审核任务;已有 status/nextRetryAt/_id 与 targetType/targetId/status 不能替代 orderBy('_id'))
+   - `media_checks`:`targetId↑ + _id↑`(删号按宿主置空非 cleanupPending 的 fileID)
    - `contact_logs`:`viewerOpenid↑`(仅删号清理用;日常取号额度按 _id 点查)
 5. **建完索引做订单池自检**:管理后台底部点「订单池自检」,它会用与真实订单池完全相同的查询(含第二页翻页)跑一遍——报错说明索引没建对或查询组合不被支持,**不要带着自检失败上线**。有测试数据(建议 25 条以上、跨城市/品类/含过期单)时结果更有说服力
 6. **重要**:所有集合的权限保持默认(「仅创建者可读写」)即可——前端所有读写都走云函数,不依赖集合开放权限,这是有意为之(保护手机号等隐私)

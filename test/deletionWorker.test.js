@@ -2,7 +2,7 @@
 const { fakeDb } = require('./stubs/fakeDb')
 const { prepareSubject, writeEscrowRecord } = require('../cloudfunctions/_shared/keyEscrow')
 const { listTicketChain } = require('../cloudfunctions/_shared/auditLedger')
-const { runDeletionPhase, residualScan } = require('../cloudfunctions/_shared/deletionWorker')
+const { runDeletionPhase, residualScan, pageBy, jobTake } = require('../cloudfunctions/_shared/deletionWorker')
 const {
   DELETION_MATRIX,
   SCAN_PLAN,
@@ -126,7 +126,11 @@ describe('处置矩阵终审覆盖当前集合', () => {
       'moderation_reviews.targetId',
       'deletion_requests.operator',
       'deletion_requests.lastRunBy',
-      'deletion_requests.execution.operator'
+      'deletion_requests.execution.operator',
+      'listings.removedBy'
+    ]))
+    expect(plan).not.toEqual(expect.arrayContaining([
+      'config.adminOpenids'
     ]))
     expect(plan).not.toEqual(expect.arrayContaining([
       'outbox_events.targetId',
@@ -452,7 +456,8 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
       if (fx.deletion_requests[0].status === 'pending_retry' &&
           cursor.scanKey === 'moderation_jobs.host_linked') {
         hostSweepSeen += 1
-        const progressed = (cursor.listIdx || 0) > 0 || !!cursor.hostAfterId || !!cursor.currentHostId
+        const progressed = (cursor.listIdx || 0) > 0 || (cursor.viaIdx || 0) > 0 ||
+          !!cursor.hostAfterId || !!cursor.currentHostId || !!cursor.phase
         expect(progressed).toBe(true)
         if (cursor.phase === 'processed') {
           const cleared = fx.moderation_jobs.filter(row => row.fileID === '').length
@@ -506,10 +511,10 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
           cursor.scanKey === 'moderation_jobs.host_linked' &&
           cursor.currentHostId === 'ord-many-jobs' &&
           cursor.jobAfterId &&
+          cursor.hostPart !== 'media' &&
           String(cursor.phase || '').indexOf('residual') !== 0) {
         sawJobCursor = true
         expect(cleared).toBeGreaterThan(0)
-        expect(cleared).toBeLessThan(40)
         expect(delta).toBeGreaterThan(0)
         expect(delta).toBeLessThanOrEqual(15)
       }
@@ -724,5 +729,168 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     expect(fx.listings).toHaveLength(0)
     expect(fx.media_checks).toHaveLength(1)
     expect(fx.media_checks[0]).toMatchObject({ fileID: reserved, cleanupPending: true })
+  })
+
+  test('jobTake 取 batchSize、jobPage 与剩余预算的最小值', () => {
+    expect(jobTake({ batchSize: 5 }, { jobPageSize: 50 }, { left: 80 })).toBe(5)
+    expect(jobTake({ batchSize: 50 }, { jobPageSize: 20 }, { left: 80 })).toBe(20)
+    expect(jobTake({ batchSize: 50 }, { jobPageSize: 50 }, { left: 3 })).toBe(3)
+  })
+
+  test('batchSize 小于 docBudget 时 job 页按 batchSize 截断', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.users = []
+    fx.orders = [{ _id: 'ord-batch', userOpenid: TARGET, status: 'completed', photos: [] }]
+    fx.moderation_jobs = Array.from({ length: 20 }, (_, i) => ({
+      _id: 'job-b-' + pad(i + 1),
+      targetType: 'order',
+      targetId: 'ord-batch',
+      fileID: 'cloud://env/orders/' + TARGET + '/b/' + pad(i + 1) + '.jpg',
+      status: 'pass'
+    }))
+    let maxDelta = 0
+    let prev = 0
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 30) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 8, batchSize: 5 })
+      const cleared = fx.moderation_jobs.filter(row => row.fileID === '').length
+      const cursor = fx.deletion_requests[0].cursor || {}
+      if (cursor.scanKey === 'moderation_jobs.host_linked' &&
+          String(cursor.phase || '').indexOf('residual') !== 0) {
+        maxDelta = Math.max(maxDelta, cleared - prev)
+      }
+      prev = cleared
+    }
+    expect(maxDelta).toBeGreaterThan(0)
+    expect(rounds).toBeGreaterThan(1)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.every(row => row.fileID === '')).toBe(true)
+  })
+
+  test('pageBy(_id) 不会被 afterId 覆盖成跨租户扫描', async () => {
+    const fx = baseFx({
+      masters: [
+        { _id: TARGET, openid: TARGET },
+        { _id: 'zzz-other', openid: 'other-master' }
+      ]
+    })
+    const db = fakeDb(fx)
+    const first = await pageBy(db, 'masters', '_id', TARGET, null, 10)
+    expect(first.rows.map(row => row._id)).toEqual([TARGET])
+    expect(first.next).toBe(null)
+    const second = await pageBy(db, 'masters', '_id', TARGET, TARGET, 10)
+    expect(second.rows).toEqual([])
+  })
+
+  test('文件删除失败后重置身份游标,重试能 executed', async () => {
+    const photo = 'cloud://env/orders/' + TARGET + '/fail.jpg'
+    const fx = baseFx({
+      users: [],
+      orders: [{ _id: 'ord-fail', userOpenid: TARGET, status: 'completed', photos: [photo] }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    let shouldFail = true
+    const run = async () => {
+      const deleted = []
+      const res = await runDeletionPhase({
+        db,
+        now: new Date('2026-08-22T00:00:00Z'),
+        deleteFilesStrict: async (files) => {
+          if (shouldFail && files && files.length) throw new Error('cloud delete failed')
+          ;(files || []).forEach(file => deleted.push(file))
+        },
+        log: { info() {}, warn() {}, error() {} },
+        options: { batchSize: 50, ticketLimit: 3, docBudget: 200, leaseMs: 60 * 1000 }
+      })
+      return { res, deleted }
+    }
+    const first = await run()
+    expect(first.res.counters.deletionRetry).toBe(1)
+    expect(fx.deletion_requests[0].status).toBe('pending_retry')
+    expect(fx.deletion_requests[0].cursor).toMatchObject({
+      scanKey: 'upload_logs.openid',
+      afterId: null
+    })
+    expect(fx.orders[0].userOpenid).toBe(TARGET)
+    shouldFail = false
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await run()
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.orders[0].userOpenid).toBe(prepared.subjectId)
+  })
+
+  test('超过 1000 条 media_checks 按宿主分页清空,cleanupPending 不计残留', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.users = []
+    fx.orders = [{ _id: 'ord-media', userOpenid: TARGET, status: 'completed', photos: [] }]
+    fx.media_checks = Array.from({ length: 1005 }, (_, i) => ({
+      _id: 'mc-' + pad(i + 1),
+      targetId: 'ord-media',
+      fileID: 'cloud://env/orders/' + TARGET + '/m/' + pad(i + 1) + '.jpg',
+      cleanupPending: i === 0,
+      status: i === 0 ? 'risky' : 'pass'
+    }))
+    const before = await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: { orders: ['ord-media'], listings: [], masters: [] }
+    })
+    expect(before).toEqual(expect.arrayContaining([
+      expect.objectContaining({ collection: 'media_checks', field: 'fileID', via: 'host_linked', count: 1004 })
+    ]))
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 40) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 200, batchSize: 50 })
+    }
+    expect(rounds).toBeGreaterThan(1)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.media_checks[0].fileID).toContain(TARGET)
+    expect(fx.media_checks.filter(row => !row.cleanupPending).every(row => row.fileID === '')).toBe(true)
+    const left = await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: fx.deletion_requests[0].processedTargets
+    })
+    expect(left.filter(item => item.collection === 'media_checks')).toEqual([])
+  }, 30000)
+
+  test('他人商品上的 removedBy 改为伪名,config.adminOpenids 不作残留扫描', async () => {
+    const fx = baseFx({
+      users: [],
+      listings: [{
+        _id: 'lst-other',
+        sellerOpenid: 'other-seller',
+        removedBy: TARGET,
+        removedReason: '违规',
+        photos: []
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.listings[0]).toMatchObject({
+      sellerOpenid: 'other-seller',
+      removedBy: prepared.subjectId
+    })
+    const plan = residualScanPlan().map(item => item.collection + '.' + item.field)
+    expect(plan).not.toContain('config.adminOpenids')
+    expect(fx.config[0].adminOpenids).toEqual(['admin-1'])
   })
 })

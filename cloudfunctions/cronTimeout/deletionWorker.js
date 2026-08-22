@@ -42,7 +42,26 @@ function leaseExpired(ticket, now) {
   return new Date(ticket.leaseExpiresAt).getTime() <= nowMs(now)
 }
 
+const IN_QUERY_CHUNK = 20
+
+function identityRestartCursor() {
+  return { scanKey: SCAN_PLAN[0] ? SCAN_PLAN[0].key : null, afterId: null }
+}
+
+function jobTake(options, plan, budgetState) {
+  const batch = (options && options.batchSize) || DEFAULTS.batchSize
+  const jobPage = (plan && plan.jobPageSize) || 50
+  const left = budgetState && budgetState.left > 0 ? budgetState.left : 1
+  return Math.max(1, Math.min(batch, jobPage, left))
+}
+
 async function pageBy(db, collection, field, value, afterId, limit) {
+  // ownerField=_id 是主键点查。不能先写等值再被 _id>afterId 覆盖,否则会扫到跨租户文档。
+  if (field === '_id') {
+    if (afterId) return { rows: [], next: null }
+    const doc = (await db.collection(collection).doc(String(value)).get().catch(() => ({ data: null }))).data
+    return { rows: doc ? [doc] : [], next: null }
+  }
   const filter = {}
   filter[field] = value
   if (afterId) filter._id = db.command.gt(afterId)
@@ -51,6 +70,14 @@ async function pageBy(db, collection, field, value, afterId, limit) {
     rows,
     next: rows.length === limit ? rows[rows.length - 1]._id : null
   }
+}
+
+function chunkIds(ids, size) {
+  const out = []
+  const list = ids || []
+  const n = size || IN_QUERY_CHUNK
+  for (let i = 0; i < list.length; i += n) out.push(list.slice(i, i + n))
+  return out
 }
 
 async function updateTicket(db, ticketId, data) {
@@ -94,24 +121,25 @@ function pushUnique(list, id) {
   if (id && list.indexOf(id) < 0) list.push(id)
 }
 
-async function pageCleanupPendingFileIds(db, collection, reserved) {
-  let afterId = null
-  for (;;) {
-    const filter = { cleanupPending: true }
-    if (afterId) filter._id = db.command.gt(afterId)
-    const rows = (await db.collection(collection).where(filter).orderBy('_id', 'asc').limit(100).get()).data || []
-    rows.forEach(row => { if (row.fileID) reserved.add(row.fileID) })
-    if (rows.length < 100) break
-    afterId = rows[rows.length - 1]._id
-  }
+async function fileIsCleanupPending(db, fileID) {
+  if (!fileID) return false
+  const media = (await db.collection('media_checks').where({
+    fileID: fileID,
+    cleanupPending: true
+  }).limit(1).get()).data || []
+  if (media.length) return true
+  const jobs = (await db.collection('moderation_jobs').where({
+    fileID: fileID,
+    cleanupPending: true
+  }).limit(1).get()).data || []
+  return jobs.length > 0
 }
 
-async function loadReservedCleanupFiles(db) {
-  // T0-05 cleanupPending 文件归媒体清理阶段,删除阶段不得再删同一 fileID。
-  // media_checks 与 moderation_jobs 都必须分页扫完,不能用固定前 100 条漏约。
+async function reservedFilesFor(db, files) {
   const reserved = new Set()
-  await pageCleanupPendingFileIds(db, 'media_checks', reserved)
-  await pageCleanupPendingFileIds(db, 'moderation_jobs', reserved)
+  for (const file of (files || []).filter(Boolean)) {
+    if (await fileIsCleanupPending(db, file)) reserved.add(file)
+  }
   return reserved
 }
 
@@ -194,46 +222,95 @@ async function unlinkOneModerationJob(db, row, subjectId, subjectOpenid, summary
   return true
 }
 
-async function drainHostJobs(db, cursor, subjectId, subjectOpenid, summary, budgetState, jobPage) {
+async function pageDocsByTarget(db, collection, hostId, afterId, limit) {
+  const filter = { targetId: hostId }
+  if (afterId) filter._id = db.command.gt(afterId)
+  const rows = (await db.collection(collection).where(filter).orderBy('_id', 'asc').limit(limit).get()).data || []
+  return {
+    rows,
+    next: rows.length === limit ? rows[rows.length - 1]._id : null
+  }
+}
+
+async function drainHostJobs(db, cursor, subjectId, subjectOpenid, summary, budgetState, options, plan) {
   if (!cursor.currentHostId) return 'no-host'
   while (budgetState.left > 0) {
-    const take = Math.min(jobPage, budgetState.left)
+    const take = jobTake(options, plan, budgetState)
     const page = await pageJobsForHost(db, cursor.currentHostId, cursor.jobAfterId, take)
     if (!page.rows.length) {
-      // 空宿主也计 1,避免 1000+ 空查询挤进同一轮。
       budgetState.left -= 1
-      cursor.currentHostId = null
       cursor.jobAfterId = null
-      return 'host-done'
+      return 'jobs-done'
     }
     for (const row of page.rows) {
       await unlinkOneModerationJob(db, row, subjectId, subjectOpenid, summary)
     }
-    // 按读条数扣预算:已解绑/无变更的 job 也计,防止单 host 上千条只读撑爆一轮。
     budgetState.left -= page.rows.length
     if (page.next) {
       cursor.jobAfterId = page.next
       if (budgetState.left <= 0) return 'continue'
     } else {
-      cursor.currentHostId = null
       cursor.jobAfterId = null
+      return 'jobs-done'
+    }
+  }
+  return 'continue'
+}
+
+async function drainHostMedia(db, cursor, summary, budgetState, options, plan) {
+  if (!cursor.currentHostId) return 'no-host'
+  while (budgetState.left > 0) {
+    const take = jobTake(options, plan, budgetState)
+    const page = await pageDocsByTarget(db, 'media_checks', cursor.currentHostId, cursor.mediaAfterId, take)
+    if (!page.rows.length) {
+      budgetState.left -= 1
+      cursor.mediaAfterId = null
+      return 'host-done'
+    }
+    for (const row of page.rows) {
+      if (t05OwnsCleanup(row) || !row.fileID) continue
+      await db.collection('media_checks').doc(row._id).update({ data: { fileID: '' } })
+      if (summary) summary.mediaChecksUnlinked++
+    }
+    budgetState.left -= page.rows.length
+    if (page.next) {
+      cursor.mediaAfterId = page.next
+      if (budgetState.left <= 0) return 'continue'
+    } else {
+      cursor.mediaAfterId = null
       return 'host-done'
     }
   }
   return 'continue'
 }
 
-async function countHostResidualJobs(db, cursor, subjectOpenid, budgetState, jobPage) {
+async function drainHostLinked(db, cursor, subjectId, subjectOpenid, summary, budgetState, options, plan) {
+  cursor.hostPart = cursor.hostPart || 'jobs'
+  if (cursor.hostPart === 'jobs') {
+    const result = await drainHostJobs(db, cursor, subjectId, subjectOpenid, summary, budgetState, options, plan)
+    if (result === 'continue') return result
+    cursor.hostPart = 'media'
+    cursor.mediaAfterId = null
+  }
+  const mediaResult = await drainHostMedia(db, cursor, summary, budgetState, options, plan)
+  if (mediaResult === 'continue') return mediaResult
+  cursor.hostPart = 'jobs'
+  cursor.currentHostId = null
+  cursor.jobAfterId = null
+  cursor.mediaAfterId = null
+  return 'host-done'
+}
+
+async function countHostResidualJobs(db, cursor, subjectOpenid, budgetState, options, plan) {
   if (!cursor.currentHostId) return 'no-host'
   cursor.residualCount = cursor.residualCount || 0
   while (budgetState.left > 0) {
-    const take = Math.min(jobPage, budgetState.left)
+    const take = jobTake(options, plan, budgetState)
     const page = await pageJobsForHost(db, cursor.currentHostId, cursor.jobAfterId, take)
     if (!page.rows.length) {
       budgetState.left -= 1
-      cursor.currentHostId = null
       cursor.jobAfterId = null
-      return 'host-done'
+      return 'jobs-done'
     }
     page.rows.forEach(row => {
       if (t05OwnsCleanup(row)) return
@@ -244,12 +321,55 @@ async function countHostResidualJobs(db, cursor, subjectOpenid, budgetState, job
       cursor.jobAfterId = page.next
       if (budgetState.left <= 0) return 'continue'
     } else {
-      cursor.currentHostId = null
       cursor.jobAfterId = null
+      return 'jobs-done'
+    }
+  }
+  return 'continue'
+}
+
+async function countHostResidualMedia(db, cursor, subjectOpenid, budgetState, options, plan) {
+  if (!cursor.currentHostId) return 'no-host'
+  cursor.residualMediaCount = cursor.residualMediaCount || 0
+  while (budgetState.left > 0) {
+    const take = jobTake(options, plan, budgetState)
+    const page = await pageDocsByTarget(db, 'media_checks', cursor.currentHostId, cursor.mediaAfterId, take)
+    if (!page.rows.length) {
+      budgetState.left -= 1
+      cursor.mediaAfterId = null
+      return 'host-done'
+    }
+    page.rows.forEach(row => {
+      if (t05OwnsCleanup(row)) return
+      if (fileIdBearsSubject(row.fileID, subjectOpenid)) cursor.residualMediaCount += 1
+    })
+    budgetState.left -= page.rows.length
+    if (page.next) {
+      cursor.mediaAfterId = page.next
+      if (budgetState.left <= 0) return 'continue'
+    } else {
+      cursor.mediaAfterId = null
       return 'host-done'
     }
   }
   return 'continue'
+}
+
+async function countHostResidualLinked(db, cursor, subjectOpenid, budgetState, options, plan) {
+  cursor.hostPart = cursor.hostPart || 'jobs'
+  if (cursor.hostPart === 'jobs') {
+    const result = await countHostResidualJobs(db, cursor, subjectOpenid, budgetState, options, plan)
+    if (result === 'continue') return result
+    cursor.hostPart = 'media'
+    cursor.mediaAfterId = null
+  }
+  const mediaResult = await countHostResidualMedia(db, cursor, subjectOpenid, budgetState, options, plan)
+  if (mediaResult === 'continue') return mediaResult
+  cursor.hostPart = 'jobs'
+  cursor.currentHostId = null
+  cursor.jobAfterId = null
+  cursor.mediaAfterId = null
+  return 'host-done'
 }
 
 function advanceViaCursor(cursor, subjectId, target) {
@@ -286,20 +406,12 @@ function isProcessedHost(ticket, hostId) {
 }
 
 async function pageOneOwnerHost(db, via, ownerValue, afterId) {
-  // ownerField=_id 是主键点查。pageBy 在 afterId 存在时会用 _id>afterId 覆盖等值,
-  // 从而扫到无关师傅文档。点查只允许一次,随后视为本 via 耗尽。
-  if (via.ownerField === '_id') {
-    if (afterId) return { row: null, exhausted: true }
-    const doc = (await db.collection(via.collection).doc(String(ownerValue)).get().catch(() => ({ data: null }))).data
-    if (!doc) return { row: null, exhausted: true }
-    return { row: doc, exhausted: true }
-  }
   const page = await pageBy(db, via.collection, via.ownerField, ownerValue, afterId, 1)
   if (!page.rows.length) return { row: null, exhausted: true }
-  return { row: page.rows[0], exhausted: false }
+  return { row: page.rows[0], exhausted: via.ownerField === '_id' || !page.next }
 }
 
-async function nextViaHost(db, cursor, target, subjectId, plan, ticket) {
+async function nextViaHost(db, cursor, target, subjectId, plan, ticket, budgetState) {
   const viaHosts = plan.viaHosts || []
   let hops = 0
   while (hops < 8) {
@@ -313,13 +425,14 @@ async function nextViaHost(db, cursor, target, subjectId, plan, ticket) {
     }
     const found = await pageOneOwnerHost(db, via, ownerValue, cursor.hostAfterId)
     hops += 1
+    if (budgetState) budgetState.left -= 1
     if (!found.row) {
       advanceViaCursor(cursor, subjectId, target)
+      if (budgetState && budgetState.left <= 0) return { skipped: true }
       continue
     }
     cursor.hostAfterId = found.row._id
     if (found.exhausted) {
-      // 点查已耗尽,下一次必须换 via/pass,不能带着 afterId 再查。
       advanceViaCursor(cursor, subjectId, target)
     }
     const hostId = found.row[via.hostIdField] || found.row._id
@@ -329,9 +442,8 @@ async function nextViaHost(db, cursor, target, subjectId, plan, ticket) {
   return { skipped: true }
 }
 
-async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budgetState) {
+async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budgetState, options) {
   const plan = HOST_LINKED_SCAN_PLAN[0]
-  const jobPage = (plan && plan.jobPageSize) || 50
   const cursor = (ticket.cursor && ticket.cursor.scanKey === plan.key)
     ? Object.assign(emptyHostLinkedCursor(plan), ticket.cursor)
     : emptyHostLinkedCursor(plan)
@@ -351,21 +463,24 @@ async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budg
           continue
         }
         cursor.currentHostId = hostId
+        cursor.hostPart = 'jobs'
         cursor.jobAfterId = null
+        cursor.mediaAfterId = null
       } else if (cursor.phase === 'via') {
-        const found = await nextViaHost(db, cursor, target, subjectId, plan, ticket)
+        const found = await nextViaHost(db, cursor, target, subjectId, plan, ticket, budgetState)
         if (!found) {
           cursor.phase = 'self'
           cursor.currentHostId = target
+          cursor.hostPart = 'jobs'
           cursor.jobAfterId = null
+          cursor.mediaAfterId = null
           continue
         }
-        if (found.skipped) {
-          budgetState.left -= 1
-          continue
-        }
+        if (found.skipped) continue
         cursor.currentHostId = found.hostId
+        cursor.hostPart = 'jobs'
         cursor.jobAfterId = null
+        cursor.mediaAfterId = null
       } else if (cursor.phase === 'self') {
         cursor.phase = 'done'
         break
@@ -374,8 +489,8 @@ async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budg
       }
     }
 
-    const result = await drainHostJobs(
-      db, cursor, subjectId, target, ticket.summary, budgetState, jobPage
+    const result = await drainHostLinked(
+      db, cursor, subjectId, target, ticket.summary, budgetState, options, plan
     )
     if (result === 'continue') return { continued: true, cursor }
     if (cursor.phase === 'self' && result === 'host-done') {
@@ -401,15 +516,14 @@ function startResidualCursor(plan, prev) {
   return cursor
 }
 
-async function residualHostLinkedWalk(db, ticket, target, subjectId, budgetState) {
+async function residualHostLinkedWalk(db, ticket, target, subjectId, budgetState, options) {
   const plan = HOST_LINKED_SCAN_PLAN[0]
-  const jobPage = (plan && plan.jobPageSize) || 50
   const incoming = ticket.cursor || {}
   const cursor = isResidualPhase(incoming.phase)
     ? Object.assign(startResidualCursor(plan, incoming), incoming)
     : startResidualCursor(plan, incoming)
   if (!budgetState || budgetState.left <= 0) {
-    return { continued: true, cursor, count: cursor.residualCount || 0 }
+    return { continued: true, cursor, count: cursor.residualCount || 0, mediaCount: cursor.residualMediaCount || 0 }
   }
 
   while (budgetState.left > 0) {
@@ -424,21 +538,24 @@ async function residualHostLinkedWalk(db, ticket, target, subjectId, budgetState
           continue
         }
         cursor.currentHostId = hostId
+        cursor.hostPart = 'jobs'
         cursor.jobAfterId = null
+        cursor.mediaAfterId = null
       } else if (cursor.phase === 'residual-via') {
-        const found = await nextViaHost(db, cursor, target, subjectId, plan, ticket)
+        const found = await nextViaHost(db, cursor, target, subjectId, plan, ticket, budgetState)
         if (!found) {
           cursor.phase = 'residual-self'
           cursor.currentHostId = target
+          cursor.hostPart = 'jobs'
           cursor.jobAfterId = null
+          cursor.mediaAfterId = null
           continue
         }
-        if (found.skipped) {
-          budgetState.left -= 1
-          continue
-        }
+        if (found.skipped) continue
         cursor.currentHostId = found.hostId
+        cursor.hostPart = 'jobs'
         cursor.jobAfterId = null
+        cursor.mediaAfterId = null
       } else if (cursor.phase === 'residual-self') {
         cursor.phase = 'residual-done'
         break
@@ -447,8 +564,15 @@ async function residualHostLinkedWalk(db, ticket, target, subjectId, budgetState
       }
     }
 
-    const result = await countHostResidualJobs(db, cursor, target, budgetState, jobPage)
-    if (result === 'continue') return { continued: true, cursor, count: cursor.residualCount || 0 }
+    const result = await countHostResidualLinked(db, cursor, target, budgetState, options, plan)
+    if (result === 'continue') {
+      return {
+        continued: true,
+        cursor,
+        count: cursor.residualCount || 0,
+        mediaCount: cursor.residualMediaCount || 0
+      }
+    }
     if (cursor.phase === 'residual-self' && result === 'host-done') {
       cursor.phase = 'residual-done'
       break
@@ -456,9 +580,19 @@ async function residualHostLinkedWalk(db, ticket, target, subjectId, budgetState
   }
 
   if (cursor.phase !== 'residual-done' || cursor.currentHostId) {
-    return { continued: true, cursor, count: cursor.residualCount || 0 }
+    return {
+      continued: true,
+      cursor,
+      count: cursor.residualCount || 0,
+      mediaCount: cursor.residualMediaCount || 0
+    }
   }
-  return { continued: false, cursor: { scanKey: null, afterId: null }, count: cursor.residualCount || 0 }
+  return {
+    continued: false,
+    cursor: { scanKey: null, afterId: null },
+    count: cursor.residualCount || 0,
+    mediaCount: cursor.residualMediaCount || 0
+  }
 }
 
 // 独立核验 API:流式走宿主,不先把全部 hostId 读进内存。
@@ -470,10 +604,18 @@ async function residualHostLinkedJobs(db, target, options) {
     summary: {}
   }
   const budgetState = (options && options.budgetState) || { left: Number.MAX_SAFE_INTEGER }
-  const walked = await residualHostLinkedWalk(db, ticket, target, options && options.subjectId, budgetState)
+  const walked = await residualHostLinkedWalk(
+    db, ticket, target, options && options.subjectId, budgetState, options
+  )
   if (options && options.returnWalk) return walked
-  if (!walked.count) return []
-  return [{ collection: 'moderation_jobs', field: 'fileID', via: 'host_linked', count: walked.count }]
+  const out = []
+  if (walked.count) {
+    out.push({ collection: 'moderation_jobs', field: 'fileID', via: 'host_linked', count: walked.count })
+  }
+  if (walked.mediaCount) {
+    out.push({ collection: 'media_checks', field: 'fileID', via: 'host_linked', count: walked.mediaCount })
+  }
+  return out
 }
 
 async function tryDeleteFiles(deleteFilesStrict, files, failedFiles, tag, seen, reserved) {
@@ -557,11 +699,13 @@ async function hasRelatedOpenComplaint(db, target) {
       const page = await pageBy(db, 'orders', field, target, afterId, 100)
       const ids = page.rows.map(row => row._id)
       if (ids.length) {
-        const cnt = (await db.collection('complaints').where({
-          orderId: db.command.in(ids),
-          status: 'open'
-        }).count()).total
-        if (cnt) return true
+        for (const group of chunkIds(ids, IN_QUERY_CHUNK)) {
+          const cnt = (await db.collection('complaints').where({
+            orderId: db.command.in(group),
+            status: 'open'
+          }).count()).total
+          if (cnt) return true
+        }
       }
       if (!page.next) break
       afterId = page.next
@@ -594,11 +738,15 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
 
   for (const row of rows) {
     if (step.action === 'delete_uploads') {
+      const reserved = await reservedFilesFor(db, row.fileIDs)
+      reserved.forEach(file => reservedFiles.add(file))
       if (row.status === 'pending' && !(await tryDeleteFiles(deleteFilesStrict, row.fileIDs, failedFiles, 'upload_logs', deletedFiles, reservedFiles))) continue
       await db.collection('upload_logs').doc(row._id).remove()
       summary.uploadLogsRemoved++
       if (row.fileIDs && row.fileIDs.length && row.status === 'pending') summary.filesDeleted += row.fileIDs.length
     } else if (step.action === 'delete_listings') {
+      const reserved = await reservedFilesFor(db, row.photos)
+      reserved.forEach(file => reservedFiles.add(file))
       if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'listing photos', deletedFiles, reservedFiles))) continue
       await db.collection('listings').doc(row._id).remove()
       // cleanupPending 记录属于 T0-05 媒体清理阶段,保留到阶段 4 再删文件并清标记。
@@ -610,6 +758,8 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       await db.collection(step.collection).doc(row._id).remove()
       if (step.collection === 'contact_logs') summary.contactLogsRemoved++
     } else if (step.action === 'anonymize_order_user') {
+      const reserved = await reservedFilesFor(db, row.photos)
+      reserved.forEach(file => reservedFiles.add(file))
       if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'order photos', deletedFiles, reservedFiles))) continue
       const data = Object.assign({
         userOpenid: subjectId,
@@ -626,6 +776,8 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       })
       summary.masterOrdersAnonymized++
       rememberHost(processedTargets, 'orders', row._id)
+    } else if (step.action === 'unlink_listing_removed_by') {
+      await db.collection('listings').doc(row._id).update({ data: { removedBy: subjectId } })
     } else if (step.action === 'unlink_subject') {
       await db.collection(step.collection).doc(row._id).update({ data: setPathData(step.field, subjectId) })
       summary.reviewsUnlinked++
@@ -655,6 +807,8 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       const masterFiles = [].concat(row.qualPhotos || [], row.orphanQualPhotos || [], row.avatarPhoto ? [row.avatarPhoto] : [])
       await db.collection('media_checks').where({ targetId: row._id, status: 'pending' })
         .update({ data: { status: 'superseded' } })
+      const reserved = await reservedFilesFor(db, masterFiles)
+      reserved.forEach(file => reservedFiles.add(file))
       if (!(await tryDeleteFiles(deleteFilesStrict, masterFiles, failedFiles, 'masterPhotos', deletedFiles, reservedFiles))) continue
       await db.collection('masters').doc(row._id).remove()
       summary.masterRemoved = true
@@ -683,17 +837,6 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       summary.ticketsScrubbed++
     }
     handled++
-  }
-
-  if (processedTargets.orders.length || processedTargets.masters.length) {
-    const scrubTargets = processedTargets.orders.concat(processedTargets.masters)
-    if (scrubTargets.length) {
-      const rmc = await db.collection('media_checks').where({
-        targetId: db.command.in(scrubTargets),
-        cleanupPending: db.command.neq(true)
-      }).update({ data: { fileID: '' } })
-      summary.mediaChecksUnlinked = (rmc.stats && rmc.stats.updated) || summary.mediaChecksUnlinked
-    }
   }
 
   ticket.summary = summary
@@ -825,7 +968,7 @@ async function processTicket(deps, ticket, budgetState) {
   ticket.summary = ticket.summary || {}
   ticket.processedTargets = ticket.processedTargets || { orders: [], listings: [], masters: [] }
   const deletedFiles = new Set()
-  const reservedFiles = await loadReservedCleanupFiles(db)
+  const reservedFiles = new Set()
   let scanIdx = nextScanIndex(ticket)
   const onHostSweep = !!(ticket.cursor && HOST_LINKED_SCAN_PLAN[0] &&
     ticket.cursor.scanKey === HOST_LINKED_SCAN_PLAN[0].key)
@@ -837,6 +980,7 @@ async function processTicket(deps, ticket, budgetState) {
     const take = Math.min(options.batchSize, budgetState.left)
     const page = await pageBy(db, step.collection, step.field, target, afterId, take)
     if (!page.rows.length) {
+      budgetState.left -= 1
       scanIdx += 1
       afterId = null
       await updateTicket(db, ticket._id, {
@@ -890,11 +1034,13 @@ async function processTicket(deps, ticket, budgetState) {
         processedTargets: ticket.processedTargets
       })
     }
+    if (failedFiles.length) break
   }
 
   if (failedFiles.length) {
     await updateTicket(db, ticket._id, {
       status: DELETION_STATUS.PENDING_RETRY,
+      cursor: identityRestartCursor(),
       failedOps: failedFiles.map(item => item.tag),
       leaseToken: '',
       leaseExpiresAt: new Date(0),
@@ -921,7 +1067,7 @@ async function processTicket(deps, ticket, budgetState) {
 
   const residualPhase = isResidualPhase(ticket.cursor && ticket.cursor.phase)
   if (!residualPhase) {
-    const sweep = await sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budgetState)
+    const sweep = await sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budgetState, options)
     if (sweep.continued) {
       await updateTicket(db, ticket._id, {
         status: DELETION_STATUS.PENDING_RETRY,
@@ -937,7 +1083,7 @@ async function processTicket(deps, ticket, budgetState) {
     }
   }
 
-  const residualWalk = await residualHostLinkedWalk(db, ticket, target, subjectId, budgetState)
+  const residualWalk = await residualHostLinkedWalk(db, ticket, target, subjectId, budgetState, options)
   if (residualWalk.continued) {
     await updateTicket(db, ticket._id, {
       status: DELETION_STATUS.PENDING_RETRY,
@@ -961,6 +1107,14 @@ async function processTicket(deps, ticket, budgetState) {
       count: residualWalk.count
     })
   }
+  if (residualWalk.mediaCount) {
+    residuals.push({
+      collection: 'media_checks',
+      field: 'fileID',
+      via: 'host_linked',
+      count: residualWalk.mediaCount
+    })
+  }
   await writeLedger(db, {
     ticketId: ticket._id,
     action: LEDGER_ACTION.VERIFY,
@@ -977,6 +1131,7 @@ async function processTicket(deps, ticket, budgetState) {
   if (residuals.length) {
     await updateTicket(db, ticket._id, {
       status: DELETION_STATUS.PENDING_RETRY,
+      cursor: identityRestartCursor(),
       lastResiduals: residuals.map(item => item.collection + '.' + item.field),
       leaseToken: '',
       leaseExpiresAt: new Date(0)
@@ -1073,5 +1228,6 @@ module.exports = {
   residualScan,
   findBlockers,
   pageBy,
+  jobTake,
   collectSubjectHostIds
 }

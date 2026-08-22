@@ -33,7 +33,7 @@
 
 ## 3. 集合 × 身份字段 × 原始 PII × 云文件 × 保留期
 
-权威数据在 [`cloudfunctions/_shared/deletionMatrix.js`](../cloudfunctions/_shared/deletionMatrix.js)（`MATRIX_VERSION = 2`）。`residualScan` 扫描 `scanIdentityFields`，并按 `HOST_LINKED_SCAN_PLAN` 核验主体宿主记录上的 `moderation_jobs.fileID`。宿主扫描是「属主字段分页 → targetId 等值分页」，禁止全表扫 `moderation_jobs`。
+权威数据在 [`cloudfunctions/_shared/deletionMatrix.js`](../cloudfunctions/_shared/deletionMatrix.js)（`MATRIX_VERSION = 3`）。`residualScan` 扫描 `scanIdentityFields`，并按 `HOST_LINKED_SCAN_PLAN` 核验主体宿主记录上的 `moderation_jobs.fileID` 与非 cleanupPending 的 `media_checks.fileID`。宿主扫描是「属主字段分页 → targetId 等值分页」，禁止全表扫 `moderation_jobs`。
 
 | 集合 | 身份字段 | 可扫描? | 原始 PII / 自由文本 / 位置 | 云文件 | 保留期 | 法律保留 | 处置 |
 | --- | --- | --- | --- | --- | --- | --- | --- |

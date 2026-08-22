@@ -4,15 +4,15 @@
   "title": "删除流程全量与去标识化",
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
-  "state": "passed",
-  "updatedAt": "2026-08-22T18:02:17.000Z",
+  "state": "in_progress",
+  "updatedAt": "2026-08-22T18:12:03.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "1b47145",
+  "head": "e204a71",
   "current": {
     "id": "C5",
-    "summary": "budgeted residual walk; masters._id point query; charge empty/no-op reads"
+    "summary": "H1-H3/M1-M3/M5 blockers repaired; offline gates green"
   },
-  "next": "review session (qiji/claude-opus-5); console indexes remain unverified",
+  "next": "review session; do not claim passed while platform/PII/cloud remain unverified",
   "blockers": [],
   "acceptance": [
     {
@@ -20,7 +20,7 @@
       "kind": "deliverable",
       "text": "T0-06A 依法保留范围、伪名化密钥托管、集合×字段处置矩阵草案",
       "status": "done",
-      "evidence": "cloudfunctions/_shared/deletionMatrix.js MATRIX_VERSION=2; docs/DELETION_MATRIX.md",
+      "evidence": "cloudfunctions/_shared/deletionMatrix.js MATRIX_VERSION=3; docs/DELETION_MATRIX.md",
       "note": "finalized after T0-05/T0-08 schema freeze"
     },
     {
@@ -116,8 +116,8 @@
       "kind": "check",
       "text": "重复点击、双 worker、批次中断、文件部分失败最终收敛",
       "status": "done",
-      "evidence": "test/deletionWorker.test.js owner 超过 batch 时 host 游标续跑; 单 host 超过 batch 的 jobs 用 jobAfterId 续跑",
-      "note": "processedTargets+via may rescan the same host; unlink is idempotent. residualScan still re-reads all hosts as a completion gate."
+      "evidence": "test/deletionWorker.test.js file-fail reset cursor; pageBy(_id) cross-tenant; 1005 media_checks; jobTake; removedBy",
+      "note": "offline only. H1 resets identity cursor after file/residual failure. media residual excludes cleanupPending."
     }
   ],
   "unverified": [
@@ -159,9 +159,9 @@
   ],
   "tests": {
     "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache ; node scripts/preflight.js --check",
-    "passed": 764,
+    "passed": 770,
     "failed": 0,
-    "ranAt": "2026-08-22T18:02:17.000Z",
+    "ranAt": "2026-08-22T18:12:03.000Z",
     "suites": 45,
     "eslint": 0,
     "syncShared": "ok",
@@ -171,7 +171,10 @@
   "filesChanged": [
     "cloudfunctions/_shared/deletionMatrix.js",
     "cloudfunctions/_shared/deletionWorker.js",
+    "scripts/preflight.js",
+    "docs/DEPLOYMENT_PREFLIGHT.md",
     "docs/DELETION_MATRIX.md",
+    "README.md",
     "test/deletionWorker.test.js",
     "STATUS.md",
     "PROGRESS.json"
