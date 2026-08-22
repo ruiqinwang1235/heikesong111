@@ -60,13 +60,15 @@ describe('触发器与查询契约', () => {
     })
     expect(invariant.DISCOVERY_SLA_MS).toBe(5 * 60 * 1000)
     expect(invariant.QUERY_CONTRACTS.dueChecks).toMatchObject({
-      collection: 'invariant_checks', equality: { status: 'queued' }, range: 'nextCheckAt'
+      collection: 'invariant_checks', equality: { status: 'queued' }, range: 'nextCheckAt',
+      orderBy: ['nextCheckAt', '_id']
     })
     expect(invariant.QUERY_CONTRACTS.retryChecks).toMatchObject({
-      collection: 'invariant_checks', range: 'nextRetryAt'
+      collection: 'invariant_checks', range: 'nextRetryAt', orderBy: ['nextRetryAt', '_id']
     })
     expect(invariant.QUERY_CONTRACTS.expiredLeases).toMatchObject({
-      collection: 'invariant_checks', equality: { status: 'leased' }, range: 'leaseUntil'
+      collection: 'invariant_checks', equality: { status: 'leased' }, range: 'leaseUntil',
+      orderBy: ['leaseUntil', '_id']
     })
     expect(invariant.QUERY_CONTRACTS.openComplaints).toMatchObject({
       collection: 'complaints', equality: { status: 'open' }, range: '_id'

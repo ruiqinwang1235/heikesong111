@@ -56,19 +56,19 @@ const QUERY_CONTRACTS = Object.freeze({
     collection: 'invariant_checks',
     equality: { status: CHECK_STATUS.QUEUED },
     range: 'nextCheckAt',
-    orderBy: '_id'
+    orderBy: ['nextCheckAt', '_id']
   }),
   retryChecks: Object.freeze({
     collection: 'invariant_checks',
     equality: { status: CHECK_STATUS.QUEUED },
     range: 'nextRetryAt',
-    orderBy: '_id'
+    orderBy: ['nextRetryAt', '_id']
   }),
   expiredLeases: Object.freeze({
     collection: 'invariant_checks',
     equality: { status: CHECK_STATUS.LEASED },
     range: 'leaseUntil',
-    orderBy: '_id'
+    orderBy: ['leaseUntil', '_id']
   }),
   openComplaints: Object.freeze({
     collection: 'complaints',
@@ -279,9 +279,10 @@ function expiredLeaseFilter(db, horizon) {
 async function recoverExpiredLeases(db, _, nowMs, batchSize, result) {
   const horizon = new Date(nowMs)
   const filter = expiredLeaseFilter(db, horizon)
-  result.leaseSelect = { status: CHECK_STATUS.LEASED, range: 'leaseUntil', orderBy: '_id' }
+  result.leaseSelect = { status: CHECK_STATUS.LEASED, range: 'leaseUntil', orderBy: ['leaseUntil', '_id'] }
   const page = (await db.collection('invariant_checks')
     .where(filter)
+    .orderBy('leaseUntil', 'asc')
     .orderBy('_id', 'asc')
     .limit(batchSize)
     .get()).data
@@ -553,7 +554,7 @@ async function readScheduledPage(db, rangeField, horizon, batchSize) {
   return (await db.collection('invariant_checks').where({
     status: CHECK_STATUS.QUEUED,
     [rangeField]: db.command.lt(horizon)
-  }).orderBy('_id', 'asc').limit(batchSize).get()).data
+  }).orderBy(rangeField, 'asc').orderBy('_id', 'asc').limit(batchSize).get()).data
 }
 
 async function claimAndProcessDue(db, owner, nowMs, batchSize, log, result) {
@@ -562,8 +563,8 @@ async function claimAndProcessDue(db, owner, nowMs, batchSize, log, result) {
   const retry = await readScheduledPage(db, 'nextRetryAt', horizon, batchSize)
   result.dueQueried = due.length
   result.retryQueried = retry.length
-  result.dueSelect = { status: CHECK_STATUS.QUEUED, range: 'nextCheckAt', orderBy: '_id' }
-  result.retrySelect = { status: CHECK_STATUS.QUEUED, range: 'nextRetryAt', orderBy: '_id' }
+  result.dueSelect = { status: CHECK_STATUS.QUEUED, range: 'nextCheckAt', orderBy: ['nextCheckAt', '_id'] }
+  result.retrySelect = { status: CHECK_STATUS.QUEUED, range: 'nextRetryAt', orderBy: ['nextRetryAt', '_id'] }
   const seen = new Set()
   const merged = []
   for (const row of due.concat(retry)) {

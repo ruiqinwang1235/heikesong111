@@ -203,8 +203,9 @@ describe('复合查询与 nextRetryAt', () => {
     expect(leaseSelects.every(row => row.filter.leaseUntil && row.filter.leaseUntil.__cmd === 'lt')).toBe(true)
     expect(seen.some(row => row.filter.nextRetryAt && row.filter.nextRetryAt.__cmd === 'lt')).toBe(true)
     expect(seen.some(row => row.filter.nextCheckAt && row.filter.nextCheckAt.__cmd === 'lt')).toBe(true)
-    expect(result.leaseSelect).toEqual({ status: 'leased', range: 'leaseUntil', orderBy: '_id' })
-    expect(result.retrySelect).toEqual({ status: 'queued', range: 'nextRetryAt', orderBy: '_id' })
+    expect(result.leaseSelect).toEqual({ status: 'leased', range: 'leaseUntil', orderBy: ['leaseUntil', '_id'] })
+    expect(result.retrySelect).toEqual({ status: 'queued', range: 'nextRetryAt', orderBy: ['nextRetryAt', '_id'] })
+    expect(result.dueSelect).toEqual({ status: 'queued', range: 'nextCheckAt', orderBy: ['nextCheckAt', '_id'] })
     expect(fx.invariant_checks.find(c => c._id === liveId).status).toBe('leased')
     expect(fx.orders.find(o => o._id === 'live').disputeHold).toBe(true)
     expect(fx.orders.find(o => o._id === 'dead').disputeHold).toBe(false)
@@ -286,6 +287,8 @@ describe('故障注入与租约回写', () => {
     expect(fx.orders[0].disputeHold).toBe(false)
     expect(fx.invariant_checks[0].status).toBe('settled')
     expect(fx.invariant_checks[0].lastOutcome).toBe('clear_hold')
+    expect(fx.invariant_checks[0].lastError).toBe('')
+    expect(fx.invariant_checks[0].leaseOwner).toBe('other-worker')
     expect(fx.invariant_events.some(e => e.action === 'check_or_repair_failed')).toBe(false)
     expect(result.repairedClear + result.skipped + result.checked).toBeGreaterThan(0)
   })
@@ -307,6 +310,23 @@ describe('故障注入与租约回写', () => {
   })
 })
 
+describe('catch 不得无条件回写', () => {
+  test('processClaimedCheck catch 不含 doc.update,只按租约条件回写', () => {
+    const fs = require('fs')
+    const path = require('path')
+    const src = fs.readFileSync(path.join(__dirname, '../cloudfunctions/_shared/invariant.js'), 'utf8')
+    const start = src.indexOf('async function processClaimedCheck')
+    const catchAt = src.indexOf('} catch (e) {', start)
+    const end = src.indexOf('\nasync function readScheduledPage', catchAt)
+    const catchBody = src.slice(catchAt, end)
+    expect(catchBody).toContain("status: CHECK_STATUS.LEASED")
+    expect(catchBody).toContain('leaseOwner: owner')
+    expect(catchBody).not.toMatch(/\.doc\(/)
+    expect(catchBody).toContain('updated !== 1')
+    expect(catchBody).toContain('getOptionalDoc')
+  })
+})
+
 describe('稳定 _id 游标与 backlog', () => {
   test('超过 batch 的孤立 hold 多轮后全部清除', async () => {
     const orders = []
@@ -316,6 +336,30 @@ describe('稳定 _id 游标与 backlog', () => {
     const fx = { orders, complaints: [] }
     for (let i = 0; i < 4; i++) await runShared(fx, { batchSize: 10 })
     expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
+  })
+
+  test('相同 nextCheckAt 超过 batch 时按 _id tie-break 不漏项', async () => {
+    const invariant = loadInvariant()
+    const dueAt = new Date(NOW - 1000)
+    const orders = []
+    const checks = []
+    for (let i = 0; i < 25; i++) {
+      const id = 's' + String(i).padStart(3, '0')
+      orders.push({ _id: id, status: 'accepted', disputeHold: true })
+      checks.push({
+        _id: invariant.makeCheckId(id),
+        targetId: id,
+        status: 'queued',
+        nextCheckAt: dueAt,
+        nextRetryAt: invariant.FAR_FUTURE,
+        leaseUntil: new Date(0),
+        attempts: 0
+      })
+    }
+    const fx = { orders, complaints: [], invariant_checks: checks }
+    for (let i = 0; i < 5; i++) await runShared(fx, { batchSize: 8 })
+    expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
+    expect(fx.invariant_checks.every(c => c.status === 'settled' && c.lastOutcome === 'clear_hold')).toBe(true)
   })
 
   test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {

@@ -110,7 +110,11 @@ function fakeDb(fixtures, state) {
     collection(name) {
       const rows = fixtures[name] || (fixtures[name] = [])
       const query = (filter, opts = {}) => ({
-        orderBy: (field, direction = 'asc') => query(filter, Object.assign({}, opts, { order: { field, direction } })),
+        orderBy: (field, direction = 'asc') => {
+          const prev = opts.orders || (opts.order ? [opts.order] : [])
+          const next = prev.concat([{ field, direction }])
+          return query(filter, Object.assign({}, opts, { order: next[next.length - 1], orders: next }))
+        },
         skip: (count = 0) => query(filter, Object.assign({}, opts, { skip: count })),
         limit: (count = rows.length) => query(filter, Object.assign({}, opts, { limit: count })),
         // 读取返回深拷贝:真库的查询结果是快照,不随后续 update 变化(structuredClone 保留 Date)
@@ -120,14 +124,17 @@ function fakeDb(fixtures, state) {
             throw new Error('db read failed (injected)')
           }
           let data = rows.filter(r => matches(r, filter))
-          if (opts.order) {
-            const { field, direction } = opts.order
+          const specs = opts.orders || (opts.order ? [opts.order] : [])
+          if (specs.length) {
             data = data.slice().sort((a, b) => {
-              const av = a[field]; const bv = b[field]
-              const left = av instanceof Date ? av.getTime() : av
-              const right = bv instanceof Date ? bv.getTime() : bv
-              if (left === right) return 0
-              return (left < right ? -1 : 1) * (direction === 'desc' ? -1 : 1)
+              for (const { field, direction } of specs) {
+                const av = a[field]; const bv = b[field]
+                const left = av instanceof Date ? av.getTime() : av
+                const right = bv instanceof Date ? bv.getTime() : bv
+                if (left === right) continue
+                return (left < right ? -1 : 1) * (direction === 'desc' ? -1 : 1)
+              }
+              return 0
             })
           }
           if (opts.skip) data = data.slice(opts.skip)
