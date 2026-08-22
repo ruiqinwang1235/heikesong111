@@ -5,12 +5,12 @@
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
   "state": "passed",
-  "updatedAt": "2026-08-22T17:42:41.000Z",
+  "updatedAt": "2026-08-22T17:44:42.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "2c7578c",
+  "head": "6ea1284",
   "current": {
     "id": "D3",
-    "summary": "host-linked compound indexes declared; sweep bounded by docBudget"
+    "summary": "HOST_LINKED_REQUIRED_INDEXES exported and aligned with REQUIRED_INDEXES/manifest"
   },
   "next": "review session (qiji/claude-opus-5); real console indexes remain unverified",
   "blockers": [],
@@ -153,13 +153,15 @@
     }
   ],
   "tests": {
-    "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache",
+    "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache ; node scripts/preflight.js --check",
     "passed": 761,
     "failed": 0,
-    "ranAt": "2026-08-22T17:42:41.000Z",
+    "ranAt": "2026-08-22T17:44:42.000Z",
     "suites": 45,
     "eslint": 0,
-    "syncShared": "ok"
+    "syncShared": "ok",
+    "preflight": "26 pass / 2 expected placeholder fails (config.appid, config.values)",
+    "parentOriginal": "eslint=0 sync=ok jest 45/759 with 1 residualScan assertion fail"
   },
   "filesChanged": [
     "cloudfunctions/_shared/deletionMatrix.js",
