@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（待独立 audit，不声称 passed/merge）
+- state: `in_progress`（待独立 audit 687b6ca，不声称 passed/merge）
 - current: 同轮 processBudget 与 stale lastCheckedAt 已测
 - next: 独立审查复核
 - blockers: none

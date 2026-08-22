@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:06:33.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "183cda8",
+  "head": "687b6ca",
   "current": { "id": "D5", "summary": "同轮 processBudget=5pages 与 stale lastCheckedAt 已测，待独立 audit" },
   "next": "独立审查复核，不标 passed",
   "blockers": [],
