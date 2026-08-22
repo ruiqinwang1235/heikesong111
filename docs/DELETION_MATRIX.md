@@ -1,8 +1,8 @@
-# T0-06 删除处置矩阵与 audit_ledger（草案）
+# T0-06 删除处置矩阵与 audit_ledger
 
-> 状态:仓库内可离线落地的 T0-06A 草案 + T0-06B 子集。  
-> 不是 T0-03 / T0-05 / T0-08 schema 冻结后的终审矩阵。  
-> 不是密钥托管、云日志保留期或备份删除的合规完成证明。
+> 状态:T0-05 / T0-08 schema 冻结后的仓库内终审矩阵。  
+> 不是密钥托管、云日志保留期或备份删除的合规完成证明。  
+> `keyEscrow.hosting=application-placeholder`，不得宣称生产密钥托管已就绪。
 
 ## 1. 伪名主体与密钥托管（占位）
 
@@ -26,48 +26,66 @@
 约束:
 
 - 禁止原始 OPENID、联系方式、地址、自由文本、fileID 进入账本。
-- 应用层只追加:`add` 遇相同 `_id` 视为幂等成功;不提供业务更新/删除。
+- 应用层只追加:`add` 遇相同 `_id` 视为幂等成功; `updateLedger` / `removeLedger` 一律拒绝。
 - **这不是存储层不可变,也不是密码学不可篡改。** 若云数据库没有不可变存储,不得把应用层限制宣称为不可篡改。
 - 客户端不可读写。须在云数据库安全规则中配置 `audit_ledger` / `key_escrow` 对小程序端 `read:false, write:false`。模块内 `source=client` 会拒绝,但不能替代云端 ACL。
+- 删除执行不可回滚,必须二次确认并写入本账本。备份/导出同样受本矩阵约束,当前未接入真实备份管道。
 
-## 3. 集合 × 身份字段 × 自由文本/位置 × 云文件 × 云日志
+## 3. 集合 × 身份字段 × 原始 PII × 云文件 × 保留期
 
-权威数据在 [`cloudfunctions/_shared/deletionMatrix.js`](../cloudfunctions/_shared/deletionMatrix.js)。摘要:
+权威数据在 [`cloudfunctions/_shared/deletionMatrix.js`](../cloudfunctions/_shared/deletionMatrix.js)（`MATRIX_VERSION = 2`）。`residualScan` 只扫描 `scanIdentityFields`。
 
-| 集合 | 身份字段 | 自由文本 / 位置 | 云文件 | 处置 |
-| --- | --- | --- | --- | --- |
-| `users` | `_id`, `openid` | `contactName` | — | 删文档 |
-| `masters` | `_id`, `openid` | `realName` | 资质/头像 | 删文件后删档 |
-| `orders`（用户） | `userOpenid` | `desc` / `address*` / `location` | `photos` | 匿名化为 `subjectId`,清位置与描述 |
-| `orders`（师傅） | `masterOpenid` | `masterName` | — | 师傅侧解除关联 |
-| `listings` | `sellerOpenid` | `title`/`desc` | `photos` | 硬删 |
-| `reviews` | `userOpenid`/`masterOpenid` | `content`（法定保留） | — | 伪名主体;自由文本**未匿名化** |
-| `complaints` | `fromOpenid` | `content`/`handleNote`（法定保留） | — | 仅已关闭;未结投诉阻断 |
-| `member_logs` | `masterId`/`operator` | `masterName`/`note` | — | 账务保留,主体伪名化 |
-| `media_checks` | 路径可能含 openid | — | `fileID` | 商品记录删除;其余置空 fileID |
-| `upload_logs` | `openid` | — | `fileIDs` | 删文件后删文档 |
-| `contact_logs` | `viewerOpenid` | — | — | 删文档 |
-| `deletion_requests` | 旧字段 `openid`/`operator` | `handleNote` | — | 保留工单,清原始标识 |
-| `cron_logs` | — | `error` | — | 系统留痕,不按用户删 |
-| `audit_ledger` | `subjectId` | 禁止自由文本 | — | 服务端追加 |
-| `key_escrow` | `subjectId` | — | — | 密封密文占位 |
-| `config` | `adminOpenids` | — | — | 管理员必须先撤权/交接 |
-| `wx_cloud_logs` | 平台 | 平台 | 平台 | **业务删除无法回收** |
+| 集合 | 身份字段 | 可扫描? | 原始 PII / 自由文本 / 位置 | 云文件 | 保留期 | 法律保留 | 处置 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `users` | `_id`, `openid` | 是 | `phone`, `contactName` | — | 无 | 否 | 删文档 |
+| `masters` | `_id`, `openid` | 是 | `realName`, `phone` | 资质/头像 | 无 | 否 | 删文件后删档 |
+| `orders`（用户） | `userOpenid` | 是 | `desc` / `address*` / `location` / 电话 | `photos` | 服务记录匿名化 | 否 | 匿名化为 `subjectId` |
+| `orders`（师傅） | `masterOpenid` | 是 | `masterName`, `masterPhone` | — | 服务记录匿名化 | 否 | 师傅侧解除关联 |
+| `listings` | `sellerOpenid` | 是 | `title`/`desc`/`sellerDisplayName` | `photos` | 无 | 否 | 硬删 |
+| `reviews` | `userOpenid`/`masterOpenid` | 是 | `content` | — | 法定自由文本 | 是 | 伪名主体;文本**未匿名化** |
+| `complaints` | `fromOpenid` | 是 | `content`/`handleNote` | — | 法定自由文本 | 是 | 仅已关闭;未结投诉阻断 |
+| `member_logs` | `masterId`/`operator` | 是 | `masterName`/`note` | — | 账务凭证 | 是 | 主体伪名化 |
+| `media_checks` | — | 否 | — | `fileID` | 技术痕迹 | 否 | 经宿主记录;cleanupPending 归 T0-05 |
+| `upload_logs` | `openid` | 是 | — | `fileIDs` | 无 | 否 | 删文件后删文档 |
+| `contact_logs` | `viewerOpenid` | 是 | — | — | 无 | 否 | 删文档 |
+| `deletion_requests` | `openid`/`operator`/`lastRunBy`/`execution.operator` | 是 | `handleNote` | — | 工单证据 | 是 | 保留工单,清原始标识 |
+| `cron_logs` | — | 否 | `error` | — | 系统留痕 | 否 | 不按用户删 |
+| `moderation_jobs` | `targetId` | 仅当等于主体 | `lastError` | `fileID` | 审核技术痕迹 | 否 | 伪名 + 置空 fileID,**不删文件** |
+| `moderation_callback_inbox` | — | 否 | `lastError` | — | 回调 capture | 否 | 经 `traceId -> job`;无主体字段 |
+| `moderation_worker_state` | — | 否 | — | — | 系统游标 | 否 | 单例,不按用户删 |
+| `outbox_events` | — | 否 | `cancelReason` | — | 通知 outbox | 否 | 经订单宿主;只有 `masterIdHash` |
+| `moderation_reviews` | `operator`, `targetId` | 是 | `reason` | — | 审核决定审计 | 是 | 伪名主体;reason 未匿名化 |
+| `audit_ledger` | `subjectId`/`actorId` | 否(已是伪名) | 禁止 | — | 追加 3 年 | 否 | 服务端追加 |
+| `key_escrow` | `_id`(subjectId) | 否 | 密封密文 | — | 占位密封 | 否 | 不宣称生产托管 |
+| `config` | `adminOpenids` | 否(执行前阻断) | — | — | 交接闸 | 否 | 管理员必须先撤权 |
+| `wx_cloud_logs` | 平台 | 否 | 平台 | 平台 | **业务无法回收** | 否 | 例外清单 |
 
 法定保留自由文本的残余再识别风险:`free_text_may_still_identify_a_person`。内容安全接口不能替代 PII 识别,也不承诺匿名化。当前 `piiScan` 只是占位,不是检测器。
 
-## 4. Worker 行为
+### 为何部分事件集合不按主体扫描
+
+- `outbox_events` 以订单 `_id` + `targetVersion` 为键,`targetRefs.masterIdHash` 已是哈希,没有原始 OPENID。订单匿名化后 outbox 行保留作通知证据,删除 worker 不得把它当任务队列出队。
+- `moderation_callback_inbox` 只存 `traceId` / payload digest / signature digest,通过 job 关联宿主,没有主体字段。
+- `moderation_worker_state` 是 `_id=default` 的系统游标单例。
+- `moderation_jobs` 的 order/listing `targetId` 是宿主记录 ID;只有师傅资质/头像任务的 `targetId` 可能等于 OPENID,因此按 `targetId` 扫描。
+
+## 4. Worker 与 cron 阶段边界
 
 - 状态:`open` / `running` / `pending_retry` / `executed` / `closed`。
 - 每集合稳定游标(`scanKey` + `_id > afterId`)+ 小批量(默认 50)+ 租约(默认 60s)。
-- 单轮文档预算用尽即停,工单保持可续跑;完成前全集合按原 `OPENID` 做残留核验。
+- 单轮文档预算用尽即停,工单保持可续跑;完成前按矩阵 `scanIdentityFields` 做残留核验。
 - 管理员仍在 `config.adminOpenids` 时阻断,不删数据。
+- `cronTimeout` 阶段互斥:
+  1. 隐私生命周期(完结订单 180 天)
+  2. **删除阶段**:只认领 `deletion_requests`;跳过 `cleanupPending` 文件;不删 `moderation_jobs.fileID`
+  3. **T0-05 媒体清理**:只重试 `media_checks.cleanupPending`;不再重放旧 `applyPending`
+  4. 上传孤儿清理
 - 删除执行不可回滚。旧的 `admin.executeDeletion` 仍保留给既有管理端路径,新申请走 cron worker。
 
-## 5. 明确未完成
+## 5. 明确未完成 / 未验证
 
 - 伪名化密钥的真实托管、轮换、审批、应急恢复。
 - 微信云日志保留期配置与存量平台日志回收。
 - 备份/导出副本按同一矩阵删除。
-- outbox / 审核 / 业务事件 schema 冻结后的矩阵终审。
+- 真实微信云 / AppID / 设备验收。
 - 管理端交接 UI 与双人复核（T1-09）。

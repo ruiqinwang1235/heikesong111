@@ -1,6 +1,8 @@
 // 删除 worker:随机工单上的稳定游标、小批量、租约与完成前残留核验
 // 由 cronTimeout 删除阶段调用;超过 1000 条靠续跑收敛,不在单次 limit(1000) 内假装完成。
 // 管理员主体必须先从 config.adminOpenids 撤权/交接。
+// 本阶段只处理 deletion_requests 工单;不得把 moderation_jobs / outbox_events
+// / callback inbox 当任务队列出队,也不得删除 T0-05 cleanupPending 已认领的文件。
 
 const {
   DELETION_STATUS,
@@ -9,7 +11,8 @@ const {
   LEDGER_DECISION,
   LEDGER_REASON,
   ORDER_USER_CLEAR_FIELDS,
-  SCAN_PLAN
+  SCAN_PLAN,
+  residualScanPlan
 } = require('./deletionMatrix')
 const { appendLedger } = require('./auditLedger')
 const { readEscrowRecord } = require('./keyEscrow')
@@ -65,11 +68,28 @@ function ledgerTargetId(docId, rawOpenid) {
   return String(docId)
 }
 
-async function tryDeleteFiles(deleteFilesStrict, files, failedFiles, tag) {
-  const list = (files || []).filter(Boolean)
+function setPathData(field, value) {
+  const data = {}
+  data[field] = value
+  return data
+}
+
+async function loadReservedCleanupFiles(db) {
+  // T0-05 cleanupPending 文件归媒体清理阶段,删除阶段不得再删同一 fileID。
+  const rows = (await db.collection('media_checks').where({ cleanupPending: true }).limit(100).get()).data
+  return new Set((rows || []).map(row => row.fileID).filter(Boolean))
+}
+
+async function tryDeleteFiles(deleteFilesStrict, files, failedFiles, tag, seen, reserved) {
+  const list = (files || []).filter(Boolean).filter(file => {
+    if (seen && seen.has(file)) return false
+    if (reserved && reserved.has(file)) return false
+    return true
+  })
   if (!list.length) return true
   try {
     await deleteFilesStrict(list)
+    if (seen) list.forEach(file => seen.add(file))
     return true
   } catch (e) {
     failedFiles.push({ tag, count: list.length })
@@ -155,7 +175,7 @@ async function hasRelatedOpenComplaint(db, target) {
 }
 
 async function applyAction(deps, ticket, target, subjectId, step, rows, failedFiles) {
-  const { db, deleteFilesStrict } = deps
+  const { db, deleteFilesStrict, deletedFiles, reservedFiles } = deps
   const summary = ticket.summary || {
     ordersAnonymized: 0,
     masterOrdersAnonymized: 0,
@@ -166,6 +186,8 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
     contactLogsRemoved: 0,
     memberLogsRetained: 0,
     mediaChecksUnlinked: 0,
+    moderationJobsUnlinked: 0,
+    moderationReviewsUnlinked: 0,
     filesDeleted: 0,
     userRemoved: false,
     masterRemoved: false,
@@ -176,12 +198,12 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
 
   for (const row of rows) {
     if (step.action === 'delete_uploads') {
-      if (row.status === 'pending' && !(await tryDeleteFiles(deleteFilesStrict, row.fileIDs, failedFiles, 'upload_logs'))) continue
+      if (row.status === 'pending' && !(await tryDeleteFiles(deleteFilesStrict, row.fileIDs, failedFiles, 'upload_logs', deletedFiles, reservedFiles))) continue
       await db.collection('upload_logs').doc(row._id).remove()
       summary.uploadLogsRemoved++
       if (row.fileIDs && row.fileIDs.length && row.status === 'pending') summary.filesDeleted += row.fileIDs.length
     } else if (step.action === 'delete_listings') {
-      if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'listing photos'))) continue
+      if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'listing photos', deletedFiles, reservedFiles))) continue
       await db.collection('listings').doc(row._id).remove()
       await db.collection('media_checks').where({ targetId: row._id }).remove()
       summary.listingsRemoved++
@@ -191,7 +213,7 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       await db.collection(step.collection).doc(row._id).remove()
       if (step.collection === 'contact_logs') summary.contactLogsRemoved++
     } else if (step.action === 'anonymize_order_user') {
-      if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'order photos'))) continue
+      if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'order photos', deletedFiles, reservedFiles))) continue
       const data = Object.assign({
         userOpenid: subjectId,
         privacyCleaned: true,
@@ -207,9 +229,7 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       })
       summary.masterOrdersAnonymized++
     } else if (step.action === 'unlink_subject') {
-      const data = {}
-      data[step.field] = subjectId
-      await db.collection(step.collection).doc(row._id).update({ data })
+      await db.collection(step.collection).doc(row._id).update({ data: setPathData(step.field, subjectId) })
       summary.reviewsUnlinked++
     } else if (step.action === 'unlink_closed_complaint') {
       if (row.status !== 'closed') continue
@@ -225,11 +245,22 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
         data: { operator: subjectId }
       })
       summary.memberLogsRetained++
+    } else if (step.action === 'unlink_moderation_job') {
+      // 只解绑主体与清空 fileID;绝不删除 job.fileID,也不改 status/outbox。
+      await db.collection('moderation_jobs').doc(row._id).update({
+        data: { targetId: subjectId, fileID: '', deletionUnlinkedAt: db.serverDate() }
+      })
+      summary.moderationJobsUnlinked++
+    } else if (step.action === 'unlink_moderation_review') {
+      await db.collection('moderation_reviews').doc(row._id).update({
+        data: setPathData(step.field, subjectId)
+      })
+      summary.moderationReviewsUnlinked++
     } else if (step.action === 'delete_master') {
       const masterFiles = [].concat(row.qualPhotos || [], row.orphanQualPhotos || [], row.avatarPhoto ? [row.avatarPhoto] : [])
       await db.collection('media_checks').where({ targetId: row._id, status: 'pending' })
         .update({ data: { status: 'superseded' } })
-      if (!(await tryDeleteFiles(deleteFilesStrict, masterFiles, failedFiles, 'masterPhotos'))) continue
+      if (!(await tryDeleteFiles(deleteFilesStrict, masterFiles, failedFiles, 'masterPhotos', deletedFiles, reservedFiles))) continue
       await db.collection('masters').doc(row._id).remove()
       summary.masterRemoved = true
       summary.filesDeleted += masterFiles.filter(Boolean).length
@@ -245,12 +276,15 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       if (left === 0) summary.userRemoved = true
       else failedFiles.push({ tag: 'users.remove', count: 1 })
     } else if (step.action === 'scrub_ticket') {
-      if (row._id === ticket._id) {
-        await db.collection('deletion_requests').doc(row._id).update({
-          data: { openid: '', operator: row.operator ? subjectId : '', lastRunBy: '' }
-        })
-        summary.ticketsScrubbed++
-      }
+      await db.collection('deletion_requests').doc(row._id).update({
+        data: { openid: '', operator: row.operator ? subjectId : '', lastRunBy: row.lastRunBy ? subjectId : '' }
+      })
+      summary.ticketsScrubbed++
+    } else if (step.action === 'scrub_ticket_actor') {
+      await db.collection('deletion_requests').doc(row._id).update({
+        data: setPathData(step.field, subjectId)
+      })
+      summary.ticketsScrubbed++
     }
     handled++
   }
@@ -271,26 +305,11 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
 
 async function residualScan(db, target) {
   const residuals = []
-  const checks = [
-    ['users', '_id'],
-    ['users', 'openid'],
-    ['masters', '_id'],
-    ['masters', 'openid'],
-    ['orders', 'userOpenid'],
-    ['orders', 'masterOpenid'],
-    ['listings', 'sellerOpenid'],
-    ['reviews', 'userOpenid'],
-    ['reviews', 'masterOpenid'],
-    ['complaints', 'fromOpenid'],
-    ['member_logs', 'masterId'],
-    ['member_logs', 'operator'],
-    ['upload_logs', 'openid'],
-    ['contact_logs', 'viewerOpenid'],
-    ['deletion_requests', 'openid']
-  ]
-  for (const pair of checks) {
-    const total = (await db.collection(pair[0]).where({ [pair[1]]: target }).count()).total
-    if (total > 0) residuals.push({ collection: pair[0], field: pair[1], count: total })
+  for (const check of residualScanPlan()) {
+    const filter = {}
+    filter[check.field] = target
+    const total = (await db.collection(check.collection).where(filter).count()).total
+    if (total > 0) residuals.push({ collection: check.collection, field: check.field, count: total })
   }
   return residuals
 }
@@ -398,6 +417,8 @@ async function processTicket(deps, ticket, budgetState) {
 
   ticket.summary = ticket.summary || {}
   ticket.processedTargets = ticket.processedTargets || { orders: [], listings: [], masters: [] }
+  const deletedFiles = new Set()
+  const reservedFiles = await loadReservedCleanupFiles(db)
   let scanIdx = nextScanIndex(ticket)
   let afterId = (ticket.cursor && ticket.cursor.afterId) || null
   let batches = 0
@@ -416,7 +437,7 @@ async function processTicket(deps, ticket, budgetState) {
     }
 
     const handled = await applyAction(
-      { db, deleteFilesStrict },
+      { db, deleteFilesStrict, deletedFiles, reservedFiles },
       ticket, target, subjectId, step, page.rows, failedFiles
     )
     budgetState.left -= page.rows.length
@@ -539,6 +560,10 @@ async function processTicket(deps, ticket, budgetState) {
       retained: [
         'member_logs:accounting_retained_subject_pseudonymized',
         'reviews/closed_complaints:free_text_legal_hold_not_anonymized',
+        'moderation_jobs:technical_trace_unlinked_fileID_cleared_files_not_deleted_here',
+        'moderation_reviews:decision_audit_subject_pseudonymized',
+        'moderation_callback_inbox/outbox_events:no_subject_identity_handled_via_host',
+        'moderation_worker_state:system_cursor_not_subject_scoped',
         'audit_ledger:append_only_pseudonymous',
         'key_escrow:sealed_subject_placeholder_hosting'
       ]

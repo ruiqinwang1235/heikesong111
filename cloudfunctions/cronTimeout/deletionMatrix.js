@@ -1,12 +1,15 @@
-// T0-06A 处置矩阵草案 + 删除/账本枚举目录(受版本控制)
-// 这是当前仓库内集合的草案,不是 T0-03/T0-05/T0-08 schema 冻结后的终审矩阵。
-// 新增业务 schema 必须只使用伪名主体,禁止原始 OPENID/联系方式/地址/自由文本进入
-// audit_ledger;依法保留的自由文本必须单独登记残余再识别风险。
+// T0-06 处置矩阵终审 + 删除/账本枚举目录(受版本控制)
+// 本版在 T0-05 / T0-08 schema 冻结后补齐 moderation_jobs、
+// moderation_callback_inbox、moderation_worker_state、outbox_events、
+// moderation_reviews。新增业务 schema 必须只使用伪名主体,禁止原始
+// OPENID/联系方式/地址/自由文本进入 audit_ledger;依法保留的自由文本
+// 必须单独登记残余再识别风险。
 //
-// 应用层限制 ≠ 密码学不可篡改,也 ≠ 真正不可逆匿名。持有伪名化密钥的数据控制者
-// 仍可把 subjectId 关联回主体。
+// 应用层限制 ≠ 密码学不可篡改,也 ≠ 真正不可逆匿名。持有伪名化密钥的
+// 数据控制者仍可把 subjectId 关联回主体。keyEscrow hosting 仍是
+// application-placeholder,不得宣称生产密钥托管已就绪。
 
-const MATRIX_VERSION = 1
+const MATRIX_VERSION = 2
 
 const DELETION_STATUS = {
   OPEN: 'open',
@@ -91,29 +94,39 @@ const DELETION_MATRIX = [
   {
     collection: 'users',
     identityFields: ['_id', 'openid'],
+    scanIdentityFields: ['_id', 'openid'],
+    rawPiiFields: ['phone', 'contactName'],
     freeTextFields: ['contactName'],
     locationFields: [],
     fileFields: [],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.DELETE_DOC,
     legalHold: false,
+    retention: 'none_delete_doc',
+    handledViaHost: null,
     notes: '档案删除;重新进入小程序会重建空档案'
   },
   {
     collection: 'masters',
     identityFields: ['_id', 'openid'],
+    scanIdentityFields: ['_id', 'openid'],
+    rawPiiFields: ['realName', 'phone'],
     freeTextFields: ['realName', 'rejectReason'],
     locationFields: ['serviceCity'],
     fileFields: ['qualPhotos', 'orphanQualPhotos', 'avatarPhoto'],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.DELETE_DOC,
     legalHold: false,
+    retention: 'none_delete_doc',
+    handledViaHost: null,
     notes: '资质/头像文件删净后删档;城市名单独看不构成直接标识,随档案删除'
   },
   {
     collection: 'orders',
     identityFields: ['userOpenid'],
+    scanIdentityFields: ['userOpenid'],
     role: 'user',
+    rawPiiFields: ['userPhone', 'userName', 'address', 'addressDetail', 'desc', 'location'],
     freeTextFields: ['desc', 'userName', 'address', 'addressDetail'],
     locationFields: ['location', 'address', 'addressDetail'],
     fileFields: ['photos'],
@@ -121,12 +134,16 @@ const DELETION_MATRIX = [
     disposition: DISPOSITION.ANONYMIZE,
     clearFields: ORDER_USER_CLEAR_FIELDS,
     legalHold: false,
+    retention: 'service_record_anonymized',
+    handledViaHost: null,
     notes: '服务记录保留;结构化直接标识、位置、故障描述与照片清除'
   },
   {
     collection: 'orders',
     identityFields: ['masterOpenid'],
+    scanIdentityFields: ['masterOpenid'],
     role: 'master',
+    rawPiiFields: ['masterName', 'masterPhone'],
     freeTextFields: ['masterName'],
     locationFields: [],
     fileFields: [],
@@ -134,44 +151,60 @@ const DELETION_MATRIX = [
     disposition: DISPOSITION.ANONYMIZE,
     clearFields: { masterName: '', masterPhone: '' },
     legalHold: false,
+    retention: 'service_record_anonymized',
+    handledViaHost: null,
     notes: '只处理师傅侧字段;用户侧是对方的服务记录'
   },
   {
     collection: 'listings',
     identityFields: ['sellerOpenid'],
+    scanIdentityFields: ['sellerOpenid'],
+    rawPiiFields: ['sellerDisplayName'],
     freeTextFields: ['title', 'desc', 'brand', 'sellerDisplayName'],
     locationFields: [],
     fileFields: ['photos'],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.DELETE_DOC,
     legalHold: false,
+    retention: 'none_delete_doc',
+    handledViaHost: null,
     notes: '营销内容无对手方法定凭证价值,照片删净后硬删'
   },
   {
     collection: 'reviews',
     identityFields: ['userOpenid', 'masterOpenid'],
+    scanIdentityFields: ['userOpenid', 'masterOpenid'],
+    rawPiiFields: [],
     freeTextFields: ['content'],
     locationFields: [],
     fileFields: [],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.UNLINK_SUBJECT,
     legalHold: LEGAL_HOLD_FREE_TEXT,
+    retention: 'legal_hold_free_text',
+    handledViaHost: null,
     notes: '星级/内容作服务凭证保留;主体改为受控伪名。自由文本未承诺匿名化'
   },
   {
     collection: 'complaints',
     identityFields: ['fromOpenid'],
+    scanIdentityFields: ['fromOpenid'],
+    rawPiiFields: [],
     freeTextFields: ['content', 'handleNote'],
     locationFields: [],
     fileFields: [],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.UNLINK_SUBJECT,
     legalHold: LEGAL_HOLD_FREE_TEXT,
+    retention: 'legal_hold_free_text',
+    handledViaHost: null,
     notes: '仅处理已关闭投诉;未结投诉是阻断项。handleNote 同样是自由文本'
   },
   {
     collection: 'member_logs',
     identityFields: ['masterId', 'operator'],
+    scanIdentityFields: ['masterId', 'operator'],
+    rawPiiFields: ['masterName'],
     freeTextFields: ['masterName', 'note'],
     locationFields: [],
     fileFields: [],
@@ -183,44 +216,60 @@ const DELETION_MATRIX = [
       residualReidentificationRisk: 'amount_time_may_reidentify_with_other_records',
       retainReason: 'offline_membership_accounting'
     },
+    retention: 'legal_accounting',
+    handledViaHost: null,
     notes: '账务凭证保留金额/月数/时间;姓名清除,主体与操作者改为伪名'
   },
   {
     collection: 'media_checks',
     identityFields: [],
+    scanIdentityFields: [],
+    rawPiiFields: [],
     freeTextFields: [],
     locationFields: [],
     fileFields: ['fileID'],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.RETAIN_TECHNICAL,
     legalHold: false,
-    notes: '商品类随 listing 删除;订单/资质保留 traceId,fileID 含 openid 路径须置空'
+    retention: 'technical_legacy_media_trace',
+    handledViaHost: 'listing/order/master host records; cleanupPending files belong to cron media-cleanup phase, not deletion file deletes',
+    notes: '商品类随 listing 删除;订单/资质保留 traceId,fileID 含 openid 路径须置空。不按主体扫描。'
   },
   {
     collection: 'upload_logs',
     identityFields: ['openid'],
+    scanIdentityFields: ['openid'],
+    rawPiiFields: [],
     freeTextFields: [],
     locationFields: [],
     fileFields: ['fileIDs'],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.DELETE_DOC,
     legalHold: false,
+    retention: 'none_delete_doc',
+    handledViaHost: null,
     notes: 'pending 先删登记文件,再删文档'
   },
   {
     collection: 'contact_logs',
     identityFields: ['viewerOpenid'],
+    scanIdentityFields: ['viewerOpenid'],
+    rawPiiFields: [],
     freeTextFields: [],
     locationFields: [],
     fileFields: [],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.DELETE_DOC,
     legalHold: false,
+    retention: 'none_delete_doc',
+    handledViaHost: null,
     notes: '_id 是哈希,按 viewerOpenid 清理'
   },
   {
     collection: 'deletion_requests',
     identityFields: ['openid', 'operator', 'lastRunBy', 'execution.operator'],
+    scanIdentityFields: ['openid', 'operator', 'lastRunBy', 'execution.operator'],
+    rawPiiFields: [],
     freeTextFields: ['handleNote'],
     locationFields: [],
     fileFields: [],
@@ -232,61 +281,163 @@ const DELETION_MATRIX = [
       residualReidentificationRisk: 'legacy_tickets_may_have_stored_raw_openid',
       retainReason: 'deletion_process_evidence'
     },
+    retention: 'ticket_evidence',
+    handledViaHost: null,
     notes: '工单保留;原始 OPENID/操作者改为伪名,随机工单 ID,禁止用 OPENID 作 _id'
   },
   {
     collection: 'cron_logs',
     identityFields: [],
+    scanIdentityFields: [],
+    rawPiiFields: [],
     freeTextFields: ['error'],
     locationFields: [],
     fileFields: [],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.RETAIN_SYSTEM,
     legalHold: false,
+    retention: 'system_ops',
+    handledViaHost: 'system run record, not a subject collection',
     notes: '系统运行留痕,不按用户删;历史 error 字符串可能含残留,平台日志另见例外'
+  },
+  {
+    collection: 'moderation_jobs',
+    identityFields: ['targetId'],
+    scanIdentityFields: ['targetId'],
+    rawPiiFields: [],
+    freeTextFields: ['lastError', 'cleanupLastError'],
+    locationFields: [],
+    fileFields: ['fileID'],
+    cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
+    disposition: DISPOSITION.UNLINK_SUBJECT,
+    legalHold: false,
+    retention: 'technical_moderation_trace',
+    handledViaHost: 'order/listing jobs are keyed by host record id and are not equal to OPENID; only master_avatar/master_qualification targetId may equal the subject',
+    notes: '无 OPENID 字段。master 目标的 targetId 可能等于 OPENID。fileID 云路径可能含 openid。删除阶段只改伪名并置空 fileID,不删文件、不跑 apply/aggregate/outbox,避免与 T0-05 cleanup 双删。'
+  },
+  {
+    collection: 'moderation_callback_inbox',
+    identityFields: [],
+    scanIdentityFields: [],
+    rawPiiFields: [],
+    freeTextFields: ['lastError'],
+    locationFields: [],
+    fileFields: [],
+    cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
+    disposition: DISPOSITION.RETAIN_TECHNICAL,
+    legalHold: false,
+    retention: 'technical_callback_capture',
+    handledViaHost: 'keyed by traceId -> moderation_jobs; payload stored as digest only; no subject identity field',
+    notes: '只存 traceId/payloadDigest/signatureDigest,无 OPENID/fileID。不按主体扫描,也不由删除 worker 出队。'
+  },
+  {
+    collection: 'moderation_worker_state',
+    identityFields: [],
+    scanIdentityFields: [],
+    rawPiiFields: [],
+    freeTextFields: [],
+    locationFields: [],
+    fileFields: [],
+    cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
+    disposition: DISPOSITION.RETAIN_SYSTEM,
+    legalHold: false,
+    retention: 'system_cursor',
+    handledViaHost: 'singleton _id=default worker cursors; no subject data',
+    notes: '审核 worker 游标单例,不按用户删,删除阶段禁止改写。'
+  },
+  {
+    collection: 'outbox_events',
+    identityFields: [],
+    scanIdentityFields: [],
+    rawPiiFields: [],
+    freeTextFields: ['cancelReason'],
+    locationFields: [],
+    fileFields: [],
+    cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
+    disposition: DISPOSITION.RETAIN_TECHNICAL,
+    legalHold: false,
+    retention: 'notification_outbox_via_order',
+    handledViaHost: 'keyed by orderId/targetId (order _id) and hashed masterIdHash; no raw OPENID. Host order anonymization does not delete the outbox row.',
+    notes: 'T0-03/T0-08 事件集合。删除阶段禁止把 outbox 当任务队列处理或按主体删除。'
+  },
+  {
+    collection: 'moderation_reviews',
+    identityFields: ['operator', 'targetId'],
+    scanIdentityFields: ['operator', 'targetId'],
+    rawPiiFields: [],
+    freeTextFields: ['reason'],
+    locationFields: [],
+    fileFields: [],
+    cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
+    disposition: DISPOSITION.UNLINK_SUBJECT,
+    legalHold: {
+      piiScan: 'placeholder_not_a_detector',
+      reviewRequired: true,
+      residualReidentificationRisk: 'free_text_reason_may_still_identify_a_person',
+      retainReason: 'moderation_admin_decision_evidence'
+    },
+    retention: 'moderation_decision_audit',
+    handledViaHost: null,
+    notes: '管理员复核记录。operator 可能是管理员 OPENID;targetId 在师傅目标上可能等于 OPENID。reason 自由文本保留,未匿名化。'
   },
   {
     collection: 'audit_ledger',
     identityFields: ['subjectId', 'actorId'],
+    scanIdentityFields: [],
+    rawPiiFields: [],
     freeTextFields: [],
     locationFields: [],
     fileFields: [],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.SERVER_APPEND_ONLY,
     legalHold: false,
+    retention: 'append_only_3y',
+    handledViaHost: 'already stores only pseudonymous subjectId/actorId; not scannable by raw OPENID',
     notes: '只含伪名主体与枚举码;客户端不可读写;应用层禁止更新/删除,不是密码学不可篡改'
   },
   {
     collection: 'key_escrow',
     identityFields: ['_id'],
+    scanIdentityFields: [],
+    rawPiiFields: [],
     freeTextFields: [],
     locationFields: [],
     fileFields: [],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.ESCROW_SEALED,
     legalHold: false,
-    notes: '密封主体密文。写接口与文档占位,不代表 HSM/轮换/审批已完成'
+    retention: 'sealed_subject_placeholder',
+    handledViaHost: '_id is subjectId (HMAC), not raw OPENID; sealed ciphertext is not residual-scannable',
+    notes: '密封主体密文。写接口与文档占位,hosting=application-placeholder,不代表 HSM/轮换/审批已完成'
   },
   {
     collection: 'config',
     identityFields: ['adminOpenids'],
+    scanIdentityFields: [],
+    rawPiiFields: [],
     freeTextFields: [],
     locationFields: [],
     fileFields: [],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.HANDOVER_THEN_REMOVE,
     legalHold: false,
+    retention: 'admin_handover_gate',
+    handledViaHost: 'array membership is a pre-execution blocker, not a post-executed residual field',
     notes: '管理员删号前必须从 adminOpenids 移除或完成交接,否则阻断'
   },
   {
     collection: 'wx_cloud_logs',
     identityFields: [],
+    scanIdentityFields: [],
+    rawPiiFields: [],
     freeTextFields: ['message'],
     locationFields: [],
     fileFields: [],
     cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     disposition: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
     legalHold: false,
+    retention: 'platform_not_recoverable',
+    handledViaHost: 'WeChat platform logs cannot be recovered by business deletion',
     notes: '微信云日志无法由业务删除流程回收;须在隐私说明中披露保留期与例外'
   }
 ]
@@ -302,9 +453,15 @@ const SCAN_PLAN = [
   { key: 'complaints.fromOpenid', collection: 'complaints', field: 'fromOpenid', action: 'unlink_closed_complaint' },
   { key: 'member_logs.masterId', collection: 'member_logs', field: 'masterId', action: 'retain_member_log' },
   { key: 'member_logs.operator', collection: 'member_logs', field: 'operator', action: 'retain_member_log_operator' },
+  { key: 'moderation_jobs.targetId', collection: 'moderation_jobs', field: 'targetId', action: 'unlink_moderation_job' },
+  { key: 'moderation_reviews.operator', collection: 'moderation_reviews', field: 'operator', action: 'unlink_moderation_review' },
+  { key: 'moderation_reviews.targetId', collection: 'moderation_reviews', field: 'targetId', action: 'unlink_moderation_review' },
   { key: 'masters.openid', collection: 'masters', field: 'openid', action: 'delete_master' },
   { key: 'users._id', collection: 'users', field: '_id', action: 'delete_user' },
-  { key: 'deletion_requests.legacy_openid', collection: 'deletion_requests', field: 'openid', action: 'scrub_ticket' }
+  { key: 'deletion_requests.legacy_openid', collection: 'deletion_requests', field: 'openid', action: 'scrub_ticket' },
+  { key: 'deletion_requests.operator', collection: 'deletion_requests', field: 'operator', action: 'scrub_ticket_actor' },
+  { key: 'deletion_requests.lastRunBy', collection: 'deletion_requests', field: 'lastRunBy', action: 'scrub_ticket_actor' },
+  { key: 'deletion_requests.execution.operator', collection: 'deletion_requests', field: 'execution.operator', action: 'scrub_ticket_actor' }
 ]
 
 function matrixCollections() {
@@ -313,6 +470,39 @@ function matrixCollections() {
 
 function findMatrixRows(collection) {
   return DELETION_MATRIX.filter(row => row.collection === collection)
+}
+
+function residualScanPlan() {
+  const out = []
+  const seen = new Set()
+  for (const row of DELETION_MATRIX) {
+    const fields = Array.isArray(row.scanIdentityFields) ? row.scanIdentityFields : []
+    for (const field of fields) {
+      const key = row.collection + '.' + field
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({ collection: row.collection, field })
+    }
+  }
+  return out
+}
+
+function declaredIdentityFields() {
+  const out = []
+  const seen = new Set()
+  for (const row of DELETION_MATRIX) {
+    for (const field of row.identityFields || []) {
+      const key = row.collection + '.' + field
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({
+        collection: row.collection,
+        field,
+        scannable: (row.scanIdentityFields || []).indexOf(field) >= 0
+      })
+    }
+  }
+  return out
 }
 
 module.exports = {
@@ -328,5 +518,7 @@ module.exports = {
   DELETION_MATRIX,
   SCAN_PLAN,
   matrixCollections,
-  findMatrixRows
+  findMatrixRows,
+  residualScanPlan,
+  declaredIdentityFields
 }

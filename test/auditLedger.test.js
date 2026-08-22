@@ -88,8 +88,11 @@ describe('禁止原始 PII 与应用层追加限制', () => {
   })
 
   test('应用层禁止更新或删除账本记录', () => {
+    const db = fakeDb({ audit_ledger: [] })
     expect(() => updateLedger()).toThrow(/append-only/)
     expect(() => removeLedger()).toThrow(/append-only/)
+    expect(() => updateLedger(db, 'ae_anything', { decision: 'failed' })).toThrow(/append-only/)
+    expect(() => removeLedger(db, 'ae_anything')).toThrow(/append-only/)
   })
 
   test('授权查询按工单还原执行链且不含原始 PII', async () => {

@@ -383,7 +383,9 @@ exports.main = async () => {
       result.privacyCleaned++
     }
 
-    // 3b) 删除工单续跑:随机工单 + 游标/租约/残留核验,超过 1000 条靠多轮收敛
+    // 3b) 删除工单续跑:只认领 deletion_requests,按矩阵游标处理主体数据。
+    //     本阶段不得出队 moderation_jobs / outbox_events / callback inbox,
+    //     也不得删除 cleanupPending 已认领的文件(留给阶段 4)。
     try {
       const del = await runDeletionPhase({
         db,
@@ -397,7 +399,8 @@ exports.main = async () => {
       log.error('deletion phase failed', {}, e)
     }
 
-    // 4) 违规图删除失败的补偿重试:mediaCheckCallback 打了 cleanupPending 的记录
+    // 4) T0-05 违规图删除失败补偿:只处理 media_checks.cleanupPending
+    //    与删除阶段互斥,避免同一 fileID 被两个阶段重复 deleteFile。
     const pendingClean = (await db.collection('media_checks')
       .where({ cleanupPending: true }).limit(20).get()).data
     for (const c of pendingClean) {
