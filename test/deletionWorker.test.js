@@ -188,7 +188,7 @@ describe('超过 1000 条稳定游标续跑', () => {
     fx.reviews = [{ _id: 'o0001', userOpenid: TARGET, masterOpenid: 'm-other', stars: 5, content: '很好' }]
 
     let rounds = 0
-    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 40) {
       rounds += 1
       await runPhase(fx, { docBudget: 200, batchSize: 50 })
     }
@@ -420,7 +420,7 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     expect(left.some(item => item.collection === 'moderation_jobs' && item.field === 'targetId')).toBe(false)
   })
 
-  test('host-linked sweep 消耗 docBudget 并按 hostOffset 续跑', async () => {
+  test('owner 超过 batch 时 host 游标续跑,单轮不解完全部宿主', async () => {
     const fx = baseFx()
     const db = fakeDb(fx)
     const prepared = await seedSubject(db)
@@ -441,14 +441,19 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     }))
     let hostSweepSeen = 0
     let rounds = 0
-    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 30) {
       rounds += 1
       await runPhase(fx, { docBudget: 15, batchSize: 15 })
+      const cursor = fx.deletion_requests[0].cursor || {}
       if (fx.deletion_requests[0].status === 'pending_retry' &&
-          fx.deletion_requests[0].cursor &&
-          fx.deletion_requests[0].cursor.scanKey === 'moderation_jobs.host_linked') {
+          cursor.scanKey === 'moderation_jobs.host_linked') {
         hostSweepSeen += 1
-        expect(fx.deletion_requests[0].cursor.hostOffset).toBeGreaterThan(0)
+        const progressed = (cursor.listIdx || 0) > 0 || !!cursor.hostAfterId || !!cursor.currentHostId
+        expect(progressed).toBe(true)
+        if (cursor.phase === 'processed') {
+          const cleared = fx.moderation_jobs.filter(row => row.fileID === '').length
+          expect(cleared).toBeLessThan(fx.moderation_jobs.length)
+        }
       }
     }
     expect(rounds).toBeGreaterThan(3)
@@ -460,6 +465,55 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
       processedTargets: fx.deletion_requests[0].processedTargets
     })
     expect(left).toEqual([])
+  })
+
+  test('单 host 超过 batch 的 jobs 用 jobAfterId 续跑,不一次扫完', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.users = []
+    fx.orders = [{
+      _id: 'ord-many-jobs',
+      userOpenid: TARGET,
+      status: 'completed',
+      photos: []
+    }]
+    fx.moderation_jobs = Array.from({ length: 40 }, (_, i) => ({
+      _id: 'job-many-' + pad(i + 1),
+      targetType: 'order',
+      targetId: 'ord-many-jobs',
+      fileID: 'cloud://env/orders/' + TARGET + '/many/' + pad(i + 1) + '.jpg',
+      status: 'pass'
+    }))
+    let sawJobCursor = false
+    let prevCleared = 0
+    let maxRoundDelta = 0
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 15, batchSize: 15 })
+      const cursor = fx.deletion_requests[0].cursor || {}
+      const cleared = fx.moderation_jobs.filter(row => row.fileID === '').length
+      const delta = cleared - prevCleared
+      maxRoundDelta = Math.max(maxRoundDelta, delta)
+      prevCleared = cleared
+      if (fx.deletion_requests[0].status === 'pending_retry' &&
+          cursor.scanKey === 'moderation_jobs.host_linked' &&
+          cursor.currentHostId === 'ord-many-jobs' &&
+          cursor.jobAfterId) {
+        sawJobCursor = true
+        expect(cleared).toBeGreaterThan(0)
+        expect(cleared).toBeLessThan(40)
+        expect(delta).toBeGreaterThan(0)
+        expect(delta).toBeLessThanOrEqual(15)
+      }
+    }
+    expect(sawJobCursor).toBe(true)
+    expect(maxRoundDelta).toBeGreaterThan(0)
+    expect(maxRoundDelta).toBeLessThanOrEqual(15)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.every(row => row.fileID === '')).toBe(true)
   })
 
   test('宿主订单/商品审核任务解绑 fileID,无关订单任务不动,T0-05 cleanup 不删文件', async () => {

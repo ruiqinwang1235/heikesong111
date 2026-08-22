@@ -5,14 +5,14 @@
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
   "state": "passed",
-  "updatedAt": "2026-08-22T17:44:42.000Z",
+  "updatedAt": "2026-08-22T17:55:11.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "5856a77",
+  "head": "f96e466",
   "current": {
-    "id": "D3",
-    "summary": "HOST_LINKED_REQUIRED_INDEXES exported and aligned with REQUIRED_INDEXES/manifest"
+    "id": "C5",
+    "summary": "host/job dual-cursor sweep strictly bounded by docBudget"
   },
-  "next": "review session (qiji/claude-opus-5); real console indexes remain unverified",
+  "next": "review session (qiji/claude-opus-5); residual re-read and console indexes unverified",
   "blockers": [],
   "acceptance": [
     {
@@ -116,8 +116,8 @@
       "kind": "check",
       "text": "重复点击、双 worker、批次中断、文件部分失败最终收敛",
       "status": "done",
-      "evidence": "test/deletionWorker.test.js host-linked sweep 消耗 docBudget 并按 hostOffset 续跑",
-      "note": "residualScan is a completion gate and does not consume mutation budget"
+      "evidence": "test/deletionWorker.test.js owner 超过 batch 时 host 游标续跑; 单 host 超过 batch 的 jobs 用 jobAfterId 续跑",
+      "note": "processedTargets+via may rescan the same host; unlink is idempotent. residualScan still re-reads all hosts as a completion gate."
     }
   ],
   "unverified": [
@@ -150,13 +150,18 @@
       "id": "U6",
       "text": "控制台已创建 host-linked 组合索引且查询不再报 -502005",
       "reason": "preflight only proves repository declarations; console indexes unverified"
+    },
+    {
+      "id": "U7",
+      "text": "residualScan completion-gate re-reads all subject hosts in one invocation",
+      "reason": "must finish before executed; paged per query but not mutation-budgeted"
     }
   ],
   "tests": {
     "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache ; node scripts/preflight.js --check",
-    "passed": 761,
+    "passed": 762,
     "failed": 0,
-    "ranAt": "2026-08-22T17:44:42.000Z",
+    "ranAt": "2026-08-22T17:55:11.000Z",
     "suites": 45,
     "eslint": 0,
     "syncShared": "ok",
@@ -166,12 +171,8 @@
   "filesChanged": [
     "cloudfunctions/_shared/deletionMatrix.js",
     "cloudfunctions/_shared/deletionWorker.js",
-    "scripts/preflight.js",
-    "docs/DEPLOYMENT_PREFLIGHT.md",
     "docs/DELETION_MATRIX.md",
-    "README.md",
     "test/deletionWorker.test.js",
-    "test/preflight.test.js",
     "STATUS.md",
     "PROGRESS.json"
   ]

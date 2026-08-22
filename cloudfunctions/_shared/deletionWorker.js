@@ -115,6 +115,26 @@ async function loadReservedCleanupFiles(db) {
   return reserved
 }
 
+const PROCESSED_HOST_KINDS = ['orders', 'listings', 'masters']
+
+function emptyHostLinkedCursor(plan) {
+  return {
+    scanKey: plan.key,
+    phase: 'processed',
+    kindIdx: 0,
+    listIdx: 0,
+    viaIdx: 0,
+    ownerPass: 0,
+    hostAfterId: null,
+    currentHostId: null,
+    jobAfterId: null
+  }
+}
+
+function ownerValueForPass(pass, target, subjectId) {
+  return pass === 1 ? subjectId : target
+}
+
 async function collectHostIdsByOwner(db, ownerValue, viaHosts, pageSize) {
   const ids = []
   for (const via of viaHosts || []) {
@@ -134,7 +154,7 @@ async function collectSubjectHostIds(db, target, options) {
   const pageSize = (plan && plan.hostPageSize) || 100
   const ids = []
   const pt = (options && options.processedTargets) || {}
-  ;['orders', 'listings', 'masters'].forEach(kind => {
+  PROCESSED_HOST_KINDS.forEach(kind => {
     (pt[kind] || []).forEach(id => pushUnique(ids, id))
   })
   ;(await collectHostIdsByOwner(db, target, plan.viaHosts, pageSize)).forEach(id => pushUnique(ids, id))
@@ -143,6 +163,16 @@ async function collectSubjectHostIds(db, target, options) {
   }
   pushUnique(ids, target)
   return ids
+}
+
+async function pageJobsForHost(db, hostId, afterId, limit) {
+  const filter = { targetId: hostId }
+  if (afterId) filter._id = db.command.gt(afterId)
+  const rows = (await db.collection('moderation_jobs').where(filter).orderBy('_id', 'asc').limit(limit).get()).data || []
+  return {
+    rows,
+    next: rows.length === limit ? rows[rows.length - 1]._id : null
+  }
 }
 
 async function unlinkOneModerationJob(db, row, subjectId, subjectOpenid, summary) {
@@ -164,50 +194,154 @@ async function unlinkOneModerationJob(db, row, subjectId, subjectOpenid, summary
   return true
 }
 
-async function unlinkModerationJobsForHost(db, hostId, subjectId, subjectOpenid, summary) {
-  if (!hostId) return 0
-  const plan = HOST_LINKED_SCAN_PLAN[0]
-  const jobPage = (plan && plan.jobPageSize) || 50
-  let afterId = null
-  let handled = 0
-  for (;;) {
-    const filter = { targetId: hostId }
-    if (afterId) filter._id = db.command.gt(afterId)
-    const rows = (await db.collection('moderation_jobs').where(filter).orderBy('_id', 'asc').limit(jobPage).get()).data || []
-    for (const row of rows) {
-      if (await unlinkOneModerationJob(db, row, subjectId, subjectOpenid, summary)) handled++
+async function drainHostJobs(db, cursor, subjectId, subjectOpenid, summary, budgetState, jobPage) {
+  if (!cursor.currentHostId) return 'no-host'
+  while (budgetState.left > 0) {
+    const take = Math.min(jobPage, budgetState.left)
+    const page = await pageJobsForHost(db, cursor.currentHostId, cursor.jobAfterId, take)
+    if (!page.rows.length) {
+      cursor.currentHostId = null
+      cursor.jobAfterId = null
+      return 'host-done'
     }
-    if (rows.length < jobPage) break
-    afterId = rows[rows.length - 1]._id
+    for (const row of page.rows) {
+      await unlinkOneModerationJob(db, row, subjectId, subjectOpenid, summary)
+    }
+    budgetState.left -= page.rows.length
+    if (page.next) {
+      cursor.jobAfterId = page.next
+      if (budgetState.left <= 0) return 'continue'
+    } else {
+      cursor.currentHostId = null
+      cursor.jobAfterId = null
+      return 'host-done'
+    }
   }
-  return handled
+  return 'continue'
+}
+
+function advanceViaCursor(cursor, subjectId, target) {
+  if (cursor.ownerPass === 0 && subjectId && subjectId !== target) {
+    cursor.ownerPass = 1
+    cursor.hostAfterId = null
+    return
+  }
+  cursor.viaIdx = (cursor.viaIdx || 0) + 1
+  cursor.ownerPass = 0
+  cursor.hostAfterId = null
+}
+
+async function nextProcessedHost(ticket, cursor) {
+  for (let hops = 0; hops < PROCESSED_HOST_KINDS.length + 1; hops++) {
+    const kind = PROCESSED_HOST_KINDS[cursor.kindIdx || 0]
+    if (!kind) return null
+    const list = (ticket.processedTargets && ticket.processedTargets[kind]) || []
+    if ((cursor.listIdx || 0) >= list.length) {
+      cursor.kindIdx = (cursor.kindIdx || 0) + 1
+      cursor.listIdx = 0
+      continue
+    }
+    const hostId = list[cursor.listIdx]
+    cursor.listIdx = (cursor.listIdx || 0) + 1
+    return hostId
+  }
+  return null
+}
+
+function isProcessedHost(ticket, hostId) {
+  const pt = ticket.processedTargets || {}
+  return PROCESSED_HOST_KINDS.some(kind => (pt[kind] || []).indexOf(hostId) >= 0)
+}
+
+async function nextViaHost(db, cursor, target, subjectId, plan, ticket) {
+  const viaHosts = plan.viaHosts || []
+  let hops = 0
+  while (hops < 8) {
+    const via = viaHosts[cursor.viaIdx || 0]
+    if (!via) return null
+    const ownerValue = ownerValueForPass(cursor.ownerPass || 0, target, subjectId)
+    if (!ownerValue) {
+      advanceViaCursor(cursor, subjectId, target)
+      hops += 1
+      continue
+    }
+    const page = await pageBy(db, via.collection, via.ownerField, ownerValue, cursor.hostAfterId, 1)
+    hops += 1
+    if (!page.rows.length) {
+      advanceViaCursor(cursor, subjectId, target)
+      continue
+    }
+    const row = page.rows[0]
+    cursor.hostAfterId = row._id
+    const hostId = row[via.hostIdField] || row._id
+    if (isProcessedHost(ticket, hostId)) return { skipped: true }
+    return { hostId }
+  }
+  return { skipped: true }
 }
 
 async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budgetState) {
   const plan = HOST_LINKED_SCAN_PLAN[0]
-  const cursor = (ticket.cursor && ticket.cursor.scanKey === plan.key) ? ticket.cursor : {
-    scanKey: plan.key,
-    hostOffset: 0
-  }
+  const jobPage = (plan && plan.jobPageSize) || 50
+  const cursor = (ticket.cursor && ticket.cursor.scanKey === plan.key)
+    ? Object.assign(emptyHostLinkedCursor(plan), ticket.cursor)
+    : emptyHostLinkedCursor(plan)
   if (!budgetState || budgetState.left <= 0) {
     return { continued: true, cursor }
   }
-  const hostIds = await collectSubjectHostIds(db, target, {
-    subjectId,
-    processedTargets: ticket.processedTargets
-  })
-  let offset = cursor.hostOffset || 0
-  while (offset < hostIds.length && budgetState.left > 0) {
-    const n = await unlinkModerationJobsForHost(db, hostIds[offset], subjectId, target, ticket.summary)
-    budgetState.left -= Math.max(n, 1)
-    offset += 1
+
+  while (budgetState.left > 0) {
+    if (!cursor.currentHostId) {
+      if (cursor.phase === 'processed') {
+        const hostId = await nextProcessedHost(ticket, cursor)
+        if (!hostId) {
+          cursor.phase = 'via'
+          cursor.viaIdx = 0
+          cursor.ownerPass = 0
+          cursor.hostAfterId = null
+          continue
+        }
+        cursor.currentHostId = hostId
+        cursor.jobAfterId = null
+      } else if (cursor.phase === 'via') {
+        const found = await nextViaHost(db, cursor, target, subjectId, plan, ticket)
+        if (!found) {
+          cursor.phase = 'self'
+          cursor.currentHostId = target
+          cursor.jobAfterId = null
+          continue
+        }
+        if (found.skipped) {
+          budgetState.left -= 1
+          continue
+        }
+        cursor.currentHostId = found.hostId
+        cursor.jobAfterId = null
+      } else if (cursor.phase === 'self') {
+        cursor.phase = 'done'
+        break
+      } else {
+        break
+      }
+    }
+
+    const result = await drainHostJobs(
+      db, cursor, subjectId, target, ticket.summary, budgetState, jobPage
+    )
+    if (result === 'continue') return { continued: true, cursor }
+    if (cursor.phase === 'self' && result === 'host-done') {
+      cursor.phase = 'done'
+      break
+    }
   }
-  if (offset < hostIds.length) {
-    return { continued: true, cursor: { scanKey: plan.key, hostOffset: offset } }
+
+  if (cursor.phase !== 'done' || cursor.currentHostId) {
+    return { continued: true, cursor }
   }
-  return { continued: false, cursor: { scanKey: null, afterId: null }, hostCount: hostIds.length }
+  return { continued: false, cursor: { scanKey: null, afterId: null } }
 }
 
+// 完成门只读:按页取宿主/任务,但仍会走完全部宿主。不在 mutation docBudget 内。
 async function residualHostLinkedJobs(db, target, options) {
   const hostIds = await collectSubjectHostIds(db, target, options)
   const plan = HOST_LINKED_SCAN_PLAN[0]
@@ -354,7 +488,6 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       summary.uploadLogsRemoved++
       if (row.fileIDs && row.fileIDs.length && row.status === 'pending') summary.filesDeleted += row.fileIDs.length
     } else if (step.action === 'delete_listings') {
-      await unlinkModerationJobsForHost(db, row._id, subjectId, target, summary)
       if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'listing photos', deletedFiles, reservedFiles))) continue
       await db.collection('listings').doc(row._id).remove()
       // cleanupPending 记录属于 T0-05 媒体清理阶段,保留到阶段 4 再删文件并清标记。
@@ -366,7 +499,6 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       await db.collection(step.collection).doc(row._id).remove()
       if (step.collection === 'contact_logs') summary.contactLogsRemoved++
     } else if (step.action === 'anonymize_order_user') {
-      await unlinkModerationJobsForHost(db, row._id, subjectId, target, summary)
       if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'order photos', deletedFiles, reservedFiles))) continue
       const data = Object.assign({
         userOpenid: subjectId,
@@ -378,7 +510,6 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       if (row.photos) summary.filesDeleted += (row.photos || []).filter(Boolean).length
       rememberHost(processedTargets, 'orders', row._id)
     } else if (step.action === 'anonymize_order_master') {
-      await unlinkModerationJobsForHost(db, row._id, subjectId, target, summary)
       await db.collection('orders').doc(row._id).update({
         data: { masterOpenid: subjectId, masterName: '', masterPhone: '' }
       })
@@ -410,10 +541,6 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       })
       summary.moderationReviewsUnlinked++
     } else if (step.action === 'delete_master') {
-      await unlinkModerationJobsForHost(db, row._id, subjectId, target, summary)
-      if (row.openid && String(row.openid) !== String(row._id)) {
-        await unlinkModerationJobsForHost(db, row.openid, subjectId, target, summary)
-      }
       const masterFiles = [].concat(row.qualPhotos || [], row.orphanQualPhotos || [], row.avatarPhoto ? [row.avatarPhoto] : [])
       await db.collection('media_checks').where({ targetId: row._id, status: 'pending' })
         .update({ data: { status: 'superseded' } })

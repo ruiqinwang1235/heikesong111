@@ -74,7 +74,7 @@
 
 - 状态:`open` / `running` / `pending_retry` / `executed` / `closed`。
 - 每集合稳定游标(`scanKey` + `_id > afterId`)+ 小批量(默认 50)+ 租约(默认 60s)。
-- 单轮文档预算用尽即停,工单保持可续跑。身份扫描与 host-linked sweep 共用 `docBudget`;sweep 按宿主偏移续跑。残留核验是完成门,只读且必须扫完,不消耗 mutation 预算(提前停会漏报或误标完成)。
+- 单轮文档预算用尽即停,工单保持可续跑。身份扫描与 host-linked sweep 共用 `docBudget`。sweep 使用持久 host/job 双游标:先 `processedTargets` 列表,再属主字段每次 1 条宿主,再 `targetId` 等值分页,单 host 上千 jobs 也不会一次扫完。`processedTargets` 与属主分页重建可能重复扫到同一宿主,解绑幂等,这是可接受边界。残留核验是完成门,只读且必须扫完,不消耗 mutation 预算;它会按同一分页契约重新走宿主,不把全表 `moderation_jobs` 一次读入。控制台是否已建组合索引仍未验证。
 - 管理员仍在 `config.adminOpenids` 时阻断,不删数据。
 - `cronTimeout` 阶段互斥:
   1. 隐私生命周期(完结订单 180 天)

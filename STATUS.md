@@ -1,21 +1,20 @@
 # STATUS — T0-06 删除全量与去标识化
 
 - state: passed (offline-verifiable subset)
-- current: host-linked indexes exported and aligned with preflight/manifest
+- current: host/job dual-cursor sweep is strictly budgeted
 - next: review session (qiji/claude-opus-5)
 - blockers: none
 - done/total: 13/13
 - role: implementer
 - model: xai-oauth / grok-4.6
-- unverified: key escrow hosting; platform logs; backups; real cloud/AppID; ledger cloud ACL; console indexes
+- unverified: key escrow hosting; platform logs; backups; real cloud/AppID; ledger ACL; console indexes; residual completion-gate re-reads all hosts
 
-`HOST_LINKED_REQUIRED_INDEXES` 已从 `_shared/deletionMatrix.js` 导出；5 条组合索引与 `scripts/preflight.js` `REQUIRED_INDEXES`、`docs/DEPLOYMENT_PREFLIGHT.md` manifest 一致。`masters._id` 走内置主键。已清理 `.dsh/`、`COORDINATION.md`、`docs/TECHNICAL_REPORT.md` 与 Jest 缓存。
+T0-06 要求单轮严格有界。sweep 不再一次读完全部 owner 页，也不再一次扫完单 host 全部 jobs。身份扫描只记 `processedTargets`，job 解绑走持久 `currentHostId`/`jobAfterId`/`listIdx`/`hostAfterId`。`processedTargets` 与属主分页可能重复扫到同一宿主，解绑幂等。
 
 ```
-eslint .                         → 0
-sync-shared --check              → ok
-jest --runInBand                 → 45 suites / 761 passed
-preflight --check                → 26 pass / 2 fail (expected placeholders: config.appid, config.values)
+eslint .              → 0
+sync-shared --check   → ok
+jest --runInBand      → 45 suites / 762 passed
 ```
 
-父审查原始复跑：eslint=0、sync-check=ok、Jest 45/759 中 1 失败（预执行夹具 residualScan 只期望 host-linked）。未 push。
+未改审查 worktree。未 push。

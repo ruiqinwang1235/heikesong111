@@ -467,9 +467,12 @@ const SCAN_PLAN = [
 // 宿主关联扫描:moderation_jobs.targetId 是订单/商品/师傅文档 ID,不等于被删 OPENID。
 // 查询契约(有界、走索引,禁止全表扫 moderation_jobs):
 //   1. 按宿主集合的属主字段等值分页(orders.userOpenid/masterOpenid、
-//      listings.sellerOpenid、masters._id/openid),每页 100 条;
-//   2. 合并工单 processedTargets 中已处理的宿主 _id(商品硬删后只能靠这份名单);
-//   3. 再按 moderation_jobs.targetId == hostId 等值分页,每页 50 条。
+//      listings.sellerOpenid、masters._id/openid),每轮最多取 1 条宿主;
+//   2. 先走工单 processedTargets(商品硬删后只能靠这份名单),再走属主分页,
+//      最后把主体自身当 hostId;processed+via 可能重复扫到同一宿主,解绑幂等;
+//   3. 再按 moderation_jobs.targetId == hostId 等值分页,每页 min(jobPageSize, 剩余预算)。
+// sweep 持久化 host/job 双游标,单轮 mutation/job-read 不超过 docBudget。
+// 残留核验仍是完成门,会按同一契约重新分页读,不在单轮 mutation 预算内。
 // cleanupPending=true 的 fileID 归 T0-05 媒体清理,残留核验不计为删除阶段失败。
 //
 // 微信云开发:等值 where + 不同字段 orderBy / _id 范围游标必须有组合索引,
