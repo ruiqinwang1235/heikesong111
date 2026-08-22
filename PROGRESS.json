@@ -7,7 +7,7 @@
   "state": "passed",
   "updatedAt": "2026-08-22T17:55:11.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "f96e466",
+  "head": "fbe2336",
   "current": {
     "id": "C5",
     "summary": "host/job dual-cursor sweep strictly bounded by docBudget"
