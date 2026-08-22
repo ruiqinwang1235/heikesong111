@@ -7,7 +7,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:53:14.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "8f4c971",
+  "head": "1ed05bc",
   "current": {
     "id": "C5",
     "summary": "identity pageBy costs 1; pending reserved resume skips full page"
