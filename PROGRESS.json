@@ -7,7 +7,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:12:03.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "e204a71",
+  "head": "8deac2a",
   "current": {
     "id": "C5",
     "summary": "H1-H3/M1-M3/M5 blockers repaired; offline gates green"
