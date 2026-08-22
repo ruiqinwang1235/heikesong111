@@ -41,7 +41,10 @@ const DISCOVERY_BUDGET = Object.freeze({
   slaMinutes: DISCOVERY_SLA_MS / 60000,
   slaClaimed: false,
   runDeadlineMs: RUN_DEADLINE_MS,
-  maxBacklogForSla: SEED_PAGES_PER_RUN * BATCH_SIZE * (DISCOVERY_SLA_MS / 60000)
+  maxBacklogForSla: SEED_PAGES_PER_RUN * BATCH_SIZE * (DISCOVERY_SLA_MS / 60000),
+  // 无 disputeHoldUpdatedAt 的孤立 hold 只走 _id 游标,吞吐=workBudget/min;不宣称 SLA。
+  // 存在任意遗留行则持久 legacy_hold_alarm;数量超过 maxBacklogForSla 则 fail-closed 冻游标。
+  legacyHeldContract: 'cursor-only, no SLA, alarm if any, fail-closed if over maxBacklogForSla'
 })
 const APPLIED_OUTCOMES = Object.freeze([
   OUTCOME.OK, OUTCOME.SET_HOLD, OUTCOME.CLEAR_HOLD, OUTCOME.MANUAL
@@ -746,12 +749,41 @@ async function claimOne(db, check, owner, nowMs, log, result) {
   else result.checked++
 }
 
-function remainingBudget(result, workBudget) {
+function runGuard(result) {
+  if (result.timedOut) return false
   if (result.deadlineAt != null && Date.now() >= Number(result.deadlineAt)) {
     result.timedOut = true
-    return 0
+    return false
   }
+  if (result.timeBudgetMs != null && (Date.now() - Number(result.startedAt || 0)) >= Number(result.timeBudgetMs)) {
+    result.timedOut = true
+    return false
+  }
+  if (result.opBudget != null && (Number(result.opsUsed) || 0) >= Number(result.opBudget)) {
+    result.timedOut = true
+    return false
+  }
+  return true
+}
+
+function remainingBudget(result, workBudget) {
+  if (!runGuard(result)) return 0
   return Math.max(0, workBudget - (Number(result.claimed) || 0))
+}
+
+async function persistProgress(db, result, nowMs, extras) {
+  await saveWorkerState(db, Object.assign({
+    openCursor: result.openCursor,
+    heldCursor: result.heldCursor,
+    capacityAlarm: result.capacityAlarm === true,
+    capacityAlarmAt: result.capacityAlarm ? new Date(nowMs) : null,
+    legacyHeldAlarm: result.legacyHeldAlarm === true,
+    legacyHeldBacklog: Number(result.legacyHeldBacklog) || 0,
+    failClosed: result.failClosed === true,
+    timedOut: result.timedOut === true,
+    timeBudgetMs: result.timeBudgetMs,
+    opsUsed: Number(result.opsUsed) || 0
+  }, extras || {}))
 }
 
 function mergeDueRetryFair(due, retry, budget) {
@@ -811,6 +843,7 @@ async function claimAndProcessDue(db, owner, nowMs, workBudget, log, result) {
 }
 
 const CAPACITY_ALARM_ID = 'capacity_alarm'
+const LEGACY_HOLD_ALARM_ID = 'legacy_hold_alarm'
 
 async function persistCapacityAlarm(db, result, nowMs) {
   const over = result.overCapacity === true
@@ -848,6 +881,19 @@ async function persistCapacityAlarm(db, result, nowMs) {
   }).catch(() => {})
 }
 
+async function persistLegacyHeldAlarm(db, result, nowMs) {
+  const active = (Number(result.legacyHeldBacklog) || 0) > 0
+  result.legacyHeldAlarm = active
+  if (!active) return
+  await writeEvent(db, db, {
+    checkId: LEGACY_HOLD_ALARM_ID,
+    kind: EVENT_KIND.TRIAGE,
+    action: 'legacy_hold_alarm',
+    attempt: 1,
+    outcome: OUTCOME.MANUAL
+  }).catch(() => {})
+}
+
 async function runWorker(opts) {
   const db = opts.db
   const log = opts.log
@@ -856,9 +902,10 @@ async function runWorker(opts) {
   const seedPages = opts.seedPages || SEED_PAGES_PER_RUN
   const workBudget = seedPages * batchSize
   const nowMs = Date.now()
+  const timeBudgetMs = opts.timeBudgetMs == null ? RUN_DEADLINE_MS : Number(opts.timeBudgetMs)
   const deadlineAt = opts.deadlineAt != null
     ? Number(opts.deadlineAt)
-    : nowMs + (opts.runDeadlineMs == null ? RUN_DEADLINE_MS : Number(opts.runDeadlineMs))
+    : nowMs + timeBudgetMs
   const result = {
     seededOpen: 0,
     seededHeld: 0,
@@ -878,6 +925,10 @@ async function runWorker(opts) {
     seedPages,
     freshCheckIds: [],
     deadlineAt,
+    timeBudgetMs,
+    startedAt: nowMs,
+    opsUsed: 0,
+    opBudget: opts.opBudget == null ? seedPages + workBudget : Number(opts.opBudget),
     timedOut: false,
     slaClaimed: false,
     discoveryBudget: {
@@ -889,6 +940,8 @@ async function runWorker(opts) {
       slaMinutes: DISCOVERY_BUDGET.slaMinutes,
       slaClaimed: false,
       runDeadlineMs: RUN_DEADLINE_MS,
+      timeBudgetMs,
+      legacyHeldContract: DISCOVERY_BUDGET.legacyHeldContract,
       maxBacklogForSla: workBudget * DISCOVERY_BUDGET.slaMinutes
     }
   }
@@ -912,36 +965,52 @@ async function runWorker(opts) {
     const heldBacklog = (await db.collection('orders').where({ disputeHold: true }).count()).total
     result.openBacklog = openBacklog
     result.heldBacklog = heldBacklog
+    const heldWithTs = (await db.collection('orders').where({
+      disputeHold: true,
+      disputeHoldUpdatedAt: db.command.gt(new Date(0))
+    }).count()).total
+    result.legacyHeldBacklog = Math.max(0, heldBacklog - heldWithTs)
     result.overCapacity = openBacklog > result.discoveryBudget.maxBacklogForSla ||
       heldBacklog > result.discoveryBudget.maxBacklogForSla
+    result.failClosed = result.overCapacity ||
+      result.legacyHeldBacklog > result.discoveryBudget.maxBacklogForSla
     await persistCapacityAlarm(db, result, nowMs)
-    await seedFreshOpen(db, nowMs, workBudget, result)
-    await seedFreshHeld(db, nowMs, workBudget, result)
+    await persistLegacyHeldAlarm(db, result, nowMs)
+    if (runGuard(result)) await seedFreshOpen(db, nowMs, workBudget, result)
+    if (runGuard(result)) await seedFreshHeld(db, nowMs, workBudget, result)
     let openCursor = state.openCursor
     let heldCursor = state.heldCursor
     for (let page = 0; page < seedPages; page++) {
+      if (!runGuard(result)) break
       openCursor = await seedPage(db, 'open', openCursor, batchSize, result, nowMs)
       heldCursor = await seedPage(db, 'held', heldCursor, batchSize, result, nowMs)
+      result.opsUsed = (Number(result.opsUsed) || 0) + 1
+      result.openCursor = result.failClosed ? state.openCursor : openCursor
+      result.heldCursor = result.failClosed ? state.heldCursor : heldCursor
+      await persistProgress(db, result, nowMs, { openBacklog, heldBacklog })
+      if (opts.timeoutAfterSeedPages != null && page + 1 >= Number(opts.timeoutAfterSeedPages)) {
+        result.timedOut = true
+        result.timeoutInjected = 'after_seed_page'
+        break
+      }
     }
-    // 每轮额外从集合头扫一页:新行插在已保存游标之前时不必等完整轮转。
-    await seedPage(db, 'open', null, batchSize, result, nowMs)
-    await seedPage(db, 'held', null, batchSize, result, nowMs)
-    await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result, workBudget)
-    await claimAndProcessDue(db, owner, nowMs, workBudget, log, result)
-    result.failClosed = result.overCapacity === true
-    result.cursorFrozen = result.failClosed || result.timedOut === true
-    result.openCursor = result.cursorFrozen ? state.openCursor : openCursor
-    result.heldCursor = result.cursorFrozen ? state.heldCursor : heldCursor
-    await saveWorkerState(db, {
-      openCursor: result.openCursor,
-      heldCursor: result.heldCursor,
-      capacityAlarm: result.capacityAlarm === true,
-      capacityAlarmAt: result.capacityAlarm ? new Date(nowMs) : null,
-      failClosed: result.failClosed === true,
-      timedOut: result.timedOut === true,
-      openBacklog,
-      heldBacklog
-    })
+    if (runGuard(result)) {
+      await seedPage(db, 'open', null, batchSize, result, nowMs)
+      await seedPage(db, 'held', null, batchSize, result, nowMs)
+    }
+    if (runGuard(result)) {
+      await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result, workBudget)
+      await claimAndProcessDue(db, owner, nowMs, workBudget, log, result)
+    }
+    result.cursorFrozen = result.failClosed === true
+    if (result.failClosed) {
+      result.openCursor = state.openCursor
+      result.heldCursor = state.heldCursor
+    } else {
+      result.openCursor = openCursor
+      result.heldCursor = heldCursor
+    }
+    await persistProgress(db, result, nowMs, { openBacklog, heldBacklog })
   } catch (e) {
     result.errors++
     if (log) log.error('invariant worker run failed', {}, e)

@@ -4,10 +4,10 @@
   "title": "关键一致性事务化 / 投诉冻结不变量 worker",
   "role": "implementer",
   "state": "in_progress",
-  "updatedAt": "2026-08-22T18:22:33.000Z",
+  "updatedAt": "2026-08-22T18:28:28.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "df4fc19",
-  "current": { "id": "D5", "summary": "撤回 SLA 宣称；deadline/fail-closed/两端 fresh 已测，待独立 audit" },
+  "head": "55cdfd4",
+  "current": { "id": "D5", "summary": "隔离 timestamp D2 + 遗留告警 + 每页游标落盘，待独立 audit" },
   "next": "独立审查复核，不标 passed",
   "blockers": [],
   "acceptance": [
@@ -24,15 +24,15 @@
       "kind": "deliverable",
       "text": "订单投诉创建与 disputeHold 放入同一事务",
       "status": "done",
-      "evidence": "test/complain.test.js holdWrite + after-apply alignOrderHold",
-      "note": "基线+根库对齐"
+      "evidence": "test/complain.test.js holdWrite",
+      "note": "基线"
     },
     {
       "id": "D3",
       "kind": "deliverable",
       "text": "两类操作都使用客户端 requestId 和确定性业务键，响应不确定时可安全重试",
       "status": "done",
-      "evidence": "test/complain.test.js; test/complaintAdmin.test.js",
+      "evidence": "test/complain.test.js",
       "note": "基线"
     },
     {
@@ -48,7 +48,7 @@
       "kind": "deliverable",
       "text": "投诉事务同时写入带确定性 ID 的不变量检查事件，并配置使用复合索引、稳定游标、租约和有界批次的分钟级补偿 worker；记录 lastCheckedAt、异常证据和处置结果，不能依赖现有每小时 cron 才发现孤立状态",
       "status": "done",
-      "evidence": "holdWrite on complain/admin/cron/repair; copies synced including cronTimeout; deadlineAt freeze; failClosed cursor freeze; freshOpen both ends; slaClaimed=false; test/invariant.test.js",
+      "evidence": "D2 isolated timestamp path (m010 behind cursor/outside head); legacyHeldAlarm + fail-closed contract; timeBudgetMs/opBudget/timeoutAfterSeedPages persist-after-page; cronTimeout holdWrite; slaClaimed=false; test/invariant.test.js",
       "note": "5 分钟 SLA 未宣称。待独立 audit，不声称 passed"
     },
     {
@@ -72,7 +72,7 @@
       "kind": "check",
       "text": "任一未结订单投诉都对应 disputeHold=true；故意构造的孤立冻结标志或孤立投诉在 5 分钟内被不变量任务发现，并按可证明规则修复或转人工",
       "status": "done",
-      "evidence": "离线: workBudget/min + capacity fail-closed + deadline freeze; 44/794",
+      "evidence": "timestamp fresh isolated; legacy no-ts alarm/fail-closed; 44/797; slaClaimed=false",
       "note": "撤回 5 分钟 SLA 宣称。真实 P95 见 U3"
     },
     {
@@ -80,31 +80,26 @@
       "kind": "check",
       "text": "用户重复提交、管理员重复点击和云函数响应超时均不会产生重复会员账或重复投诉",
       "status": "done",
-      "evidence": "test/complain.test.js after-apply align; test/complaintAdmin.test.js",
-      "note": "根库对齐 hold"
+      "evidence": "test/complain.test.js; test/complaintAdmin.test.js",
+      "note": "基线"
     }
   ],
   "unverified": [
     { "id": "U1", "text": "真实 wx-server-sdk 多 orderBy/复合索引", "reason": "未连真库" },
     { "id": "U2", "text": "invariantWorker timer/ACL", "reason": "仅 config.json" },
-    { "id": "U3", "text": "5 分钟发现/修复 SLA 预发布 P95", "reason": "已撤回 SLA 宣称；仅有离线 budget/deadline" },
+    { "id": "U3", "text": "5 分钟发现/修复 SLA 预发布 P95", "reason": "已撤回 SLA 宣称" },
     { "id": "U4", "text": "真实 AppID / 云环境 / 真机", "reason": "preflight 占位失败" }
   ],
   "tests": {
     "command": "eslint . && sync-shared --check && jest --runInBand && preflight --check",
-    "passed": 794,
+    "passed": 797,
     "failed": 0,
-    "ranAt": "2026-08-22T18:22:33.000Z",
+    "ranAt": "2026-08-22T18:28:28.000Z",
     "suites": 44,
     "preflight": "27 passed, 2 failed (placeholder AppID/values)"
   },
   "filesChanged": [
     "cloudfunctions/_shared/invariant.js",
-    "cloudfunctions/complain/index.js",
-    "cloudfunctions/admin/index.js",
-    "cloudfunctions/cronTimeout/index.js",
-    "cloudfunctions/cronTimeout/invariant.js",
-    "scripts/sync-shared.js",
     "test/invariant.test.js"
   ]
 }

@@ -557,9 +557,10 @@ describe('稳定 _id 游标与 backlog', () => {
     const first = await runShared(fx, { batchSize: 20 })
     expect(first.result.seedPages).toBe(5)
     expect(first.result.discoveryBudget.itemsPerMinute).toBe(100)
-    expect((fx.invariant_checks || []).length).toBeGreaterThanOrEqual(100)
+    const businessChecks = (rows) => (rows || []).filter(c => c._id !== 'capacity_alarm' && c._id !== 'legacy_hold_alarm')
+    expect(businessChecks(fx.invariant_checks).length).toBeGreaterThanOrEqual(100)
     const second = await runShared(fx, { batchSize: 20 })
-    expect((fx.invariant_checks || []).length).toBe(120)
+    expect(businessChecks(fx.invariant_checks).length).toBe(120)
     expect(second.result.seedPages).toBe(5)
     const minutesNeeded = Math.ceil(120 / first.result.discoveryBudget.itemsPerMinute)
     expect(minutesNeeded).toBeLessThanOrEqual(first.result.discoveryBudget.slaMinutes)
@@ -653,10 +654,17 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
   })
 
-  test('D2: 新孤立 hold 用 disputeHoldUpdatedAt,不被 >limit 的合法旧 hold 挡住', async () => {
-    const invariant = loadInvariant()
+  test('D2: timestamp fresh 独立发现游标后且不在 head page 的新孤立 hold', async () => {
     const orders = []
     const oldTs = new Date(NOW - 10 * 60 * 1000)
+    for (let i = 0; i < 30; i++) {
+      orders.push({
+        _id: 'm' + String(i).padStart(3, '0'),
+        status: 'accepted',
+        disputeHold: true,
+        disputeHoldUpdatedAt: oldTs
+      })
+    }
     for (let i = 0; i < 20; i++) {
       orders.push({
         _id: 'zzz' + String(i).padStart(3, '0'),
@@ -665,18 +673,16 @@ describe('稳定 _id 游标与 backlog', () => {
         disputeHoldUpdatedAt: oldTs
       })
     }
-    orders.push({
-      _id: 'aaa-new-hold',
-      status: 'accepted',
-      disputeHold: true,
-      disputeHoldUpdatedAt: new Date(NOW - 1000)
-    })
+    const target = orders.find(o => o._id === 'm010')
+    target.disputeHoldUpdatedAt = new Date(NOW - 1000)
     const fx = {
       orders,
       complaints: [],
-      invariant_worker_state: [{ _id: 'default', heldCursor: 'zzz010', openCursor: null }]
+      invariant_checks: [],
+      invariant_worker_state: [{ _id: 'default', heldCursor: 'm020', openCursor: null }]
     }
-    const { result } = await runShared(fx, { batchSize: 5, run: { seedPages: 1 } })
+    const { result, seen } = await runShared(fx, { batchSize: 5, run: { seedPages: 1 } })
+    expect(fx.invariant_checks.filter(c => c.targetId === 'm010').length).toBeGreaterThan(0)
     expect(result.freshHeldSelect).toEqual({
       disputeHold: true,
       range: 'disputeHoldUpdatedAt',
@@ -684,11 +690,44 @@ describe('稳定 _id 游标与 backlog', () => {
       direction: 'desc'
     })
     expect(result.freshHeldCandidates).toBe(1)
-    const check = (fx.invariant_checks || []).find(c => c.targetId === 'aaa-new-hold')
-    expect(check).toBeTruthy()
-    expect(check._id).toBe(invariant.makeCheckId('aaa-new-hold'))
-    expect(fx.orders.find(o => o._id === 'aaa-new-hold').disputeHold).toBe(false)
+    expect(seen.some(q => q.name === 'orders' && q.filter && q.filter.disputeHoldUpdatedAt)).toBe(true)
+    expect(fx.orders.find(o => o._id === 'm010').disputeHold).toBe(false)
     expect(result.claimed).toBeLessThanOrEqual(result.discoveryBudget.workBudget)
+    expect(result.slaClaimed).toBe(false)
+  })
+
+  test('无 disputeHoldUpdatedAt 的遗留孤立 hold 持久告警且不宣称 SLA', async () => {
+    const orders = []
+    for (let i = 0; i < 6; i++) {
+      orders.push({ _id: 'legacy' + i, status: 'accepted', disputeHold: true })
+    }
+    const fx = { orders, complaints: [] }
+    const { result } = await runShared(fx, { batchSize: 2, run: { seedPages: 1 } })
+    expect(result.legacyHeldBacklog).toBe(6)
+    expect(result.legacyHeldAlarm).toBe(true)
+    expect(result.slaClaimed).toBe(false)
+    expect(result.discoveryBudget.legacyHeldContract).toMatch(/no SLA/)
+    expect(fx.invariant_events.some(e => e.action === 'legacy_hold_alarm')).toBe(true)
+    expect(fx.invariant_worker_state[0].legacyHeldAlarm).toBe(true)
+  })
+
+  test('遗留 hold 超过容量合同则 fail-closed 冻游标', async () => {
+    const orders = []
+    for (let i = 0; i < 12; i++) {
+      orders.push({ _id: 'L' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: true })
+    }
+    const fx = {
+      orders,
+      complaints: [],
+      invariant_worker_state: [{ _id: 'default', heldCursor: 'L005', openCursor: null }]
+    }
+    const { result } = await runShared(fx, { batchSize: 2, run: { seedPages: 1 } })
+    expect(result.legacyHeldBacklog).toBe(12)
+    expect(result.discoveryBudget.maxBacklogForSla).toBe(10)
+    expect(result.failClosed).toBe(true)
+    expect(result.cursorFrozen).toBe(true)
+    expect(result.slaClaimed).toBe(false)
+    expect(fx.invariant_worker_state[0].heldCursor).toBe('L005')
   })
 
   test('D3: due 已满时 retry 仍分到配额', async () => {
@@ -768,7 +807,12 @@ describe('稳定 _id 游标与 backlog', () => {
   test('到期截止后停止 claim 并持久化游标,不宣称 SLA', async () => {
     const orders = []
     for (let i = 0; i < 20; i++) {
-      orders.push({ _id: 't' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: true })
+      orders.push({
+        _id: 't' + String(i).padStart(3, '0'),
+        status: 'accepted',
+        disputeHold: true,
+        disputeHoldUpdatedAt: new Date(NOW - 10 * 60 * 1000)
+      })
     }
     const fx = {
       orders,
@@ -777,12 +821,40 @@ describe('稳定 _id 游标与 backlog', () => {
     }
     const { result } = await runShared(fx, {
       batchSize: 10,
-      run: { seedPages: 1, deadlineAt: NOW }
+      run: { seedPages: 1, deadlineAt: NOW, timeBudgetMs: 0 }
     })
     expect(result.timedOut).toBe(true)
     expect(result.claimed).toBe(0)
     expect(result.slaClaimed).toBe(false)
     expect(fx.invariant_worker_state[0].heldCursor).toBe('t005')
+    expect(fx.invariant_worker_state[0].timedOut).toBe(true)
+  })
+
+  test('每页 seed 后落盘,注入超时发生在最终 save 前仍保留进度', async () => {
+    const orders = []
+    for (let i = 0; i < 40; i++) {
+      orders.push({
+        _id: 't' + String(i).padStart(3, '0'),
+        status: 'accepted',
+        disputeHold: true,
+        disputeHoldUpdatedAt: new Date(NOW - 10 * 60 * 1000)
+      })
+    }
+    const fx = {
+      orders,
+      complaints: [],
+      invariant_worker_state: [{ _id: 'default', heldCursor: 't005', openCursor: null }]
+    }
+    const { result } = await runShared(fx, {
+      batchSize: 10,
+      run: { seedPages: 3, timeoutAfterSeedPages: 1, timeBudgetMs: 60 * 1000 }
+    })
+    expect(result.timeoutInjected).toBe('after_seed_page')
+    expect(result.timedOut).toBe(true)
+    expect(result.claimed).toBe(0)
+    expect(result.opsUsed).toBe(1)
+    expect(result.slaClaimed).toBe(false)
+    expect(fx.invariant_worker_state[0].heldCursor).toBe('t015')
     expect(fx.invariant_worker_state[0].timedOut).toBe(true)
   })
 
