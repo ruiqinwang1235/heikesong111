@@ -1,0 +1,337 @@
+// T0-04 窄测:确定性 ID、复合查询、租约回写、游标与 after-apply
+const { fakeDb } = require('./stubs/fakeDb')
+
+const NOW = new Date('2026-08-01T12:00:00Z').getTime()
+const STATUSES = ['published', 'accepted', 'pending_confirm', 'completed', 'cancelled']
+const SILENT = { info() {}, warn() {}, error() {} }
+
+function loadInvariant() {
+  jest.resetModules()
+  return require('../cloudfunctions/_shared/invariant')
+}
+
+function wrapQuerySpy(db) {
+  const seen = []
+  const orig = db.collection.bind(db)
+  db.collection = (name) => {
+    const col = orig(name)
+    const origWhere = col.where.bind(col)
+    col.where = (filter) => {
+      seen.push({ name, keys: Object.keys(filter || {}), filter })
+      return origWhere(filter)
+    }
+    return col
+  }
+  return seen
+}
+
+async function runShared(fx, opts = {}) {
+  const invariant = loadInvariant()
+  const db = fakeDb(fx)
+  const seen = wrapQuerySpy(db)
+  const result = await invariant.runWorker(Object.assign({
+    db, log: SILENT, owner: opts.owner || 'invariantWorker', batchSize: opts.batchSize || 20
+  }, opts.run || {}))
+  return { result, seen, invariant, db }
+}
+
+async function complain(fx, event, openid = 'u1') {
+  jest.resetModules()
+  global.__mockDb = fakeDb(fx)
+  global.__mockCtx = { OPENID: openid }
+  const cloudStub = require('wx-server-sdk')
+  cloudStub.openapi = { security: { msgSecCheck: async () => ({}) } }
+  try {
+    const { main } = require('../cloudfunctions/complain/index')
+    return await main(event)
+  } finally {
+    delete cloudStub.openapi
+    delete global.__mockDb
+    delete global.__mockCtx
+  }
+}
+
+async function handleComplaint(fx, event, openid = 'admin-1') {
+  jest.resetModules()
+  global.__mockDb = fakeDb(fx)
+  global.__mockCtx = { OPENID: openid }
+  try {
+    const { main } = require('../cloudfunctions/admin/index')
+    return await main(Object.assign({ action: 'handleComplaint' }, event))
+  } finally {
+    delete global.__mockDb
+    delete global.__mockCtx
+  }
+}
+
+beforeAll(() => { jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate'] }) })
+afterAll(() => { jest.useRealTimers() })
+afterEach(() => {
+  delete global.__failUpdate
+  delete global.__failNextAdd
+  delete global.__failCommit
+  delete global.__failCommitAfterApply
+  jest.setSystemTime(NOW)
+})
+
+describe('makeCheckId / makeEventId 幂等', () => {
+  test('相同输入得到相同 ID,不同订单不碰撞', () => {
+    const invariant = loadInvariant()
+    expect(invariant.makeCheckId('o1')).toBe(invariant.makeCheckId('o1'))
+    expect(invariant.makeCheckId('o1')).not.toBe(invariant.makeCheckId('o2'))
+    const payload = { checkId: 'c1', kind: 'seed', action: 'complaint_created', attempt: 0 }
+    expect(invariant.makeEventId(payload)).toBe(invariant.makeEventId(payload))
+    expect(invariant.makeEventId(payload)).not.toBe(invariant.makeEventId(Object.assign({}, payload, { attempt: 1 })))
+  })
+})
+
+describe('投诉事务 enqueue 同一事件', () => {
+  test('提交写入确定性 check+seed,同 requestId 不重复', async () => {
+    const invariant = loadInvariant()
+    const fx = {
+      orders: [{ _id: 'o1', orderNo: 'N1', status: 'accepted', userOpenid: 'u1', masterOpenid: 'm1' }],
+      complaints: []
+    }
+    const event = { orderId: 'o1', requestId: 'same-evt', content: '师傅迟到两小时未沟通' }
+    const first = await complain(fx, event)
+    const second = await complain(fx, event)
+    expect(first.ok).toBe(true)
+    expect(second.idempotent).toBe(true)
+    const checkId = invariant.makeCheckId('o1')
+    expect(fx.invariant_checks).toHaveLength(1)
+    expect(fx.invariant_checks[0]._id).toBe(checkId)
+    const seedId = invariant.makeEventId({
+      checkId, kind: 'seed', action: 'complaint_created', attempt: 0
+    })
+    expect(fx.invariant_events.filter(e => e._id === seedId)).toHaveLength(1)
+  })
+
+  test('commit-after-apply:投诉/hold/check 已落地则收敛为幂等,不回滚', async () => {
+    const fx = {
+      orders: [{ _id: 'o1', orderNo: 'N1', status: 'accepted', userOpenid: 'u1', masterOpenid: 'm1' }],
+      complaints: []
+    }
+    global.__failCommitAfterApply = true
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const r = await complain(fx, { orderId: 'o1', requestId: 'after-apply', content: '师傅迟到两小时未沟通' })
+    errSpy.mockRestore()
+    expect(r).toMatchObject({ ok: true, idempotent: true })
+    expect(fx.complaints).toHaveLength(1)
+    expect(fx.orders[0].disputeHold).toBe(true)
+    expect(fx.invariant_checks).toHaveLength(1)
+  })
+})
+
+describe('handleComplaint after-apply', () => {
+  test('关投诉事务已提交但响应丢失:幂等成功且 enqueue 检查事件', async () => {
+    const fx = {
+      config: [{ _id: 'app', adminOpenids: ['admin-1'] }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', fromOpenid: 'u1', content: '投诉内容' }],
+      orders: [{ _id: 'o1', status: 'pending_confirm', disputeHold: true }]
+    }
+    global.__failCommitAfterApply = true
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+    const r = await handleComplaint(fx, { complaintId: 'c1', note: '已电话调解' })
+    errSpy.mockRestore()
+    expect(r).toMatchObject({ ok: true, duplicated: true })
+    expect(fx.complaints[0].status).toBe('closed')
+    expect(fx.orders[0].disputeHold).toBe(false)
+    expect(fx.invariant_checks[0].enqueueReason).toBe('complaint_closed')
+  })
+})
+
+describe('发现与修复覆盖全部订单状态', () => {
+  test.each(STATUSES)('open complaint 缺 hold 时 %s 自动 set', async (status) => {
+    const fx = {
+      orders: [{ _id: 'o1', status, disputeHold: false }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open' }]
+    }
+    const { result } = await runShared(fx)
+    expect(result.repairedSet).toBe(1)
+    expect(fx.orders[0].disputeHold).toBe(true)
+  })
+
+  test.each(STATUSES)('孤立 hold 在 %s 自动 clear', async (status) => {
+    const fx = {
+      orders: [{ _id: 'o1', status, disputeHold: true }],
+      complaints: []
+    }
+    const { result } = await runShared(fx)
+    expect(result.repairedClear).toBe(1)
+    expect(fx.orders[0].disputeHold).toBe(false)
+  })
+
+  test('订单缺失的 open complaint -> manual_triage', async () => {
+    const fx = {
+      orders: [],
+      complaints: [{ _id: 'c1', orderId: 'ghost', status: 'open' }]
+    }
+    const { result } = await runShared(fx)
+    expect(result.manualTriage).toBe(1)
+    expect(fx.invariant_checks[0].status).toBe('manual_triage')
+  })
+})
+
+describe('复合查询与 nextRetryAt', () => {
+  test('lease SELECT 含 leaseUntil.lt,未到期租约不会被回收', async () => {
+    const invariant = loadInvariant()
+    const liveId = invariant.makeCheckId('live')
+    const deadId = invariant.makeCheckId('dead')
+    const fx = {
+      orders: [
+        { _id: 'live', status: 'accepted', disputeHold: true },
+        { _id: 'dead', status: 'accepted', disputeHold: true }
+      ],
+      complaints: [],
+      invariant_checks: [
+        {
+          _id: liveId, targetId: 'live', status: 'leased', leaseOwner: 'w-live',
+          leaseUntil: new Date(NOW + 60 * 1000), nextCheckAt: new Date(NOW - 1000),
+          nextRetryAt: invariant.FAR_FUTURE, attempts: 0
+        },
+        {
+          _id: deadId, targetId: 'dead', status: 'leased', leaseOwner: 'w-dead',
+          leaseUntil: new Date(NOW - 1000), nextCheckAt: new Date(NOW - 1000),
+          nextRetryAt: invariant.FAR_FUTURE, attempts: 0
+        }
+      ]
+    }
+    const { result, seen } = await runShared(fx)
+    const leaseSelects = seen.filter(row => row.name === 'invariant_checks' &&
+      row.filter.status === 'leased' && !row.filter._id)
+    expect(leaseSelects.length).toBeGreaterThan(0)
+    expect(leaseSelects.every(row => row.filter.leaseUntil && row.filter.leaseUntil.__cmd === 'lt')).toBe(true)
+    expect(seen.some(row => row.filter.nextRetryAt && row.filter.nextRetryAt.__cmd === 'lt')).toBe(true)
+    expect(seen.some(row => row.filter.nextCheckAt && row.filter.nextCheckAt.__cmd === 'lt')).toBe(true)
+    expect(result.leaseSelect).toEqual({ status: 'leased', range: 'leaseUntil', orderBy: '_id' })
+    expect(result.retrySelect).toEqual({ status: 'queued', range: 'nextRetryAt', orderBy: '_id' })
+    expect(fx.invariant_checks.find(c => c._id === liveId).status).toBe('leased')
+    expect(fx.orders.find(o => o._id === 'live').disputeHold).toBe(true)
+    expect(fx.orders.find(o => o._id === 'dead').disputeHold).toBe(false)
+  })
+
+  test('失败项只走 nextRetryAt,未到期不认领', async () => {
+    const invariant = loadInvariant()
+    const checkId = invariant.makeCheckId('o1')
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: true }],
+      complaints: [],
+      invariant_checks: [{
+        _id: checkId, targetId: 'o1', status: 'queued',
+        nextCheckAt: invariant.FAR_FUTURE,
+        nextRetryAt: new Date(NOW + 60 * 1000),
+        leaseUntil: new Date(0), attempts: 1
+      }]
+    }
+    const { result } = await runShared(fx)
+    expect(result.claimed).toBe(0)
+    expect(fx.orders[0].disputeHold).toBe(true)
+    jest.setSystemTime(NOW + 61 * 1000)
+    const second = await runShared(fx)
+    expect(second.result.retryQueried).toBeGreaterThan(0)
+    expect(fx.orders[0].disputeHold).toBe(false)
+  })
+})
+
+describe('故障注入与租约回写', () => {
+  test('更新失败后按 nextRetryAt 重试成功', async () => {
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open' }]
+    }
+    global.__failUpdate = (col, filter) => col === 'orders' && filter._id === 'o1'
+    const { result } = await runShared(fx)
+    expect(result.failed).toBe(1)
+    expect(fx.orders[0].disputeHold).toBe(false)
+    expect(fx.invariant_checks[0].lastOutcome).toBe('failed')
+    delete global.__failUpdate
+    jest.setSystemTime(NOW + 31 * 1000)
+    const second = await runShared(fx)
+    expect(second.result.repairedSet).toBe(1)
+    expect(fx.orders[0].disputeHold).toBe(true)
+  })
+
+  test('commit-after-apply:成功事务已落地则收敛,不写失败覆盖', async () => {
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: true }],
+      complaints: []
+    }
+    global.__failCommitAfterApply = true
+    const { result } = await runShared(fx)
+    expect(result.repairedClear + (result.checked > 0 ? 1 : 0)).toBeGreaterThan(0)
+    expect(fx.orders[0].disputeHold).toBe(false)
+    expect(fx.invariant_checks[0].status).toBe('settled')
+    expect(fx.invariant_checks[0].lastOutcome).toBe('clear_hold')
+    expect(fx.invariant_events.some(e => e.action === 'check_or_repair_failed')).toBe(false)
+  })
+
+  test('另一 worker 已完成后,失败回写 where 不匹配,不覆盖结果', async () => {
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: true }],
+      complaints: []
+    }
+    global.__failUpdate = (col) => {
+      if (col !== 'orders') return false
+      const row = fx.invariant_checks[0]
+      if (row) {
+        row.status = 'settled'
+        row.leaseOwner = 'other-worker'
+        row.lastOutcome = 'clear_hold'
+        row.lastError = ''
+      }
+      fx.orders[0].disputeHold = false
+      return true
+    }
+    const { result } = await runShared(fx)
+    expect(fx.orders[0].disputeHold).toBe(false)
+    expect(fx.invariant_checks[0].status).toBe('settled')
+    expect(fx.invariant_checks[0].lastOutcome).toBe('clear_hold')
+    expect(fx.invariant_events.some(e => e.action === 'check_or_repair_failed')).toBe(false)
+    expect(result.repairedClear + result.skipped + result.checked).toBeGreaterThan(0)
+  })
+
+  test('两个 worker 并发 claim 只有一个成功', async () => {
+    const invariant = loadInvariant()
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: true }],
+      complaints: []
+    }
+    const db = fakeDb(fx)
+    const [a, b] = await Promise.all([
+      invariant.runWorker({ db, log: SILENT, owner: 'w1', batchSize: 20 }),
+      invariant.runWorker({ db, log: SILENT, owner: 'w2', batchSize: 20 })
+    ])
+    expect(a.claimed + b.claimed).toBe(1)
+    expect(fx.orders[0].disputeHold).toBe(false)
+    expect(fx.invariant_events.filter(e => e.kind === 'repair')).toHaveLength(1)
+  })
+})
+
+describe('稳定 _id 游标与 backlog', () => {
+  test('超过 batch 的孤立 hold 多轮后全部清除', async () => {
+    const orders = []
+    for (let i = 0; i < 25; i++) {
+      orders.push({ _id: 'o' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: true })
+    }
+    const fx = { orders, complaints: [] }
+    for (let i = 0; i < 4; i++) await runShared(fx, { batchSize: 10 })
+    expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
+  })
+
+  test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {
+    const orders = []
+    for (let i = 0; i < 25; i++) {
+      orders.push({ _id: 'o' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: true })
+    }
+    const fx = {
+      orders,
+      complaints: [],
+      invariant_worker_state: [{ _id: 'default', heldCursor: 'o999', openCursor: null }]
+    }
+    await runShared(fx, { batchSize: 10 })
+    expect(fx.orders.filter(o => o.disputeHold === false).length).toBe(10)
+    await runShared(fx, { batchSize: 10 })
+    await runShared(fx, { batchSize: 10 })
+    expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
+  })
+})

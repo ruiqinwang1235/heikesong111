@@ -130,8 +130,9 @@ CI 通过一次 `npm run test:coverage` 执行全量离线测试和覆盖率检�
    - `reviews`:`orderId↑`
    - `complaints`:`orderId↑ + status↑`(投诉单单去重查询)、`fromOpenid↑ + createdAt↓`(24h 限频)、`status↑ + _id↑`(不变量 worker 扫描 open 投诉)
    - `orders`:`disputeHold↑ + _id↑`(不变量 worker 扫描孤立冻结)
-   - `invariant_checks`:`status↑ + nextCheckAt↑ + _id↑`、`status↑ + nextRetryAt↑ + _id↑`、`status↑ + leaseUntil↑ + _id↑`、`targetType↑ + targetId↑`(分钟级投诉/冻结不变量,5 分钟发现 SLA)
+   - `invariant_checks`:`status↑ + nextCheckAt↑ + _id↑`、`status↑ + nextRetryAt↑ + _id↑`、`status↑ + leaseUntil↑ + _id↑`、`targetType↑ + targetId↑`(WHERE 到期字段 + 唯一 `_id` 排序/游标;nextRetryAt 只服务失败退避查询)
    - `invariant_events`:`checkId↑ + _id↑`(确定性 check/repair/triage 事件)
+   - `invariant_worker_state`:`_id` 点查(open/held 种子游标,值为投诉/订单 `_id`)
    - `listings`(买空调频道):**`status↑ + createdAt↓`**(市场"全部"+管理员筛选)、`status↑ + condition↑ + createdAt↓`(新机/二手筛选)、`sellerOpenid↑ + createdAt↓`(我的上架)、`sellerOpenid↑ + status↑`(在售数上限/批量下架/重挂复核)
    - `contact_logs`:`viewerOpenid↑`(仅删号清理用;日常取号额度按 _id 点查)
 5. **建完索引做订单池自检**:管理后台底部点「订单池自检」,它会用与真实订单池完全相同的查询(含第二页翻页)跑一遍——报错说明索引没建对或查询组合不被支持,**不要带着自检失败上线**。有测试数据(建议 25 条以上、跨城市/品类/含过期单)时结果更有说服力

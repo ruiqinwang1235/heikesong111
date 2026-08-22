@@ -36,6 +36,8 @@ const MAX_ATTEMPTS = 5
 const RETRY_BASE_MS = 30 * 1000
 const WORKER_STATE_ID = 'default'
 const EPOCH = new Date(0)
+// 非失败项不进入 retry 队列;失败项把 nextCheckAt 推到该值,只走 nextRetryAt 查询。
+const FAR_FUTURE = new Date('9999-01-01T00:00:00.000Z')
 
 const TRIGGER = Object.freeze({
   functionName: 'invariantWorker',
@@ -47,25 +49,26 @@ const TRIGGER = Object.freeze({
   discoverySlaMs: DISCOVERY_SLA_MS
 })
 
-// 可审查复合查询契约:等值字段 + 一个范围字段,对应声明的复合索引。
+// 可审查复合查询契约:WHERE 等值 + 一个到期范围;ORDER/游标只用唯一 _id,不用可能同值的时间字段。
+// nextCheckAt = 常规巡检到期; nextRetryAt = 失败退避到期(成功项为 FAR_FUTURE,不会误入 retry 查询)。
 const QUERY_CONTRACTS = Object.freeze({
   dueChecks: Object.freeze({
     collection: 'invariant_checks',
     equality: { status: CHECK_STATUS.QUEUED },
     range: 'nextCheckAt',
-    orderBy: 'nextCheckAt'
+    orderBy: '_id'
   }),
   retryChecks: Object.freeze({
     collection: 'invariant_checks',
     equality: { status: CHECK_STATUS.QUEUED },
     range: 'nextRetryAt',
-    orderBy: 'nextRetryAt'
+    orderBy: '_id'
   }),
   expiredLeases: Object.freeze({
     collection: 'invariant_checks',
     equality: { status: CHECK_STATUS.LEASED },
     range: 'leaseUntil',
-    orderBy: 'leaseUntil'
+    orderBy: '_id'
   }),
   openComplaints: Object.freeze({
     collection: 'complaints',
@@ -187,7 +190,7 @@ async function enqueueCheck(store, db, payload) {
       data: {
         status: CHECK_STATUS.QUEUED,
         nextCheckAt: dueAt,
-        nextRetryAt: dueAt,
+        nextRetryAt: FAR_FUTURE,
         complaintId: payload.complaintId || existing.complaintId || '',
         enqueueReason: payload.reason || 'enqueue',
         lastError: '',
@@ -205,7 +208,7 @@ async function enqueueCheck(store, db, payload) {
       complaintId: payload.complaintId || '',
       status: CHECK_STATUS.QUEUED,
       nextCheckAt: dueAt,
-      nextRetryAt: dueAt,
+      nextRetryAt: FAR_FUTURE,
       leaseUntil: EPOCH,
       leaseOwner: '',
       attempts: 0,
@@ -266,15 +269,23 @@ async function readStablePage(db, collectionName, equality, cursorField, cursor,
   return { data: raw, next, wrapped: false }
 }
 
+function expiredLeaseFilter(db, horizon) {
+  return {
+    status: CHECK_STATUS.LEASED,
+    leaseUntil: db.command.lt(horizon)
+  }
+}
+
 async function recoverExpiredLeases(db, _, nowMs, batchSize, result) {
-  const page = await readStablePage(
-    db, 'invariant_checks', { status: CHECK_STATUS.LEASED }, 'leaseUntil',
-    null, batchSize, db.command.lt
-  )
   const horizon = new Date(nowMs)
-  for (const row of page.data) {
-    const until = asDate(row.leaseUntil)
-    if (!until || until.getTime() > horizon.getTime()) continue
+  const filter = expiredLeaseFilter(db, horizon)
+  result.leaseSelect = { status: CHECK_STATUS.LEASED, range: 'leaseUntil', orderBy: '_id' }
+  const page = (await db.collection('invariant_checks')
+    .where(filter)
+    .orderBy('_id', 'asc')
+    .limit(batchSize)
+    .get()).data
+  for (const row of page) {
     const released = await db.collection('invariant_checks').where({
       _id: row._id,
       status: CHECK_STATUS.LEASED,
@@ -285,7 +296,7 @@ async function recoverExpiredLeases(db, _, nowMs, batchSize, result) {
         leaseOwner: '',
         leaseUntil: EPOCH,
         nextCheckAt: new Date(nowMs),
-        nextRetryAt: new Date(nowMs),
+        nextRetryAt: FAR_FUTURE,
         updatedAt: db.serverDate()
       }
     })
@@ -453,12 +464,12 @@ async function processClaimedCheck(db, check, owner, nowMs, log) {
     const nextStatus = decision.outcome === OUTCOME.MANUAL
       ? CHECK_STATUS.MANUAL
       : decision.shouldHold ? CHECK_STATUS.QUEUED : CHECK_STATUS.SETTLED
-    const nextAt = nextStatus === CHECK_STATUS.QUEUED ? new Date(nowMs + RECHECK_MS) : EPOCH
+    const nextCheckAt = nextStatus === CHECK_STATUS.QUEUED ? new Date(nowMs + RECHECK_MS) : EPOCH
     await tx.collection('invariant_checks').doc(check._id).update({
       data: {
         status: nextStatus,
-        nextCheckAt: nextAt,
-        nextRetryAt: nextAt,
+        nextCheckAt,
+        nextRetryAt: FAR_FUTURE,
         leaseOwner: '',
         leaseUntil: EPOCH,
         lastCheckedAt: db.serverDate(),
@@ -474,15 +485,34 @@ async function processClaimedCheck(db, check, owner, nowMs, log) {
     return { outcome: decision.outcome, evidence }
   } catch (e) {
     if (!committed) await rollbackQuietly(tx, log, { checkId: check._id, orderId })
-    const attempts = (Number(check.attempts) || 0) + 1
+    let persisted = null
+    try {
+      persisted = await getOptionalDoc(db.collection('invariant_checks'), check._id)
+    } catch (readError) {
+      if (log) log.error('invariant failure reread failed', { checkId: check._id, orderId }, readError)
+    }
+    if (persisted && persisted.status !== CHECK_STATUS.LEASED) {
+      return {
+        outcome: persisted.lastOutcome || OUTCOME.OK,
+        evidence: persisted.evidence || null,
+        recovered: true
+      }
+    }
+    if (persisted && persisted.leaseOwner && persisted.leaseOwner !== owner) {
+      return { outcome: OUTCOME.SKIPPED, skipped: true }
+    }
+    const attempts = (Number(persisted && persisted.attempts != null ? persisted.attempts : check.attempts) || 0) + 1
     const manual = attempts >= MAX_ATTEMPTS
-    const nextAt = manual ? EPOCH : new Date(nowMs + backoffMs(attempts))
     const lastError = String(e && (e.errMsg || e.message) || e || 'invariant check failed').slice(0, 240)
-    await db.collection('invariant_checks').doc(check._id).update({
+    const released = await db.collection('invariant_checks').where({
+      _id: check._id,
+      status: CHECK_STATUS.LEASED,
+      leaseOwner: owner
+    }).update({
       data: {
         status: manual ? CHECK_STATUS.MANUAL : CHECK_STATUS.QUEUED,
-        nextCheckAt: nextAt,
-        nextRetryAt: nextAt,
+        nextCheckAt: FAR_FUTURE,
+        nextRetryAt: manual ? EPOCH : new Date(nowMs + backoffMs(attempts)),
         leaseOwner: '',
         leaseUntil: EPOCH,
         lastCheckedAt: db.serverDate(),
@@ -502,6 +532,9 @@ async function processClaimedCheck(db, check, owner, nowMs, log) {
         updatedAt: db.serverDate()
       }
     })
+    if (!released || released.stats.updated !== 1) {
+      return { outcome: OUTCOME.SKIPPED, skipped: true }
+    }
     await writeEvent(db, db, {
       checkId: check._id,
       kind: manual ? EVENT_KIND.TRIAGE : EVENT_KIND.CHECK,
@@ -516,13 +549,30 @@ async function processClaimedCheck(db, check, owner, nowMs, log) {
   }
 }
 
+async function readScheduledPage(db, rangeField, horizon, batchSize) {
+  return (await db.collection('invariant_checks').where({
+    status: CHECK_STATUS.QUEUED,
+    [rangeField]: db.command.lt(horizon)
+  }).orderBy('_id', 'asc').limit(batchSize).get()).data
+}
+
 async function claimAndProcessDue(db, owner, nowMs, batchSize, log, result) {
   const horizon = dueHorizon(nowMs)
-  const due = (await db.collection('invariant_checks').where({
-    status: CHECK_STATUS.QUEUED,
-    nextCheckAt: db.command.lt(horizon)
-  }).orderBy('nextCheckAt', 'asc').limit(batchSize).get()).data
-  for (const check of due) {
+  const due = await readScheduledPage(db, 'nextCheckAt', horizon, batchSize)
+  const retry = await readScheduledPage(db, 'nextRetryAt', horizon, batchSize)
+  result.dueQueried = due.length
+  result.retryQueried = retry.length
+  result.dueSelect = { status: CHECK_STATUS.QUEUED, range: 'nextCheckAt', orderBy: '_id' }
+  result.retrySelect = { status: CHECK_STATUS.QUEUED, range: 'nextRetryAt', orderBy: '_id' }
+  const seen = new Set()
+  const merged = []
+  for (const row of due.concat(retry)) {
+    if (seen.has(row._id)) continue
+    seen.add(row._id)
+    merged.push(row)
+    if (merged.length >= batchSize) break
+  }
+  for (const check of merged) {
     const claim = await db.collection('invariant_checks').where({
       _id: check._id,
       status: CHECK_STATUS.QUEUED
@@ -556,6 +606,7 @@ async function runWorker(opts) {
   const log = opts.log
   const owner = opts.owner || 'invariantWorker'
   const batchSize = opts.batchSize || BATCH_SIZE
+  const seedPages = opts.seedPages || 1
   const nowMs = Date.now()
   const result = {
     seededOpen: 0,
@@ -590,8 +641,14 @@ async function runWorker(opts) {
   result.heldCursor = state.heldCursor
   try {
     await recoverExpiredLeases(db, log, nowMs, batchSize, result)
-    result.openCursor = await seedPage(db, 'open', state.openCursor, batchSize, result, nowMs)
-    result.heldCursor = await seedPage(db, 'held', state.heldCursor, batchSize, result, nowMs)
+    let openCursor = state.openCursor
+    let heldCursor = state.heldCursor
+    for (let page = 0; page < seedPages; page++) {
+      openCursor = await seedPage(db, 'open', openCursor, batchSize, result, nowMs)
+      heldCursor = await seedPage(db, 'held', heldCursor, batchSize, result, nowMs)
+    }
+    result.openCursor = openCursor
+    result.heldCursor = heldCursor
     await claimAndProcessDue(db, owner, nowMs, batchSize, log, result)
     await saveWorkerState(db, {
       openCursor: result.openCursor,
@@ -607,7 +664,7 @@ async function runWorker(opts) {
 module.exports = {
   KIND, CHECK_STATUS, EVENT_KIND, OUTCOME,
   BATCH_SIZE, LEASE_MS, RECHECK_MS, DISCOVERY_SLA_MS, MAX_ATTEMPTS,
-  TRIGGER, QUERY_CONTRACTS,
+  FAR_FUTURE, TRIGGER, QUERY_CONTRACTS,
   makeCheckId, makeEventId, enqueueCheck, enqueueComplaintInvariant, writeEvent,
-  runWorker, decideHold
+  expiredLeaseFilter, runWorker, decideHold
 }

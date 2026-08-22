@@ -815,6 +815,12 @@ function checkInvariantContracts(rootDir, checks, sources) {
   if (!shared.includes("status: CHECK_STATUS.QUEUED") || !shared.includes('nextCheckAt')) {
     problems.push('due query status+nextCheckAt')
   }
+  if (!shared.includes('nextRetryAt: db.command.lt') && !shared.includes("[rangeField]: db.command.lt")) {
+    problems.push('retry query nextRetryAt')
+  }
+  if (!shared.includes('leaseUntil: db.command.lt')) {
+    problems.push('expired lease SELECT leaseUntil')
+  }
   if (!complainSource.includes('enqueueComplaintInvariant')) problems.push('complain writes invariant event')
   if (!workerSource.includes('getWXContext') || !workerSource.includes('INVARIANT_WORKER_TOKEN') ||
       !workerSource.includes('invariant-minute') || !workerSource.includes('cloud.timer')) {

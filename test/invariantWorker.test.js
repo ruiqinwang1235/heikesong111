@@ -45,6 +45,7 @@ afterEach(() => {
   delete global.__failUpdate
   delete global.__failNextAdd
   delete global.__failCommit
+  delete global.__failCommitAfterApply
   delete process.env.INVARIANT_WORKER_TOKEN
 })
 
