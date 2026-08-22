@@ -107,6 +107,7 @@ describe('投诉事务 enqueue 同一事件', () => {
   })
 
   test('commit-after-apply:投诉/hold/check 已落地则收敛为幂等,不回滚', async () => {
+    const invariant = loadInvariant()
     const fx = {
       orders: [{ _id: 'o1', orderNo: 'N1', status: 'accepted', userOpenid: 'u1', masterOpenid: 'm1' }],
       complaints: []
@@ -119,10 +120,33 @@ describe('投诉事务 enqueue 同一事件', () => {
     expect(fx.complaints).toHaveLength(1)
     expect(fx.orders[0].disputeHold).toBe(true)
     expect(fx.invariant_checks).toHaveLength(1)
+    const seedId = invariant.makeEventId({
+      checkId: invariant.makeCheckId('o1'), kind: 'seed', action: 'complaint_created', attempt: 0
+    })
+    expect(fx.invariant_events.filter(e => e._id === seedId)).toHaveLength(1)
+    const again = await complain(fx, { orderId: 'o1', requestId: 'after-apply', content: '师傅迟到两小时未沟通' })
+    expect(again.idempotent).toBe(true)
+    expect(fx.complaints).toHaveLength(1)
+    expect(fx.invariant_events.filter(e => e._id === seedId)).toHaveLength(1)
   })
 })
 
-describe('handleComplaint after-apply', () => {
+describe('handleComplaint enqueue', () => {
+  test('关投诉成功路径写入 complaint_closed 检查事件', async () => {
+    const fx = {
+      config: [{ _id: 'app', adminOpenids: ['admin-1'] }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', fromOpenid: 'u1', content: '投诉内容' }],
+      orders: [{ _id: 'o1', status: 'pending_confirm', disputeHold: true }]
+    }
+    const r = await handleComplaint(fx, { complaintId: 'c1', note: '已电话调解' })
+    expect(r).toMatchObject({ ok: true })
+    expect(fx.complaints[0].status).toBe('closed')
+    expect(fx.orders[0].disputeHold).toBe(false)
+    expect(fx.invariant_checks[0]).toMatchObject({
+      targetId: 'o1', status: 'queued', enqueueReason: 'complaint_closed'
+    })
+  })
+
   test('关投诉事务已提交但响应丢失:幂等成功且 enqueue 检查事件', async () => {
     const fx = {
       config: [{ _id: 'app', adminOpenids: ['admin-1'] }],
@@ -211,6 +235,33 @@ describe('复合查询与 nextRetryAt', () => {
     expect(fx.orders.find(o => o._id === 'dead').disputeHold).toBe(false)
   })
 
+  test('大量未到期 lease 不进入 SELECT 候选,只有 leaseUntil<horizon 的一条', async () => {
+    const invariant = loadInvariant()
+    const checks = []
+    const orders = []
+    for (let i = 0; i < 20; i++) {
+      const id = 'f' + String(i).padStart(3, '0')
+      orders.push({ _id: id, status: 'accepted', disputeHold: true })
+      checks.push({
+        _id: invariant.makeCheckId(id), targetId: id, status: 'leased', leaseOwner: 'live',
+        leaseUntil: new Date(NOW + 60 * 1000), nextCheckAt: new Date(NOW - 1000),
+        nextRetryAt: invariant.FAR_FUTURE, attempts: 0
+      })
+    }
+    orders.push({ _id: 'expired', status: 'accepted', disputeHold: true })
+    checks.push({
+      _id: invariant.makeCheckId('expired'), targetId: 'expired', status: 'leased', leaseOwner: 'dead',
+      leaseUntil: new Date(NOW - 1000), nextCheckAt: new Date(NOW - 1000),
+      nextRetryAt: invariant.FAR_FUTURE, attempts: 0
+    })
+    const { result } = await runShared({ orders, complaints: [], invariant_checks: checks }, { batchSize: 20 })
+    expect(result.leaseCandidates).toBe(1)
+    expect(result.leasesRecovered).toBe(1)
+    expect(result.leaseQuery).toEqual({ status: 'leased', leaseUntil: 'lt', orderBy: ['leaseUntil', '_id'] })
+    expect(checks.filter(c => c.targetId !== 'expired').every(c => c.status === 'leased')).toBe(true)
+    expect(orders.find(o => o._id === 'expired').disputeHold).toBe(false)
+  })
+
   test('失败项只走 nextRetryAt,未到期不认领', async () => {
     const invariant = loadInvariant()
     const checkId = invariant.makeCheckId('o1')
@@ -262,8 +313,12 @@ describe('故障注入与租约回写', () => {
     expect(result.repairedClear + (result.checked > 0 ? 1 : 0)).toBeGreaterThan(0)
     expect(fx.orders[0].disputeHold).toBe(false)
     expect(fx.invariant_checks[0].status).toBe('settled')
+    expect(fx.invariant_checks[0].status).not.toBe('queued')
+    expect(fx.invariant_checks[0].status).not.toBe('manual_triage')
     expect(fx.invariant_checks[0].lastOutcome).toBe('clear_hold')
-    expect(fx.invariant_events.some(e => e.action === 'check_or_repair_failed')).toBe(false)
+    expect(fx.invariant_checks[0].lastError).toBe('')
+    expect(fx.invariant_events.filter(e => e.kind === 'repair')).toHaveLength(1)
+    expect(fx.invariant_events.filter(e => e.action === 'check_or_repair_failed')).toHaveLength(0)
   })
 
   test('另一 worker 已完成后,失败回写 where 不匹配,不覆盖结果', async () => {
@@ -324,6 +379,7 @@ describe('catch 不得无条件回写', () => {
     expect(catchBody).not.toMatch(/\.doc\(/)
     expect(catchBody).toContain('updated !== 1')
     expect(catchBody).toContain('getOptionalDoc')
+    expect(catchBody).toContain('isAppliedSuccess')
   })
 })
 
@@ -360,6 +416,26 @@ describe('稳定 _id 游标与 backlog', () => {
     for (let i = 0; i < 5; i++) await runShared(fx, { batchSize: 8 })
     expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
     expect(fx.invariant_checks.every(c => c.status === 'settled' && c.lastOutcome === 'clear_hold')).toBe(true)
+  })
+
+  test('发现预算每轮多页推进:backlog>batch 在 SLA 分钟内全部入队', async () => {
+    const invariant = loadInvariant()
+    expect(invariant.DISCOVERY_BUDGET.itemsPerMinute).toBe(100)
+    expect(invariant.DISCOVERY_BUDGET.maxBacklogForSla).toBe(500)
+    const orders = []
+    for (let i = 0; i < 120; i++) {
+      orders.push({ _id: 'b' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: true })
+    }
+    const fx = { orders, complaints: [] }
+    const first = await runShared(fx, { batchSize: 20 })
+    expect(first.result.seedPages).toBe(5)
+    expect(first.result.discoveryBudget.itemsPerMinute).toBe(100)
+    expect((fx.invariant_checks || []).length).toBe(100)
+    const second = await runShared(fx, { batchSize: 20 })
+    expect((fx.invariant_checks || []).length).toBe(120)
+    expect(second.result.seedPages).toBe(5)
+    const minutesNeeded = Math.ceil(120 / first.result.discoveryBudget.itemsPerMinute)
+    expect(minutesNeeded).toBeLessThanOrEqual(first.result.discoveryBudget.slaMinutes)
   })
 
   test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {

@@ -32,6 +32,17 @@ const BATCH_SIZE = 20
 const LEASE_MS = 2 * 60 * 1000
 const RECHECK_MS = 5 * 60 * 1000
 const DISCOVERY_SLA_MS = 5 * 60 * 1000
+const SEED_PAGES_PER_RUN = 5
+const DISCOVERY_BUDGET = Object.freeze({
+  seedPagesPerRun: SEED_PAGES_PER_RUN,
+  batchSize: BATCH_SIZE,
+  itemsPerMinute: SEED_PAGES_PER_RUN * BATCH_SIZE,
+  slaMinutes: DISCOVERY_SLA_MS / 60000,
+  maxBacklogForSla: SEED_PAGES_PER_RUN * BATCH_SIZE * (DISCOVERY_SLA_MS / 60000)
+})
+const APPLIED_OUTCOMES = Object.freeze([
+  OUTCOME.OK, OUTCOME.SET_HOLD, OUTCOME.CLEAR_HOLD, OUTCOME.MANUAL
+])
 const MAX_ATTEMPTS = 5
 const RETRY_BASE_MS = 30 * 1000
 const WORKER_STATE_ID = 'default'
@@ -280,12 +291,14 @@ async function recoverExpiredLeases(db, _, nowMs, batchSize, result) {
   const horizon = new Date(nowMs)
   const filter = expiredLeaseFilter(db, horizon)
   result.leaseSelect = { status: CHECK_STATUS.LEASED, range: 'leaseUntil', orderBy: ['leaseUntil', '_id'] }
+  result.leaseQuery = { status: CHECK_STATUS.LEASED, leaseUntil: 'lt', orderBy: ['leaseUntil', '_id'] }
   const page = (await db.collection('invariant_checks')
     .where(filter)
     .orderBy('leaseUntil', 'asc')
     .orderBy('_id', 'asc')
     .limit(batchSize)
     .get()).data
+  result.leaseCandidates = page.length
   for (const row of page) {
     const released = await db.collection('invariant_checks').where({
       _id: row._id,
@@ -375,6 +388,12 @@ async function rollbackQuietly(tx, log, fields) {
   try { await tx.rollback() } catch (e) {
     if (log) log.error('invariant transaction rollback failed', fields || {}, e)
   }
+}
+
+function isAppliedSuccess(row) {
+  if (!row || row.status === CHECK_STATUS.LEASED) return false
+  if (APPLIED_OUTCOMES.indexOf(row.lastOutcome) < 0) return false
+  return !row.leaseOwner
 }
 
 function decideHold(order, openCount) {
@@ -492,12 +511,15 @@ async function processClaimedCheck(db, check, owner, nowMs, log) {
     } catch (readError) {
       if (log) log.error('invariant failure reread failed', { checkId: check._id, orderId }, readError)
     }
-    if (persisted && persisted.status !== CHECK_STATUS.LEASED) {
+    if (isAppliedSuccess(persisted)) {
       return {
-        outcome: persisted.lastOutcome || OUTCOME.OK,
+        outcome: persisted.lastOutcome,
         evidence: persisted.evidence || null,
         recovered: true
       }
+    }
+    if (persisted && persisted.status !== CHECK_STATUS.LEASED) {
+      return { outcome: OUTCOME.SKIPPED, skipped: true }
     }
     if (persisted && persisted.leaseOwner && persisted.leaseOwner !== owner) {
       return { outcome: OUTCOME.SKIPPED, skipped: true }
@@ -607,7 +629,7 @@ async function runWorker(opts) {
   const log = opts.log
   const owner = opts.owner || 'invariantWorker'
   const batchSize = opts.batchSize || BATCH_SIZE
-  const seedPages = opts.seedPages || 1
+  const seedPages = opts.seedPages || SEED_PAGES_PER_RUN
   const nowMs = Date.now()
   const result = {
     seededOpen: 0,
@@ -624,7 +646,15 @@ async function runWorker(opts) {
     openCursor: null,
     heldCursor: null,
     discoverySlaMs: DISCOVERY_SLA_MS,
-    trigger: TRIGGER.config
+    trigger: TRIGGER.config,
+    seedPages,
+    discoveryBudget: {
+      seedPagesPerRun: seedPages,
+      batchSize,
+      itemsPerMinute: seedPages * batchSize,
+      slaMinutes: DISCOVERY_BUDGET.slaMinutes,
+      maxBacklogForSla: seedPages * batchSize * DISCOVERY_BUDGET.slaMinutes
+    }
   }
   let state = { openCursor: null, heldCursor: null }
   try {
@@ -664,8 +694,9 @@ async function runWorker(opts) {
 
 module.exports = {
   KIND, CHECK_STATUS, EVENT_KIND, OUTCOME,
-  BATCH_SIZE, LEASE_MS, RECHECK_MS, DISCOVERY_SLA_MS, MAX_ATTEMPTS,
+  BATCH_SIZE, LEASE_MS, RECHECK_MS, DISCOVERY_SLA_MS, SEED_PAGES_PER_RUN,
+  DISCOVERY_BUDGET, MAX_ATTEMPTS, APPLIED_OUTCOMES,
   FAR_FUTURE, TRIGGER, QUERY_CONTRACTS,
   makeCheckId, makeEventId, enqueueCheck, enqueueComplaintInvariant, writeEvent,
-  expiredLeaseFilter, runWorker, decideHold
+  expiredLeaseFilter, isAppliedSuccess, runWorker, decideHold
 }

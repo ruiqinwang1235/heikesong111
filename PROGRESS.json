@@ -4,11 +4,11 @@
   "title": "关键一致性事务化 / 投诉冻结不变量 worker",
   "role": "implementer",
   "state": "in_progress",
-  "updatedAt": "2026-08-22T17:55:20.000Z",
+  "updatedAt": "2026-08-22T17:58:28.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "ee809d6",
-  "current": { "id": "D5", "summary": "复合索引 orderBy + catch 覆盖测试已补，等待复审" },
-  "next": "审查复核：catch 无 doc.update、due/lease orderBy(range,_id)、同值 nextCheckAt 不漏项",
+  "head": "da336ed",
+  "current": { "id": "D5", "summary": "A/B/C/D 回修已测完，等待复审，不声称 passed" },
+  "next": "审查复核 catch 收敛、lease SELECT、5 页发现预算与 after-apply",
   "blockers": [],
   "acceptance": [
     {
@@ -24,8 +24,8 @@
       "kind": "deliverable",
       "text": "订单投诉创建与 disputeHold 放入同一事务",
       "status": "done",
-      "evidence": "cloudfunctions/complain/index.js; test/complain.test.js",
-      "note": "基线已交付"
+      "evidence": "cloudfunctions/complain/index.js; test/complain.test.js; test/invariant.test.js after-apply",
+      "note": "基线+after-apply"
     },
     {
       "id": "D3",
@@ -48,8 +48,8 @@
       "kind": "deliverable",
       "text": "投诉事务同时写入带确定性 ID 的不变量检查事件，并配置使用复合索引、稳定游标、租约和有界批次的分钟级补偿 worker；记录 lastCheckedAt、异常证据和处置结果，不能依赖现有每小时 cron 才发现孤立状态",
       "status": "done",
-      "evidence": "due/retry/lease: where range + orderBy(range,_id); catch 先重读再 where leased+owner 且无 doc.update; test/invariant.test.js 同值 nextCheckAt 25/batch8 不漏项",
-      "note": "不声称审查已接受 / 不 merge"
+      "evidence": "isAppliedSuccess+leased/owner where; expiredLeaseFilter leaseUntil.lt; SEED_PAGES_PER_RUN=5 100/min 500/SLA; nextRetryAt 真实查询; test/invariant.test.js",
+      "note": "c0456c3/785ff84 仍 REWORK；本轮不声称 merge"
     },
     {
       "id": "D6",
@@ -72,37 +72,35 @@
       "kind": "check",
       "text": "任一未结订单投诉都对应 disputeHold=true；故意构造的孤立冻结标志或孤立投诉在 5 分钟内被不变量任务发现，并按可证明规则修复或转人工",
       "status": "done",
-      "evidence": "test/invariant.test.js; 44 suites / 774 passed",
-      "note": "仅离线；真实 5 分钟 P95 见 U3"
+      "evidence": "test/invariant.test.js 发现预算 120>batch 两轮入队; leaseCandidates=1; after-apply 不改 queued/manual; 44/777",
+      "note": "离线吞吐证明；真实 P95 见 U3"
     },
     {
       "id": "C3",
       "kind": "check",
       "text": "用户重复提交、管理员重复点击和云函数响应超时均不会产生重复会员账或重复投诉",
       "status": "done",
-      "evidence": "test/complain.test.js; test/complaintAdmin.test.js; test/invariant.test.js after-apply",
+      "evidence": "test/invariant.test.js handleComplaint enqueue + after-apply; test/complain.test.js",
       "note": "基线+回修"
     }
   ],
   "unverified": [
     { "id": "U1", "text": "真实微信云数据库事务/复合索引选择与 wx-server-sdk@2.6.3 行为", "reason": "无真实云环境" },
     { "id": "U2", "text": "invariantWorker 控制台触发器与 ACL/timer payload", "reason": "仅声明 config.json" },
-    { "id": "U3", "text": "5 分钟发现 SLA 预发布 P95", "reason": "无预发布流量" },
-    { "id": "U4", "text": "真实 AppID / 云环境 / 真机", "reason": "preflight 占位 AppID/模板失败，禁止伪造" }
+    { "id": "U3", "text": "5 分钟发现 SLA 预发布 P95", "reason": "离线只证明 100 条/分钟预算，无真实调度" },
+    { "id": "U4", "text": "真实 AppID / 云环境 / 真机", "reason": "preflight 占位失败，禁止伪造" }
   ],
   "tests": {
-    "command": "npm_config_omit='' TMPDIR=/tmp eslint . && sync-shared --check && jest --runInBand && preflight --check",
-    "passed": 774,
+    "command": "npm_config_omit='' eslint . && sync-shared --check && jest --runInBand && preflight --check",
+    "passed": 777,
     "failed": 0,
-    "ranAt": "2026-08-22T17:55:20.000Z",
+    "ranAt": "2026-08-22T17:58:28.000Z",
     "suites": 44,
     "preflight": "27 passed, 2 failed (config.appid placeholder, config.values)"
   },
   "filesChanged": [
     "cloudfunctions/_shared/invariant.js",
-    "test/stubs/fakeDb.js",
     "test/invariant.test.js",
-    "test/invariantWorker.test.js",
     "PROGRESS.json",
     "STATUS.md"
   ]
