@@ -57,6 +57,7 @@ const REQUIRED_INDEXES = [
   { collection: 'moderation_reviews', fields: [['jobId', 'asc'], ['_id', 'asc']] },
   { collection: 'orders', fields: [['disputeHold', 'asc'], ['_id', 'asc']] },
   { collection: 'complaints', fields: [['status', 'asc'], ['_id', 'asc']] },
+  { collection: 'complaints', fields: [['status', 'asc'], ['createdAt', 'asc'], ['_id', 'asc']] },
   { collection: 'invariant_checks', fields: [['status', 'asc'], ['nextCheckAt', 'asc'], ['_id', 'asc']] },
   { collection: 'invariant_checks', fields: [['status', 'asc'], ['nextRetryAt', 'asc'], ['_id', 'asc']] },
   { collection: 'invariant_checks', fields: [['status', 'asc'], ['leaseUntil', 'asc'], ['_id', 'asc']] },

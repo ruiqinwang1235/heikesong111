@@ -92,6 +92,14 @@ const QUERY_CONTRACTS = Object.freeze({
     equality: { disputeHold: true },
     range: '_id',
     orderBy: '_id'
+  }),
+  // 5 分钟窗口内的新 open 投诉:与 _id 轮转扫描独立,避免新行卡在游标后一整圈。
+  // wx-server-sdk DatabaseQuery.orderBy 可链式叠加,对应复合索引 status+createdAt+_id。
+  freshOpen: Object.freeze({
+    collection: 'complaints',
+    equality: { status: 'open' },
+    range: 'createdAt',
+    orderBy: ['createdAt', '_id']
   })
 })
 
@@ -318,33 +326,56 @@ async function recoverExpiredLeases(db, _, nowMs, batchSize, result) {
   }
 }
 
+async function enqueueOpenRow(db, row, result, nowMs, reason, counterKey) {
+  if (!row.orderId) return
+  const queued = await enqueueCheck(db, db, {
+    orderId: row.orderId,
+    complaintId: row._id,
+    reason,
+    dueAt: new Date(nowMs)
+  })
+  if (queued && !queued.existed) {
+    result[counterKey]++
+    await writeEvent(db, db, {
+      checkId: queued.checkId,
+      kind: EVENT_KIND.SEED,
+      action: reason,
+      attempt: 0,
+      orderId: row.orderId,
+      complaintId: row._id,
+      outcome: OUTCOME.OK
+    })
+  } else if (queued && queued.existed && !queued.leased && !queued.scheduled && !queued.manual) {
+    result[counterKey]++
+  }
+  if (queued && reason === 'seed_fresh_open' && result.freshCheckIds) {
+    result.freshCheckIds.push(queued.checkId)
+  }
+}
+
+async function seedFreshOpen(db, nowMs, limit, result) {
+  const since = new Date(nowMs - DISCOVERY_SLA_MS)
+  const filter = { status: 'open', createdAt: db.command.gt(since) }
+  result.freshOpenSelect = { status: 'open', range: 'createdAt', orderBy: ['createdAt', '_id'] }
+  const page = (await db.collection('complaints')
+    .where(filter)
+    .orderBy('createdAt', 'asc')
+    .orderBy('_id', 'asc')
+    .limit(limit)
+    .get()).data
+  result.freshOpenCandidates = page.length
+  for (const row of page) {
+    await enqueueOpenRow(db, row, result, nowMs, 'seed_fresh_open', 'seededOpen')
+  }
+}
+
 async function seedPage(db, kind, cursor, batchSize, result, nowMs) {
   if (kind === 'open') {
     const page = await readStablePage(
       db, 'complaints', { status: 'open' }, '_id', cursor, batchSize, db.command.gt
     )
     for (const row of page.data) {
-      if (!row.orderId) continue
-      const queued = await enqueueCheck(db, db, {
-        orderId: row.orderId,
-        complaintId: row._id,
-        reason: 'seed_open_complaint',
-        dueAt: new Date(nowMs)
-      })
-      if (queued && !queued.existed) {
-        result.seededOpen++
-        await writeEvent(db, db, {
-          checkId: queued.checkId,
-          kind: EVENT_KIND.SEED,
-          action: 'seed_open_complaint',
-          attempt: 0,
-          orderId: row.orderId,
-          complaintId: row._id,
-          outcome: OUTCOME.OK
-        })
-      } else if (queued && queued.existed && !queued.leased && !queued.scheduled && !queued.manual) {
-        result.seededOpen++
-      }
+      await enqueueOpenRow(db, row, result, nowMs, 'seed_open_complaint', 'seededOpen')
     }
     return page.next
   }
@@ -579,6 +610,42 @@ async function readScheduledPage(db, rangeField, horizon, batchSize) {
   }).orderBy(rangeField, 'asc').orderBy('_id', 'asc').limit(batchSize).get()).data
 }
 
+async function claimOne(db, check, owner, nowMs, log, result) {
+  const claim = await db.collection('invariant_checks').where({
+    _id: check._id,
+    status: CHECK_STATUS.QUEUED
+  }).update({
+    data: {
+      status: CHECK_STATUS.LEASED,
+      leaseOwner: owner,
+      leaseUntil: new Date(nowMs + LEASE_MS),
+      updatedAt: db.serverDate()
+    }
+  })
+  if (claim.stats.updated !== 1) {
+    result.skipped++
+    return
+  }
+  result.claimed++
+  const processed = await processClaimedCheck(db, Object.assign({}, check, {
+    status: CHECK_STATUS.LEASED, leaseOwner: owner
+  }), owner, nowMs, log)
+  if (processed.skipped) result.skipped++
+  else if (processed.outcome === OUTCOME.SET_HOLD) { result.checked++; result.repairedSet++ }
+  else if (processed.outcome === OUTCOME.CLEAR_HOLD) { result.checked++; result.repairedClear++ }
+  else if (processed.outcome === OUTCOME.MANUAL) { result.manualTriage++; result.failed++ }
+  else if (processed.failed) result.failed++
+  else result.checked++
+}
+
+async function claimFreshChecks(db, ids, owner, nowMs, log, result) {
+  for (const id of ids || []) {
+    const check = await getOptionalDoc(db.collection('invariant_checks'), id)
+    if (!check || check.status !== CHECK_STATUS.QUEUED) continue
+    await claimOne(db, check, owner, nowMs, log, result)
+  }
+}
+
 async function claimAndProcessDue(db, owner, nowMs, batchSize, log, result) {
   const horizon = dueHorizon(nowMs)
   const due = await readScheduledPage(db, 'nextCheckAt', horizon, batchSize)
@@ -596,31 +663,7 @@ async function claimAndProcessDue(db, owner, nowMs, batchSize, log, result) {
     if (merged.length >= batchSize) break
   }
   for (const check of merged) {
-    const claim = await db.collection('invariant_checks').where({
-      _id: check._id,
-      status: CHECK_STATUS.QUEUED
-    }).update({
-      data: {
-        status: CHECK_STATUS.LEASED,
-        leaseOwner: owner,
-        leaseUntil: new Date(nowMs + LEASE_MS),
-        updatedAt: db.serverDate()
-      }
-    })
-    if (claim.stats.updated !== 1) {
-      result.skipped++
-      continue
-    }
-    result.claimed++
-    const processed = await processClaimedCheck(db, Object.assign({}, check, {
-      status: CHECK_STATUS.LEASED, leaseOwner: owner
-    }), owner, nowMs, log)
-    if (processed.skipped) result.skipped++
-    else if (processed.outcome === OUTCOME.SET_HOLD) { result.checked++; result.repairedSet++ }
-    else if (processed.outcome === OUTCOME.CLEAR_HOLD) { result.checked++; result.repairedClear++ }
-    else if (processed.outcome === OUTCOME.MANUAL) { result.manualTriage++; result.failed++ }
-    else if (processed.failed) result.failed++
-    else result.checked++
+    await claimOne(db, check, owner, nowMs, log, result)
   }
 }
 
@@ -648,6 +691,7 @@ async function runWorker(opts) {
     discoverySlaMs: DISCOVERY_SLA_MS,
     trigger: TRIGGER.config,
     seedPages,
+    freshCheckIds: [],
     discoveryBudget: {
       seedPagesPerRun: seedPages,
       batchSize,
@@ -672,6 +716,14 @@ async function runWorker(opts) {
   result.heldCursor = state.heldCursor
   try {
     await recoverExpiredLeases(db, log, nowMs, batchSize, result)
+    const openBacklog = (await db.collection('complaints').where({ status: 'open' }).count()).total
+    const heldBacklog = (await db.collection('orders').where({ disputeHold: true }).count()).total
+    result.openBacklog = openBacklog
+    result.heldBacklog = heldBacklog
+    result.overCapacity = openBacklog > result.discoveryBudget.maxBacklogForSla ||
+      heldBacklog > result.discoveryBudget.maxBacklogForSla
+    await seedFreshOpen(db, nowMs, seedPages * batchSize, result)
+    await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result)
     let openCursor = state.openCursor
     let heldCursor = state.heldCursor
     for (let page = 0; page < seedPages; page++) {

@@ -76,6 +76,10 @@ describe('触发器与查询契约', () => {
     expect(invariant.QUERY_CONTRACTS.heldOrders).toMatchObject({
       collection: 'orders', equality: { disputeHold: true }, range: '_id'
     })
+    expect(invariant.QUERY_CONTRACTS.freshOpen).toMatchObject({
+      collection: 'complaints', equality: { status: 'open' }, range: 'createdAt',
+      orderBy: ['createdAt', '_id']
+    })
   })
 
   test('带 OPENID 的客户端调用立即拒绝,不改业务数据', async () => {

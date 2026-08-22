@@ -383,6 +383,28 @@ describe('catch 不得无条件回写', () => {
   })
 })
 
+describe('fakeDb 链式 orderBy 与复合索引一致', () => {
+  test('后一个 orderBy 是 tie-break 而不是覆盖前一个', async () => {
+    const due = new Date(NOW - 1000)
+    const later = new Date(NOW - 500)
+    const fx = {
+      invariant_checks: [
+        { _id: 'z-late', status: 'queued', nextCheckAt: later },
+        { _id: 'b-early', status: 'queued', nextCheckAt: due },
+        { _id: 'a-early', status: 'queued', nextCheckAt: due }
+      ]
+    }
+    const db = fakeDb(fx)
+    const rows = (await db.collection('invariant_checks')
+      .where({ status: 'queued', nextCheckAt: db.command.lt(new Date(NOW)) })
+      .orderBy('nextCheckAt', 'asc')
+      .orderBy('_id', 'asc')
+      .limit(10)
+      .get()).data
+    expect(rows.map(r => r._id)).toEqual(['a-early', 'b-early', 'z-late'])
+  })
+})
+
 describe('稳定 _id 游标与 backlog', () => {
   test('超过 batch 的孤立 hold 多轮后全部清除', async () => {
     const orders = []
@@ -436,6 +458,50 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(second.result.seedPages).toBe(5)
     const minutesNeeded = Math.ceil(120 / first.result.discoveryBudget.itemsPerMinute)
     expect(minutesNeeded).toBeLessThanOrEqual(first.result.discoveryBudget.slaMinutes)
+  })
+
+  test('新 open 投诉不跟 _id 游标整圈排队:本分钟 fresh sweep 入队并打 hold', async () => {
+    const oldCreated = new Date(NOW - 10 * 60 * 1000)
+    const complaints = []
+    const orders = []
+    for (let i = 0; i < 40; i++) {
+      const id = 'm' + String(i).padStart(3, '0')
+      complaints.push({ _id: id, orderId: 'old-' + id, status: 'open', createdAt: oldCreated })
+      orders.push({ _id: 'old-' + id, status: 'accepted', disputeHold: true })
+    }
+    complaints.push({
+      _id: 'aaa-new', orderId: 'new-order', status: 'open', createdAt: new Date(NOW - 1000)
+    })
+    orders.push({ _id: 'new-order', status: 'accepted', disputeHold: false })
+    const fx = {
+      orders,
+      complaints,
+      invariant_worker_state: [{ _id: 'default', openCursor: 'm020', heldCursor: null }]
+    }
+    const { result } = await runShared(fx, { batchSize: 10, run: { seedPages: 1 } })
+    expect(result.freshOpenCandidates).toBe(1)
+    expect(result.freshOpenSelect).toEqual({
+      status: 'open', range: 'createdAt', orderBy: ['createdAt', '_id']
+    })
+    expect(fx.orders.find(o => o._id === 'new-order').disputeHold).toBe(true)
+    expect(result.discoveryBudget.slaMinutes).toBe(5)
+  })
+
+  test('backlog 超过 SLA 容量时置 overCapacity,不假装 5 分钟能扫完', async () => {
+    const complaints = []
+    const orders = []
+    for (let i = 0; i < 12; i++) {
+      const id = 'c' + String(i).padStart(3, '0')
+      complaints.push({ _id: id, orderId: 'o' + id, status: 'open', createdAt: new Date(NOW - 10 * 60 * 1000) })
+      orders.push({ _id: 'o' + id, status: 'accepted', disputeHold: false })
+    }
+    const { result } = await runShared(
+      { orders, complaints },
+      { batchSize: 2, run: { seedPages: 1 } }
+    )
+    expect(result.discoveryBudget.maxBacklogForSla).toBe(10)
+    expect(result.openBacklog).toBe(12)
+    expect(result.overCapacity).toBe(true)
   })
 
   test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {
