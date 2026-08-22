@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（C2/C2b blocked；不声称 passed/merge）
+- state: `in_progress`（C2/C2b blocked 5053bbb；不声称 passed/merge）
 - current: C2b blocked
 - next: 独立审查 lease/event/close-race
 - blockers: C2b 缺预发布 5 分钟 P95

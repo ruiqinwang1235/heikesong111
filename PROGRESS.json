@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T19:11:19.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "0f1173d",
+  "head": "5053bbb",
   "current": { "id": "C2b", "summary": "C2/C2b 保持 blocked；triage 条件更新+关单竞态已修" },
   "next": "独立审查 lease/event/close-race；C2/C2b 待预发布 P95",
   "blockers": [
