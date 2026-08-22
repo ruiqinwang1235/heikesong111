@@ -655,6 +655,35 @@ describe('稳定 _id 游标与 backlog', () => {
       expect(repaired || triaged || queued).toBe(true)
     })
     expect(orders.filter(o => o.disputeHold === true).length).toBe(result.repairedSet)
+    const manuals = business.filter(c => c.status === 'manual_triage')
+    manuals.forEach(c => {
+      const hasOpen = complaints.some(row => row.orderId === c.targetId && row.status === 'open')
+      if (hasOpen) expect(orders.find(o => o._id === c.targetId).disputeHold).toBe(true)
+    })
+  })
+
+  test('转人工前先 ensureHold:超时未 claim 的 open 也必须 hold=true', async () => {
+    const complaints = []
+    const orders = []
+    for (let i = 0; i < 12; i++) {
+      const id = 'c' + String(i).padStart(3, '0')
+      complaints.push({ _id: id, orderId: 'o' + id, status: 'open', createdAt: new Date(NOW - 1000) })
+      orders.push({ _id: 'o' + id, status: 'accepted', disputeHold: false })
+    }
+    const fx = { orders, complaints }
+    const { result } = await runShared(fx, {
+      batchSize: 2,
+      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+    })
+    expect(result.timedOut).toBe(true)
+    expect(result.claimed).toBe(0)
+    expect(result.triagedUnclaimed).toBeGreaterThan(0)
+    expect(result.claimed + result.triagedUnclaimed).toBeLessThanOrEqual(result.discoveryBudget.workBudget)
+    const manuals = (fx.invariant_checks || []).filter(c => c.targetType === 'order' && c.status === 'manual_triage')
+    expect(manuals.length).toBe(result.triagedUnclaimed)
+    manuals.forEach(c => {
+      expect(orders.find(o => o._id === c.targetId).disputeHold).toBe(true)
+    })
   })
 
   test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {

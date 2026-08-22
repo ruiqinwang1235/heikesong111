@@ -928,15 +928,25 @@ async function markCheckManual(db, checkId, evidence) {
   })
 }
 
+function leftoverAccount(result, workBudget) {
+  return Math.max(0, workBudget - (Number(result.claimed) || 0) - (Number(result.triagedUnclaimed) || 0))
+}
+
 async function triageUnclaimedSeeded(db, result, nowMs, workBudget) {
   const ids = result.freshCheckIds || []
   for (const checkId of ids) {
-    if (remainingBudget(result, workBudget) <= 0) break
+    if (leftoverAccount(result, workBudget) <= 0) break
     const check = await getOptionalDoc(db.collection('invariant_checks'), checkId)
     if (!check || check.status !== CHECK_STATUS.QUEUED) continue
     if (check.lastOutcome || check.lastCheckedAt || (Number(check.attempts) || 0) > 0) continue
+    const openCount = (await db.collection('complaints')
+      .where({ orderId: check.targetId, status: 'open' }).count()).total
+    if (openCount <= 0) continue
+    const order = await getOptionalDoc(db.collection('orders'), check.targetId)
+    if (order && order.disputeHold === true) continue
+    await ensureHoldOnRoot(db, check.targetId)
     await markCheckManual(db, checkId, {
-      rule: 'budget_unclaimed',
+      rule: 'budget_unclaimed_set_hold',
       orderId: check.targetId,
       openBacklog: result.openBacklog,
       heldBacklog: result.heldBacklog
@@ -1053,9 +1063,7 @@ async function runWorker(opts) {
       await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result, workBudget)
       await claimAndProcessDue(db, owner, nowMs, workBudget, log, result)
     }
-    if (runGuard(result)) {
-      await triageUnclaimedSeeded(db, result, nowMs, workBudget)
-    }
+    await triageUnclaimedSeeded(db, result, nowMs, workBudget)
     result.cursorFrozen = false
     result.openCursor = openCursor
     result.heldCursor = heldCursor
