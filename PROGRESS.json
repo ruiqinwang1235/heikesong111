@@ -1,0 +1,115 @@
+{
+  "schema": "cloud-progress/v1",
+  "taskId": "T0-04",
+  "title": "关键一致性事务化 / 投诉冻结不变量 worker",
+  "role": "implementer",
+  "state": "passed",
+  "updatedAt": "2026-08-22T17:41:07.000Z",
+  "branch": "codex/t004-invariant-worker",
+  "head": "3f4ae8b",
+  "current": { "id": "C2", "summary": "离线验收通过，待本地 commit" },
+  "next": "本地 commit 后把 SHA 回写审查会话",
+  "blockers": [],
+  "acceptance": [
+    {
+      "id": "D1",
+      "kind": "deliverable",
+      "text": "会员开通日志和会员到期日放入同一事务",
+      "status": "done",
+      "evidence": "cloudfunctions/admin/index.js grantMember + scopedMemberLogId; test/grantMember.test.js",
+      "note": "基线已交付，本会话不改会员路径"
+    },
+    {
+      "id": "D2",
+      "kind": "deliverable",
+      "text": "订单投诉创建与 disputeHold 放入同一事务",
+      "status": "done",
+      "evidence": "cloudfunctions/complain/index.js startDbTransaction; test/complain.test.js 事务故障注入",
+      "note": "基线已交付，本会话只在同一事务追加检查事件"
+    },
+    {
+      "id": "D3",
+      "kind": "deliverable",
+      "text": "两类操作都使用客户端 requestId 和确定性业务键，响应不确定时可安全重试",
+      "status": "done",
+      "evidence": "complain makeRequestKey; admin scopedMemberLogId; test/complain.test.js 与 test/grantMember.test.js 同键幂等",
+      "note": "基线已交付"
+    },
+    {
+      "id": "D4",
+      "kind": "deliverable",
+      "text": "增加投诉/冻结不变量检查与受限修复任务，覆盖所有订单状态，不只检查 pending_confirm",
+      "status": "done",
+      "evidence": "cloudfunctions/_shared/invariant.js decideHold/runWorker; test/invariantWorker.test.js 覆盖 published/accepted/pending_confirm/completed/cancelled",
+      "note": "open complaint => set hold; 孤立 hold => clear hold"
+    },
+    {
+      "id": "D5",
+      "kind": "deliverable",
+      "text": "投诉事务同时写入带确定性 ID 的不变量检查事件，并配置使用复合索引、稳定游标、租约和有界批次的分钟级补偿 worker；记录 lastCheckedAt、异常证据和处置结果，不能依赖现有每小时 cron 才发现孤立状态",
+      "status": "done",
+      "evidence": "cloudfunctions/complain/index.js enqueueComplaintInvariant; cloudfunctions/invariantWorker/config.json 0 */1 * * * * *; cloudfunctions/_shared/invariant.js QUERY_CONTRACTS/lease; test/invariantWorker.test.js",
+      "note": "hourly cronTimeout 保留作备份，5 分钟 SLA 由独立 worker 承担"
+    },
+    {
+      "id": "D6",
+      "kind": "deliverable",
+      "text": "完成数和评价聚合作为可重建派生数据，移入 M1，不再与收款权益同列为 M0 阻断",
+      "status": "wont",
+      "evidence": "cloudfunctions/cronTimeout/index.js 统计补账保持原样；未改 moderation/outbox",
+      "note": "按报告移出 M0，不在本任务实现幂等统计事件"
+    },
+    {
+      "id": "C1",
+      "kind": "check",
+      "text": "在每个写步骤前后注入异常，会员日志/到期日不存在单边成功",
+      "status": "done",
+      "evidence": "test/grantMember.test.js 事务故障注入",
+      "note": "基线已交付"
+    },
+    {
+      "id": "C2",
+      "kind": "check",
+      "text": "任一未结订单投诉都对应 disputeHold=true；故意构造的孤立冻结标志或孤立投诉在 5 分钟内被不变量任务发现，并按可证明规则修复或转人工",
+      "status": "done",
+      "evidence": "test/invariantWorker.test.js 全状态修复/未到期跳过/租约/故障注入/manual triage；TMPDIR=/tmp jest --runInBand 43 suites / 749 tests passed",
+      "note": "离线 fakeDb 证明发现与修复；真实 5 分钟 P95 见 U3"
+    },
+    {
+      "id": "C3",
+      "kind": "check",
+      "text": "用户重复提交、管理员重复点击和云函数响应超时均不会产生重复会员账或重复投诉",
+      "status": "done",
+      "evidence": "test/complain.test.js 同 requestId 重试/并发; test/grantMember.test.js; test/complaintAdmin.test.js; test/invariantWorker.test.js 同键不重复检查事件",
+      "note": "基线已交付并回归通过"
+    }
+  ],
+  "unverified": [
+    { "id": "U1", "text": "真实微信云数据库事务/复合索引选择与 wx-server-sdk@2.6.3 行为", "reason": "无真实云环境，仅 fakeDb 离线验证" },
+    { "id": "U2", "text": "invariantWorker 控制台触发器 0 */1 * * * * * 与 ACL/timer payload", "reason": "仓库只声明 config.json，未上传云函数" },
+    { "id": "U3", "text": "5 分钟发现 SLA 的预发布 P95", "reason": "无预发布流量与真实调度" },
+    { "id": "U4", "text": "真实 AppID / 云环境 / 真机", "reason": "禁止伪造" }
+  ],
+  "tests": {
+    "command": "TMPDIR=/tmp npx eslint . && node scripts/sync-shared.js --check && TMPDIR=/tmp ./node_modules/.bin/jest --runInBand",
+    "passed": 749,
+    "failed": 0,
+    "ranAt": "2026-08-22T17:41:07.000Z",
+    "suites": 43
+  },
+  "filesChanged": [
+    "cloudfunctions/_shared/invariant.js",
+    "cloudfunctions/_shared/collections.js",
+    "cloudfunctions/complain/index.js",
+    "cloudfunctions/admin/index.js",
+    "cloudfunctions/invariantWorker/index.js",
+    "cloudfunctions/invariantWorker/config.json",
+    "scripts/preflight.js",
+    "scripts/sync-shared.js",
+    "docs/DEPLOYMENT_PREFLIGHT.md",
+    "README.md",
+    "test/invariantWorker.test.js",
+    "PROGRESS.json",
+    "STATUS.md"
+  ]
+}

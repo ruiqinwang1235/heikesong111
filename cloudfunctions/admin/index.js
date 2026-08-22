@@ -11,6 +11,7 @@ const moderation = require('./moderation')
 const { AUTO_COLLECTIONS } = require('./collections')
 const deleteFilesStrict = require('./storage')(cloud)
 const log = require('./logger')('admin')
+const invariant = require('./invariant')
 
 function bad(msg) { return { ok: false, msg } }
 
@@ -209,6 +210,17 @@ const actions = {
     }).count().catch(() => ({ total: 0 }))).total
     const workerState = (await db.collection('moderation_worker_state').doc('default').get()
       .catch(() => ({ data: null }))).data
+    const invariantQueued = (await db.collection('invariant_checks').where({
+      status: invariant.CHECK_STATUS.QUEUED
+    }).count().catch(() => ({ total: 0 }))).total
+    const invariantManualTriage = (await db.collection('invariant_checks').where({
+      status: invariant.CHECK_STATUS.MANUAL
+    }).count().catch(() => ({ total: 0 }))).total
+    const invariantEvents = (await db.collection('invariant_events').where({
+      kind: invariant.EVENT_KIND.TRIAGE
+    }).count().catch(() => ({ total: 0 }))).total
+    const invariantWorkerState = (await db.collection('invariant_worker_state').doc('default').get()
+      .catch(() => ({ data: null }))).data
 
     return {
       ok: true,
@@ -221,9 +233,14 @@ const actions = {
       } : { ageHours: null, stale: true, error: '', closed: 0, autoConfirmed: 0, privacyCleaned: 0 },
       mediaStuck, mediaCleanupFailed, openComplaints, openDeletions, deletionsOverdue, pendingMasters,
       deadLetterJobs, reviewJobs, unknownJobs, blockedOutbox, callbackInboxQueued,
+      invariantQueued, invariantManualTriage, invariantEvents,
       workerCursor: workerState ? {
         jobCursor: workerState.jobCursor || null,
         callbackCursor: workerState.callbackCursor || null
+      } : null,
+      invariantCursor: invariantWorkerState ? {
+        openCursor: invariantWorkerState.openCursor || null,
+        heldCursor: invariantWorkerState.heldCursor || null
       } : null
     }
   },
@@ -552,6 +569,9 @@ const actions = {
             if (holdRes.stats.updated !== 1) throw new Error('disputeHold changed concurrently')
           }
         }
+        await invariant.enqueueComplaintInvariant(tx, db, {
+          orderId: c.orderId, complaintId, reason: 'complaint_closed'
+        })
       }
 
       await tx.commit()

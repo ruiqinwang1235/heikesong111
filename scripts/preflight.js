@@ -19,7 +19,7 @@ const EXPECTED_FUNCTIONS = [
   'admin', 'applyMaster', 'cancelOrder', 'complain', 'confirmOrder', 'cronTimeout',
   'finishOrder', 'getListings', 'getOrders', 'grabOrder', 'login', 'mediaCheckCallback',
   'publishListing', 'publishOrder', 'registerUpload', 'requestDeletion', 'submitReview',
-  'updateListing', 'moderationWorker'
+  'updateListing', 'moderationWorker', 'invariantWorker'
 ]
 
 const TEMPLATE_DEFINITIONS = [
@@ -54,7 +54,14 @@ const REQUIRED_INDEXES = [
   { collection: 'moderation_jobs', fields: [['targetType', 'asc'], ['targetId', 'asc'], ['status', 'asc']] },
   { collection: 'moderation_callback_inbox', fields: [['status', 'asc'], ['nextRetryAt', 'asc'], ['_id', 'asc']] },
   { collection: 'outbox_events', fields: [['targetId', 'asc'], ['targetVersion', 'asc'], ['status', 'asc']] },
-  { collection: 'moderation_reviews', fields: [['jobId', 'asc'], ['_id', 'asc']] }
+  { collection: 'moderation_reviews', fields: [['jobId', 'asc'], ['_id', 'asc']] },
+  { collection: 'orders', fields: [['disputeHold', 'asc'], ['_id', 'asc']] },
+  { collection: 'complaints', fields: [['status', 'asc'], ['_id', 'asc']] },
+  { collection: 'invariant_checks', fields: [['status', 'asc'], ['nextCheckAt', 'asc'], ['_id', 'asc']] },
+  { collection: 'invariant_checks', fields: [['status', 'asc'], ['nextRetryAt', 'asc'], ['_id', 'asc']] },
+  { collection: 'invariant_checks', fields: [['status', 'asc'], ['leaseUntil', 'asc'], ['_id', 'asc']] },
+  { collection: 'invariant_checks', fields: [['targetType', 'asc'], ['targetId', 'asc']] },
+  { collection: 'invariant_events', fields: [['checkId', 'asc'], ['_id', 'asc']] }
 ]
 
 const REQUIRED_CALLBACK = {
@@ -83,6 +90,16 @@ const REQUIRED_MODERATION_TRIGGER = {
   config: '0 */1 * * * * *',
   source: 'cloud.timer',
   clientCallable: false
+}
+
+const REQUIRED_INVARIANT_TRIGGER = {
+  functionName: 'invariantWorker',
+  name: 'invariant-minute',
+  type: 'timer',
+  config: '0 */1 * * * * *',
+  source: 'cloud.timer',
+  clientCallable: false,
+  discoverySlaMs: 5 * 60 * 1000
 }
 
 const GUARDED_LOGGER_FUNCTIONS = [
@@ -348,13 +365,16 @@ function checkManifest(manifest, checks) {
   const moderationTriggerMatches = triggers.some(trigger =>
     isRecord(trigger) && Object.keys(REQUIRED_MODERATION_TRIGGER).every(key => trigger[key] === REQUIRED_MODERATION_TRIGGER[key])
   )
-  const triggerMatches = cronTriggerMatches && moderationTriggerMatches
+  const invariantTriggerMatches = triggers.some(trigger =>
+    isRecord(trigger) && Object.keys(REQUIRED_INVARIANT_TRIGGER).every(key => trigger[key] === REQUIRED_INVARIANT_TRIGGER[key])
+  )
+  const triggerMatches = cronTriggerMatches && moderationTriggerMatches && invariantTriggerMatches
   addCheck(
     checks,
     'manifest.triggers',
     triggerMatches ? 'pass' : 'fail',
-    triggerMatches ? '定时器与内容审核 worker 触发器声明完整' : '缺少 cronTimeout 或 moderationWorker 定时器触发器声明',
-    triggerMatches ? undefined : { required: [REQUIRED_TRIGGER.name, REQUIRED_MODERATION_TRIGGER.name] }
+    triggerMatches ? '定时器、内容审核与不变量 worker 触发器声明完整' : '缺少 cronTimeout、moderationWorker 或 invariantWorker 定时器触发器声明',
+    triggerMatches ? undefined : { required: [REQUIRED_TRIGGER.name, REQUIRED_MODERATION_TRIGGER.name, REQUIRED_INVARIANT_TRIGGER.name] }
   )
 
   const observability = manifest && isRecord(manifest.observability) ? manifest.observability : {}
@@ -719,13 +739,22 @@ function checkTrigger(rootDir, checks) {
     trigger.type === REQUIRED_MODERATION_TRIGGER.type &&
     trigger.config === REQUIRED_MODERATION_TRIGGER.config)
   const workerClientClosed = isRecord(workerConfig) && isRecord(workerConfig.access) && workerConfig.access.clientCallable === false
-  const configMatch = match && workerMatch && workerClientClosed
+  const invariantRel = 'cloudfunctions/invariantWorker/config.json'
+  const invariantResult = readJson(rootDir, invariantRel)
+  const invariantConfig = invariantResult.value
+  const invariantTriggers = isRecord(invariantConfig) && Array.isArray(invariantConfig.triggers) ? invariantConfig.triggers : []
+  const invariantMatch = invariantTriggers.some(trigger => isRecord(trigger) &&
+    trigger.name === REQUIRED_INVARIANT_TRIGGER.name &&
+    trigger.type === REQUIRED_INVARIANT_TRIGGER.type &&
+    trigger.config === REQUIRED_INVARIANT_TRIGGER.config)
+  const invariantClientClosed = isRecord(invariantConfig) && isRecord(invariantConfig.access) && invariantConfig.access.clientCallable === false
+  const configMatch = match && workerMatch && workerClientClosed && invariantMatch && invariantClientClosed
   addCheck(
     checks,
     'cloudfunctions.trigger',
     configMatch ? 'pass' : 'fail',
-    configMatch ? 'cronTimeout 与 moderationWorker 定时器配置完整且 worker 关闭客户端调用' : 'cronTimeout/moderationWorker 定时器或 worker ACL 声明缺失',
-    configMatch ? undefined : { files: [rel, workerRel] }
+    configMatch ? 'cronTimeout、moderationWorker 与 invariantWorker 定时器配置完整且 worker 关闭客户端调用' : 'cronTimeout/moderationWorker/invariantWorker 定时器或 worker ACL 声明缺失',
+    configMatch ? undefined : { files: [rel, workerRel, invariantRel] }
   )
 }
 
@@ -767,6 +796,38 @@ function checkModerationContracts(rootDir, checks, sources) {
     'moderation.contracts',
     problems.length ? 'fail' : 'pass',
     problems.length ? '内容审核 fail-closed/回调 adapter/worker 契约缺失' : '内容审核任务、回调脱敏、adapter 与 worker 来源闸静态声明完整',
+    problems.length ? { invalid: sorted(problems) } : undefined
+  )
+}
+
+function checkInvariantContracts(rootDir, checks, sources) {
+  const shared = readText(rootDir, 'cloudfunctions/_shared/invariant.js') || ''
+  const workerSource = sources.invariantWorker || ''
+  const complainSource = sources.complain || ''
+  const problems = []
+  for (const status of ['queued', 'leased', 'settled', 'manual_triage']) {
+    if (!shared.includes("'" + status + "'")) problems.push('invariant_checks.status:' + status)
+  }
+  for (const field of ['nextCheckAt', 'nextRetryAt', 'lastCheckedAt', 'leaseUntil', 'evidence']) {
+    if (!shared.includes(field)) problems.push('invariant_checks.field:' + field)
+  }
+  if (!shared.includes('DISCOVERY_SLA_MS') || !shared.includes('5 * 60 * 1000')) problems.push('discovery SLA 5min')
+  if (!shared.includes("status: CHECK_STATUS.QUEUED") || !shared.includes('nextCheckAt')) {
+    problems.push('due query status+nextCheckAt')
+  }
+  if (!complainSource.includes('enqueueComplaintInvariant')) problems.push('complain writes invariant event')
+  if (!workerSource.includes('getWXContext') || !workerSource.includes('INVARIANT_WORKER_TOKEN') ||
+      !workerSource.includes('invariant-minute') || !workerSource.includes('cloud.timer')) {
+    problems.push('invariantWorker source gate')
+  }
+  if (workerSource.includes('console.log') || workerSource.includes('console.warn') || workerSource.includes('console.error')) {
+    problems.push('invariantWorker bare console')
+  }
+  addCheck(
+    checks,
+    'invariant.contracts',
+    problems.length ? 'fail' : 'pass',
+    problems.length ? '投诉冻结不变量 worker 契约缺失' : '不变量检查事件、分钟级 worker 来源闸与 5 分钟 SLA 静态声明完整',
     problems.length ? { invalid: sorted(problems) } : undefined
   )
 }
@@ -1001,6 +1062,7 @@ function runPreflight(options = {}) {
   checkTemplateSources(checks, cloud.sources)
   checkTrigger(rootDir, checks)
   checkModerationContracts(rootDir, checks, cloud.sources)
+  checkInvariantContracts(rootDir, checks, cloud.sources)
   checkObservability(rootDir, checks, cloud.sources)
   checkCoverageAndCi(rootDir, checks)
 
