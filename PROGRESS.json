@@ -6,7 +6,7 @@
   "state": "passed",
   "updatedAt": "2026-08-22T15:22:10.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "615cbaf",
+  "head": "0f32f70",
   "current": {
     "id": "C2",
     "summary": "rebase onto 3f4ae8b and finalize T0-05/T0-08 matrix"
