@@ -471,8 +471,9 @@ const SCAN_PLAN = [
 //   2. 先走工单 processedTargets(商品硬删后只能靠这份名单),再走属主分页,
 //      最后把主体自身当 hostId;processed+via 可能重复扫到同一宿主,解绑幂等;
 //   3. 再按 moderation_jobs.targetId == hostId 等值分页,每页 min(jobPageSize, 剩余预算)。
-// sweep 持久化 host/job 双游标,单轮 mutation/job-read 不超过 docBudget。
-// 残留核验仍是完成门,会按同一契约重新分页读,不在单轮 mutation 预算内。
+// sweep 与 residual 都持久化 host/job 双游标,单轮读/写不超过 docBudget。
+// 空宿主与无变更 jobs 也按读条数扣预算。masters._id 只做主键点查,禁止 afterId 覆盖。
+// processed+via 可能重复扫到同一宿主:via 跳过 processedTargets 中的 id,解绑/计数幂等。
 // cleanupPending=true 的 fileID 归 T0-05 媒体清理,残留核验不计为删除阶段失败。
 //
 // 微信云开发:等值 where + 不同字段 orderBy / _id 范围游标必须有组合索引,

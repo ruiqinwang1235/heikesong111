@@ -1,20 +1,20 @@
 # STATUS — T0-06 删除全量与去标识化
 
 - state: passed (offline-verifiable subset)
-- current: host/job dual-cursor sweep is strictly budgeted
+- current: residual walk is budgeted; masters._id point-query isolated
 - next: review session (qiji/claude-opus-5)
 - blockers: none
 - done/total: 13/13
 - role: implementer
 - model: xai-oauth / grok-4.6
-- unverified: key escrow hosting; platform logs; backups; real cloud/AppID; ledger ACL; console indexes; residual completion-gate re-reads all hosts
+- unverified: key escrow; platform logs; backups; real cloud/AppID; ledger ACL; console indexes
 
-T0-06 要求单轮严格有界。sweep 不再一次读完全部 owner 页，也不再一次扫完单 host 全部 jobs。身份扫描只记 `processedTargets`，job 解绑走持久 `currentHostId`/`jobAfterId`/`listIdx`/`hostAfterId`。`processedTargets` 与属主分页可能重复扫到同一宿主，解绑幂等。
+结论：`nextViaHost` 每次 1 条属主记录是正确有界读。processed/via/self 双 pass 会重复，via 跳过 `processedTargets`，解绑幂等。`drainHostJobs` 对无变更 jobs/空宿主按读条数扣预算是合理的。`masters._id` 必须主键点查，否则 afterId 会覆盖成全表 `_id>`。processTicket 里 residual 现在与 sweep 共用 `docBudget` 并持久化 residual 游标。
 
 ```
-eslint .              → 0
-sync-shared --check   → ok
-jest --runInBand      → 45 suites / 762 passed
+eslint .            → 0
+sync-shared --check → ok
+jest --runInBand    → 45 suites / 764 passed
 ```
 
 未改审查 worktree。未 push。

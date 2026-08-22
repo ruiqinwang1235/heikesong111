@@ -5,14 +5,14 @@
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
   "state": "passed",
-  "updatedAt": "2026-08-22T17:55:11.000Z",
+  "updatedAt": "2026-08-22T18:02:17.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "fbe2336",
+  "head": "fc94158",
   "current": {
     "id": "C5",
-    "summary": "host/job dual-cursor sweep strictly bounded by docBudget"
+    "summary": "budgeted residual walk; masters._id point query; charge empty/no-op reads"
   },
-  "next": "review session (qiji/claude-opus-5); residual re-read and console indexes unverified",
+  "next": "review session (qiji/claude-opus-5); console indexes remain unverified",
   "blockers": [],
   "acceptance": [
     {
@@ -153,15 +153,15 @@
     },
     {
       "id": "U7",
-      "text": "residualScan completion-gate re-reads all subject hosts in one invocation",
-      "reason": "must finish before executed; paged per query but not mutation-budgeted"
+      "text": "standalone residualScan(db,target) without budgetState still streams all hosts",
+      "reason": "test/offline API; processTicket uses residualHostLinkedWalk + docBudget"
     }
   ],
   "tests": {
     "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache ; node scripts/preflight.js --check",
-    "passed": 762,
+    "passed": 764,
     "failed": 0,
-    "ranAt": "2026-08-22T17:55:11.000Z",
+    "ranAt": "2026-08-22T18:02:17.000Z",
     "suites": 45,
     "eslint": 0,
     "syncShared": "ok",

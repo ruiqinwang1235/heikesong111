@@ -200,6 +200,8 @@ async function drainHostJobs(db, cursor, subjectId, subjectOpenid, summary, budg
     const take = Math.min(jobPage, budgetState.left)
     const page = await pageJobsForHost(db, cursor.currentHostId, cursor.jobAfterId, take)
     if (!page.rows.length) {
+      // 空宿主也计 1,避免 1000+ 空查询挤进同一轮。
+      budgetState.left -= 1
       cursor.currentHostId = null
       cursor.jobAfterId = null
       return 'host-done'
@@ -207,6 +209,36 @@ async function drainHostJobs(db, cursor, subjectId, subjectOpenid, summary, budg
     for (const row of page.rows) {
       await unlinkOneModerationJob(db, row, subjectId, subjectOpenid, summary)
     }
+    // 按读条数扣预算:已解绑/无变更的 job 也计,防止单 host 上千条只读撑爆一轮。
+    budgetState.left -= page.rows.length
+    if (page.next) {
+      cursor.jobAfterId = page.next
+      if (budgetState.left <= 0) return 'continue'
+    } else {
+      cursor.currentHostId = null
+      cursor.jobAfterId = null
+      return 'host-done'
+    }
+  }
+  return 'continue'
+}
+
+async function countHostResidualJobs(db, cursor, subjectOpenid, budgetState, jobPage) {
+  if (!cursor.currentHostId) return 'no-host'
+  cursor.residualCount = cursor.residualCount || 0
+  while (budgetState.left > 0) {
+    const take = Math.min(jobPage, budgetState.left)
+    const page = await pageJobsForHost(db, cursor.currentHostId, cursor.jobAfterId, take)
+    if (!page.rows.length) {
+      budgetState.left -= 1
+      cursor.currentHostId = null
+      cursor.jobAfterId = null
+      return 'host-done'
+    }
+    page.rows.forEach(row => {
+      if (t05OwnsCleanup(row)) return
+      if (fileIdBearsSubject(row.fileID, subjectOpenid)) cursor.residualCount += 1
+    })
     budgetState.left -= page.rows.length
     if (page.next) {
       cursor.jobAfterId = page.next
@@ -253,6 +285,20 @@ function isProcessedHost(ticket, hostId) {
   return PROCESSED_HOST_KINDS.some(kind => (pt[kind] || []).indexOf(hostId) >= 0)
 }
 
+async function pageOneOwnerHost(db, via, ownerValue, afterId) {
+  // ownerField=_id 是主键点查。pageBy 在 afterId 存在时会用 _id>afterId 覆盖等值,
+  // 从而扫到无关师傅文档。点查只允许一次,随后视为本 via 耗尽。
+  if (via.ownerField === '_id') {
+    if (afterId) return { row: null, exhausted: true }
+    const doc = (await db.collection(via.collection).doc(String(ownerValue)).get().catch(() => ({ data: null }))).data
+    if (!doc) return { row: null, exhausted: true }
+    return { row: doc, exhausted: true }
+  }
+  const page = await pageBy(db, via.collection, via.ownerField, ownerValue, afterId, 1)
+  if (!page.rows.length) return { row: null, exhausted: true }
+  return { row: page.rows[0], exhausted: false }
+}
+
 async function nextViaHost(db, cursor, target, subjectId, plan, ticket) {
   const viaHosts = plan.viaHosts || []
   let hops = 0
@@ -265,15 +311,18 @@ async function nextViaHost(db, cursor, target, subjectId, plan, ticket) {
       hops += 1
       continue
     }
-    const page = await pageBy(db, via.collection, via.ownerField, ownerValue, cursor.hostAfterId, 1)
+    const found = await pageOneOwnerHost(db, via, ownerValue, cursor.hostAfterId)
     hops += 1
-    if (!page.rows.length) {
+    if (!found.row) {
       advanceViaCursor(cursor, subjectId, target)
       continue
     }
-    const row = page.rows[0]
-    cursor.hostAfterId = row._id
-    const hostId = row[via.hostIdField] || row._id
+    cursor.hostAfterId = found.row._id
+    if (found.exhausted) {
+      // 点查已耗尽,下一次必须换 via/pass,不能带着 afterId 再查。
+      advanceViaCursor(cursor, subjectId, target)
+    }
+    const hostId = found.row[via.hostIdField] || found.row._id
     if (isProcessedHost(ticket, hostId)) return { skipped: true }
     return { hostId }
   }
@@ -341,28 +390,90 @@ async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budg
   return { continued: false, cursor: { scanKey: null, afterId: null } }
 }
 
-// 完成门只读:按页取宿主/任务,但仍会走完全部宿主。不在 mutation docBudget 内。
-async function residualHostLinkedJobs(db, target, options) {
-  const hostIds = await collectSubjectHostIds(db, target, options)
+function isResidualPhase(phase) {
+  return String(phase || '').indexOf('residual') === 0
+}
+
+function startResidualCursor(plan, prev) {
+  const cursor = emptyHostLinkedCursor(plan)
+  cursor.phase = 'residual-processed'
+  cursor.residualCount = (prev && prev.residualCount) || 0
+  return cursor
+}
+
+async function residualHostLinkedWalk(db, ticket, target, subjectId, budgetState) {
   const plan = HOST_LINKED_SCAN_PLAN[0]
   const jobPage = (plan && plan.jobPageSize) || 50
-  let count = 0
-  for (const hostId of hostIds) {
-    let afterId = null
-    for (;;) {
-      const filter = { targetId: hostId }
-      if (afterId) filter._id = db.command.gt(afterId)
-      const rows = (await db.collection('moderation_jobs').where(filter).orderBy('_id', 'asc').limit(jobPage).get()).data || []
-      rows.forEach(row => {
-        if (t05OwnsCleanup(row)) return
-        if (fileIdBearsSubject(row.fileID, target)) count++
-      })
-      if (rows.length < jobPage) break
-      afterId = rows[rows.length - 1]._id
+  const incoming = ticket.cursor || {}
+  const cursor = isResidualPhase(incoming.phase)
+    ? Object.assign(startResidualCursor(plan, incoming), incoming)
+    : startResidualCursor(plan, incoming)
+  if (!budgetState || budgetState.left <= 0) {
+    return { continued: true, cursor, count: cursor.residualCount || 0 }
+  }
+
+  while (budgetState.left > 0) {
+    if (!cursor.currentHostId) {
+      if (cursor.phase === 'residual-processed') {
+        const hostId = await nextProcessedHost(ticket, cursor)
+        if (!hostId) {
+          cursor.phase = 'residual-via'
+          cursor.viaIdx = 0
+          cursor.ownerPass = 0
+          cursor.hostAfterId = null
+          continue
+        }
+        cursor.currentHostId = hostId
+        cursor.jobAfterId = null
+      } else if (cursor.phase === 'residual-via') {
+        const found = await nextViaHost(db, cursor, target, subjectId, plan, ticket)
+        if (!found) {
+          cursor.phase = 'residual-self'
+          cursor.currentHostId = target
+          cursor.jobAfterId = null
+          continue
+        }
+        if (found.skipped) {
+          budgetState.left -= 1
+          continue
+        }
+        cursor.currentHostId = found.hostId
+        cursor.jobAfterId = null
+      } else if (cursor.phase === 'residual-self') {
+        cursor.phase = 'residual-done'
+        break
+      } else {
+        break
+      }
+    }
+
+    const result = await countHostResidualJobs(db, cursor, target, budgetState, jobPage)
+    if (result === 'continue') return { continued: true, cursor, count: cursor.residualCount || 0 }
+    if (cursor.phase === 'residual-self' && result === 'host-done') {
+      cursor.phase = 'residual-done'
+      break
     }
   }
-  if (!count) return []
-  return [{ collection: 'moderation_jobs', field: 'fileID', via: 'host_linked', count }]
+
+  if (cursor.phase !== 'residual-done' || cursor.currentHostId) {
+    return { continued: true, cursor, count: cursor.residualCount || 0 }
+  }
+  return { continued: false, cursor: { scanKey: null, afterId: null }, count: cursor.residualCount || 0 }
+}
+
+// 独立核验 API:流式走宿主,不先把全部 hostId 读进内存。
+// processTicket 必须走 residualHostLinkedWalk 才能受 docBudget 约束。
+async function residualHostLinkedJobs(db, target, options) {
+  const ticket = {
+    processedTargets: (options && options.processedTargets) || {},
+    cursor: (options && options.cursor) || null,
+    summary: {}
+  }
+  const budgetState = (options && options.budgetState) || { left: Number.MAX_SAFE_INTEGER }
+  const walked = await residualHostLinkedWalk(db, ticket, target, options && options.subjectId, budgetState)
+  if (options && options.returnWalk) return walked
+  if (!walked.count) return []
+  return [{ collection: 'moderation_jobs', field: 'fileID', via: 'host_linked', count: walked.count }]
 }
 
 async function tryDeleteFiles(deleteFilesStrict, files, failedFiles, tag, seen, reserved) {
@@ -590,9 +701,7 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
   return handled
 }
 
-// 完成门:只读、必须扫完才能标 executed。分页走与 sweep 相同的组合索引,
-// 不消耗 mutation docBudget——提前停会漏报残留或误标完成。
-async function residualScan(db, target, options) {
+async function residualIdentityScan(db, target) {
   const residuals = []
   for (const check of residualScanPlan()) {
     const filter = {}
@@ -600,6 +709,13 @@ async function residualScan(db, target, options) {
     const total = (await db.collection(check.collection).where(filter).count()).total
     if (total > 0) residuals.push({ collection: check.collection, field: check.field, count: total })
   }
+  return residuals
+}
+
+// 独立核验 API。processTicket 里 host-linked 走 budgeted residualHostLinkedWalk,
+// 这里的 host-linked 仅给测试/离线调用,同样流式分页,不先收集全部 hostId。
+async function residualScan(db, target, options) {
+  const residuals = await residualIdentityScan(db, target)
   const hostLinked = await residualHostLinkedJobs(db, target, options || {})
   return residuals.concat(hostLinked)
 }
@@ -803,11 +919,29 @@ async function processTicket(deps, ticket, budgetState) {
     ticket.summary = Object.assign({}, ticket.summary, { userRemoved: true })
   }
 
-  const sweep = await sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budgetState)
-  if (sweep.continued) {
+  const residualPhase = isResidualPhase(ticket.cursor && ticket.cursor.phase)
+  if (!residualPhase) {
+    const sweep = await sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budgetState)
+    if (sweep.continued) {
+      await updateTicket(db, ticket._id, {
+        status: DELETION_STATUS.PENDING_RETRY,
+        cursor: sweep.cursor,
+        progress: ticket.progress,
+        summary: ticket.summary,
+        processedTargets: ticket.processedTargets,
+        leaseToken: '',
+        leaseExpiresAt: new Date(0),
+        lastRunAt: db.serverDate()
+      })
+      return { status: DELETION_STATUS.PENDING_RETRY, continued: true, batches, hostSweep: true }
+    }
+  }
+
+  const residualWalk = await residualHostLinkedWalk(db, ticket, target, subjectId, budgetState)
+  if (residualWalk.continued) {
     await updateTicket(db, ticket._id, {
       status: DELETION_STATUS.PENDING_RETRY,
-      cursor: sweep.cursor,
+      cursor: residualWalk.cursor,
       progress: ticket.progress,
       summary: ticket.summary,
       processedTargets: ticket.processedTargets,
@@ -815,13 +949,18 @@ async function processTicket(deps, ticket, budgetState) {
       leaseExpiresAt: new Date(0),
       lastRunAt: db.serverDate()
     })
-    return { status: DELETION_STATUS.PENDING_RETRY, continued: true, batches, hostSweep: true }
+    return { status: DELETION_STATUS.PENDING_RETRY, continued: true, batches, residualWalk: true }
   }
 
-  const residuals = await residualScan(db, target, {
-    subjectId,
-    processedTargets: ticket.processedTargets
-  })
+  const residuals = await residualIdentityScan(db, target)
+  if (residualWalk.count) {
+    residuals.push({
+      collection: 'moderation_jobs',
+      field: 'fileID',
+      via: 'host_linked',
+      count: residualWalk.count
+    })
+  }
   await writeLedger(db, {
     ticketId: ticket._id,
     action: LEDGER_ACTION.VERIFY,

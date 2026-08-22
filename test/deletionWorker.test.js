@@ -234,7 +234,11 @@ describe('超过 1000 条稳定游标续跑', () => {
     expect(doneAfterFirst).toBeLessThan(120)
 
     await runPhase(fx, { docBudget: 50, batchSize: 50 })
-    await runPhase(fx, { docBudget: 200, batchSize: 50 })
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 200, batchSize: 50 })
+    }
     expect(fx.deletion_requests[0].status).toBe('executed')
     expect(fx.orders.filter(o => o.userOpenid === prepared.subjectId)).toHaveLength(120)
   })
@@ -501,7 +505,8 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
       if (fx.deletion_requests[0].status === 'pending_retry' &&
           cursor.scanKey === 'moderation_jobs.host_linked' &&
           cursor.currentHostId === 'ord-many-jobs' &&
-          cursor.jobAfterId) {
+          cursor.jobAfterId &&
+          String(cursor.phase || '').indexOf('residual') !== 0) {
         sawJobCursor = true
         expect(cleared).toBeGreaterThan(0)
         expect(cleared).toBeLessThan(40)
@@ -514,6 +519,78 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     expect(maxRoundDelta).toBeLessThanOrEqual(15)
     expect(fx.deletion_requests[0].status).toBe('executed')
     expect(fx.moderation_jobs.every(row => row.fileID === '')).toBe(true)
+  })
+
+  test('masters._id 点查不会把 afterId 覆盖成扫无关师傅', async () => {
+    const fx = baseFx({
+      users: [],
+      masters: [
+        { _id: TARGET, openid: TARGET, qualPhotos: [], avatarPhoto: '' },
+        { _id: 'zzz-unrelated-master', openid: 'other-master', qualPhotos: [], avatarPhoto: '' }
+      ],
+      moderation_jobs: [{
+        _id: 'job-self-master',
+        targetType: 'master_qualification',
+        targetId: TARGET,
+        fileID: 'cloud://env/masters/' + TARGET + '/qual.jpg',
+        status: 'pass'
+      }, {
+        _id: 'job-unrelated-master',
+        targetType: 'master_qualification',
+        targetId: 'zzz-unrelated-master',
+        fileID: 'cloud://env/masters/other-master/qual.jpg',
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 15, batchSize: 15 })
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.find(row => row._id === 'job-self-master')).toMatchObject({
+      targetId: prepared.subjectId,
+      fileID: ''
+    })
+    expect(fx.moderation_jobs.find(row => row._id === 'job-unrelated-master')).toMatchObject({
+      targetId: 'zzz-unrelated-master',
+      fileID: 'cloud://env/masters/other-master/qual.jpg'
+    })
+  })
+
+  test('host-linked residual 受 docBudget 约束并用 residual 游标续跑', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.users = []
+    fx.orders = Array.from({ length: 40 }, (_, i) => ({
+      _id: 'r' + pad(i + 1),
+      userOpenid: TARGET,
+      status: 'completed',
+      photos: []
+    }))
+    let residualSeen = 0
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 40) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 15, batchSize: 15 })
+      const cursor = fx.deletion_requests[0].cursor || {}
+      if (fx.deletion_requests[0].status === 'pending_retry' &&
+          String(cursor.phase || '').indexOf('residual') === 0) {
+        residualSeen += 1
+      }
+    }
+    expect(residualSeen).toBeGreaterThan(0)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    const left = await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: fx.deletion_requests[0].processedTargets
+    })
+    expect(left).toEqual([])
   })
 
   test('宿主订单/商品审核任务解绑 fileID,无关订单任务不动,T0-05 cleanup 不删文件', async () => {
