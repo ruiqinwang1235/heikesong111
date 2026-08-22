@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:14:14.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "d8534ba",
+  "head": "f154323",
   "current": { "id": "D5", "summary": "D1-D7 统一 workBudget/公平合并/DESC fresh 已测，待独立 audit" },
   "next": "独立审查复核，不标 passed",
   "blockers": [],
