@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T17:58:28.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "da336ed",
+  "head": "56d8af3",
   "current": { "id": "D5", "summary": "A/B/C/D 回修已测完，等待复审，不声称 passed" },
   "next": "审查复核 catch 收敛、lease SELECT、5 页发现预算与 after-apply",
   "blockers": [],

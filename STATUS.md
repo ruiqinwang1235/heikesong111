@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（A/B/C/D 回修已测，不声称 passed/merge）
+- state: `in_progress`（A/B/C/D 回修已测 56d8af3，不声称 passed/merge）
 - current: 等待复审 catch 收敛、lease SELECT、5 页发现预算
 - next: 审查会话复核本轮 commit
 - blockers: none
