@@ -24,7 +24,9 @@ const MAP = {
   'logger.js': ['login', 'publishOrder', 'getOrders', 'grabOrder', 'finishOrder', 'confirmOrder',
                 'cancelOrder', 'submitReview', 'applyMaster', 'complain', 'requestDeletion',
                 'admin', 'cronTimeout', 'mediaCheckCallback', 'registerUpload',
-                'publishListing', 'getListings', 'updateListing', 'moderationWorker']
+                'publishListing', 'getListings', 'updateListing', 'moderationWorker'],
+  // 关联协议/事件/指标约定:先同步到写路径,其余函数可按需接入
+  'observability.js': ['publishOrder', 'grabOrder']
 }
 
 function forEachCopy(fn) {

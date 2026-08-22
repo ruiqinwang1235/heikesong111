@@ -6,12 +6,14 @@ const db = cloud.database()
 const { STATUS, normalizeCity } = require('./biz')
 const log = require('./logger')('grabOrder')
 const moderation = require('./moderation')
+const observability = require('./observability')
 
 function bad(msg) { return { ok: false, msg } }
 
-exports.main = async (event) => {
+async function handleGrabOrder(event) {
   const start = Date.now()
   const { OPENID } = cloud.getWXContext()
+  const ctx = observability.resolveRequestContext(event)
   const { orderId } = event
   if (!orderId) return bad('参数错误')
 
@@ -56,12 +58,16 @@ exports.main = async (event) => {
 
   if (res.stats.updated === 0) {
     // 抢单冲突也留痕:单量上来后可据此看热度/供需
-    log.info('grab miss', { orderId, openid: OPENID, ms: Date.now() - start })
+    log.info('grab miss', observability.withIds(ctx, {
+      orderId, correlationId: ctx.correlationId, openid: OPENID, ms: Date.now() - start
+    }))
     return bad('手慢了,该订单已被接走或已取消')
   }
 
   const order = (await db.collection('orders').doc(orderId).get()).data
-  log.info('grab success', { orderId, openid: OPENID, ms: Date.now() - start })
+  log.info('grab success', observability.withIds(ctx, {
+    orderId, correlationId: ctx.correlationId, openid: OPENID, ms: Date.now() - start
+  }))
 
   // 尽力通知用户"已接单"
   try {
@@ -88,4 +94,9 @@ exports.main = async (event) => {
     userName: order.userName,
     address: order.address + (order.addressDetail ? ' ' + order.addressDetail : '')
   }
+}
+
+exports.main = async (event) => {
+  const ctx = observability.resolveRequestContext(event)
+  return observability.attachIds(await handleGrabOrder(event), ctx)
 }

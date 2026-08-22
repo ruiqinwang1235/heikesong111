@@ -78,6 +78,50 @@ describe('确定性任务 ID 与先落库再调外部接口', () => {
     expect(a).not.toContain('u1')
   })
 
+  test('ensureTargetJobs 继承父 correlationId,微信 traceId 只作子标识', async () => {
+    const order = {
+      _id: 'o-corr', status: STATUS.PUBLISHED, desc: '外机不转需要上门', photos: [JPEG_FID],
+      requestId: 'req-corr-1', correlationId: 'corr-parent-1',
+      moderationState: 'pending', moderationVersion: 1, moderationApprovedVersion: null,
+      moderationJobIds: []
+    }
+    const fx = { orders: [order], moderation_jobs: [], outbox_events: [] }
+    const db = fakeDb(fx)
+    const prepared = await moderation.ensureTargetJobs(db, {
+      targetType: moderation.TARGET_TYPE.ORDER,
+      targetId: 'o-corr',
+      targetVersion: 1,
+      photos: [JPEG_FID],
+      content: order.desc,
+      requestId: order.requestId,
+      correlationId: order.correlationId,
+      orderId: order._id,
+      legacyType: 'order'
+    })
+    expect(prepared.jobs.every(job => job.correlationId === 'corr-parent-1')).toBe(true)
+    expect(prepared.jobs.every(job => job.requestId === 'req-corr-1')).toBe(true)
+    expect(fx.outbox_events[0]).toMatchObject({
+      correlationId: 'corr-parent-1',
+      requestId: 'req-corr-1',
+      status: 'blocked_moderation'
+    })
+    const media = prepared.jobs.find(job => job.kind === 'media')
+    const result = await moderation.submitModerationJob({
+      cloud: cloudStub({ mediaCheck: async () => ({ traceId: 'trace-wx-corr' }) }),
+      db,
+      job: media,
+      owner: 'test',
+      log: silentLog()
+    })
+    expect(result.traceId).toBe('trace-wx-corr')
+    const stored = fx.moderation_jobs.find(row => row._id === media._id)
+    expect(stored).toMatchObject({
+      correlationId: 'corr-parent-1',
+      requestId: 'req-corr-1',
+      traceId: 'trace-wx-corr'
+    })
+  })
+
   test('getTempFileURL 断网:任务已落库可重试,目标保持不可见', async () => {
     const order = {
       _id: 'o1', status: STATUS.PUBLISHED, desc: '外机不转需要上门', photos: [JPEG_FID],

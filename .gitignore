@@ -1,6 +1,9 @@
 # 依赖
 node_modules/
 cloudfunctions/**/node_modules/
+.npm-cache/
+.tmp/
+coverage/
 
 # 开发者工具本地配置(含个人路径,不入库)
 project.private.config.json

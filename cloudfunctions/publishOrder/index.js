@@ -10,6 +10,7 @@ const { makeBizNo, nextBizNo } = require('./bizNo')
 const verifyImages = require('./mediaFile')(cloud)
 const log = require('./logger')('publishOrder')
 const moderation = require('./moderation')
+const observability = require('./observability')
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const DAY_MS = 24 * 60 * 60 * 1000
 const BUSINESS_OFFSET_MS = 8 * 60 * 60 * 1000
@@ -148,6 +149,7 @@ async function ensureModeration(order) {
     textFields: 'desc,address,addressDetail,userName',
     photos: order.photos,
     requestId: order.requestId,
+    correlationId: order.correlationId,
     orderId: order._id,
     legacyType: 'order'
   })
@@ -278,9 +280,10 @@ async function ensureSideEffects(order) {
 // 落库前查重重试;保留本地包装只为兼容 _internals 单测口径
 const makeOrderNo = (nowMs, rand) => makeBizNo('AC', nowMs, rand)
 
-exports.main = async (event) => {
+async function handlePublishOrder(event) {
   const start = Date.now()
   const { OPENID } = cloud.getWXContext()
+  const ctx = observability.resolveRequestContext(event)
   const { requestId, category, desc, photos = [], location, address, addressDetail = '', cityName, expectDate, slotKey, phone, contactName } = event
 
   const requestFingerprint = makeRequestFingerprint({
@@ -424,6 +427,7 @@ exports.main = async (event) => {
   // 内部幂等/副作用 bookkeeping 不进入 getOrders 的公开订单形状,但与订单原子同写。
   Object.assign(order, {
     requestId: normalizedRequestId,
+    ...(ctx.correlationId ? { correlationId: ctx.correlationId } : {}),
     requestFingerprint,
     notificationPlanState: notificationPlan.state,
     notificationPlanError: notificationPlan.error || '',
@@ -459,7 +463,9 @@ exports.main = async (event) => {
     saved = dup
   }
 
-  log.info('order published', { orderId, orderNo: saved.orderNo, openid: OPENID, photoCount: saved.photos.length, ms: Date.now() - start })
+  log.info('order published', observability.withIds(ctx, {
+    orderId, orderNo: saved.orderNo, openid: OPENID, photoCount: saved.photos.length, ms: Date.now() - start
+  }))
   const sideEffects = await ensureSideEffects(saved)
 
   // 明确违规仍给发布者可理解的拒绝；订单与确定性任务都保留，既保留
@@ -476,6 +482,11 @@ exports.main = async (event) => {
     orderNo: saved.orderNo,
     ...(saved === order ? {} : { duplicated: true })
   }
+}
+
+exports.main = async (event) => {
+  const ctx = observability.resolveRequestContext(event)
+  return observability.attachIds(await handlePublishOrder(event), ctx)
 }
 
 // 仅供离线单测使用( 时区回归),云端运行不受影响

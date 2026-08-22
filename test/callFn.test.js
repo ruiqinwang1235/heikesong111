@@ -15,7 +15,7 @@ describe('callFn', () => {
 
   test('业务失败(ok:false):toast 展示 msg 且 reject', async () => {
     callFunctionImpl = async () => ({ result: { ok: false, msg: '手慢了' } })
-    await expect(callFn('grabOrder', {})).rejects.toEqual({ ok: false, msg: '手慢了' })
+    await expect(callFn('grabOrder', {})).rejects.toMatchObject({ ok: false, msg: '手慢了' })
     expect(toasts).toEqual(['手慢了'])
   })
 

@@ -18,6 +18,8 @@ node scripts/preflight.js --check --json
 - 订单池、订单、师傅、投诉、商品和取号查询所需的索引已经在仓库声明；声明与当前 README 的部署清单保持同一组字段和方向。
 - `mediaCheckCallback` 只接受受控 HMAC adapter 转发的 `wxa_media_check` envelope；`moderationWorker` 的分钟级 timer、内部来源闸和 `clientCallable=false` 声明存在且与代码目录对应。原生微信回调不能直接绕过 adapter。
 - `cloudfunctions/_shared/logger.js` 导出结构化 logger，并能输出带 `level`、`fn`、`msg`、`ts` 固定字段的单行 JSON；预检通过一次受控 logger 行为探针验证这一必要契约，不绑定具体源码表达式。关键业务函数的 logger 副本和关联键锚点也受静态检查。`publishOrder` 的客户端/云函数 `requestId` 是 T0-01 的硬依赖；若当前代码尚未合入该业务实现，预检应当失败，不能用已有 `orderId/traceId` 冒充完成。
+- `callFn` 为写操作补齐并传播 `correlationId/requestId`；`cloudfunctions/_shared/observability.js` 约定业务事件、技术指标和 outbox 字段，事件/outbox 记录继承父关联 ID 且不得包含原始 OPENID/手机号/地址/fileID。微信 API `accepted` 不得写成最终送达。
+- 根 `package.json` 的 Jest `coverageThreshold` 与 `test:coverage`、两个 GitHub Actions workflow 必须实际执行 lint、覆盖率门槛、`sync-shared --check` 和 preflight。
 
 四个模板键的对应关系如下，客户端配置键和云端 `config/app` 文档字段必须在真实部署时填入同一业务模板：
 
@@ -34,7 +36,7 @@ node scripts/preflight.js --check --json
 
 ## 关联键与日志边界
 
-仓库已有商品发布/管理员开通路径的 `requestId`，并能证明 `orderId`、`listingId` 和媒体 `traceId` 锚点；`publishOrder` 的最终 `requestId` 接收与传递由 T0-01 的业务实现补齐，若尚未合入，预检会单独阻断该缺口。通用 `correlationId` 尚未由客户端、云函数和微信回调之间的全链路传播证明；预检不会把它宣称为已实现。
+仓库已证明客户端写操作经 `callFn` 生成/保留 `correlationId/requestId`，云函数响应回传同一组 ID，日志、`moderation_jobs` 和 outbox/业务事件约定继承父关联 ID；微信媒体 `traceId` 只作为外部子标识，记在 `moderation_jobs.traceId`。真实云端发送、HMAC adapter 送达、worker timer/ACL、密钥注入、控制台状态和真机流程仍未验收，预检不会把 `accepted` 宣称为送达。
 
 结构化 logger 副本由 `scripts/sync-shared.js` 维护。预检只把关键路径的结构化日志和关联键作为门禁，并如实报告仍存在的历史裸 `console`；它不会把历史输出伪称为结构化日志覆盖。普通 PR CI 只运行非阻断 JSON 预检，因为模板配置是故意占位；严格 `--check` 由 `release-preflight.yml` 先运行 lint、覆盖率和共享代码一致性检查，再使用 runner 临时目录和仓库 secrets 运行。缺少任一 secret 时，辅助脚本只报告 secret 名称，不打印值。
 
@@ -137,13 +139,13 @@ node scripts/preflight.js --check --json
   "observability": {
     "structuredLogger": "cloudfunctions/_shared/logger.js",
     "fixedFields": ["level", "fn", "msg", "ts"],
-    "correlationKeys": ["orderId", "listingId", "requestId", "traceId"],
-    "requestIdFlows": ["publishListing", "admin.grantMember"],
-    "traceIdFlows": ["publishOrder", "applyMaster", "mediaCheckCallback", "moderationWorker"],
+    "correlationKeys": ["orderId", "listingId", "requestId", "correlationId", "traceId"],
+    "requestIdFlows": ["publishListing", "admin.grantMember", "publishOrder"],
+    "traceIdFlows": ["publishOrder", "applyMaster", "mediaCheckCallback", "moderationWorker", "cronTimeout"],
     "notProven": [
-      "generic correlationId propagation",
       "cloud console state",
       "real-device flow",
+      "wechat final delivery",
       "native wxa_media_check to HMAC adapter delivery",
       "moderationWorker native timer payload and ACL",
       "MODERATION_CALLBACK_HMAC_KEY/MODERATION_WORKER_TOKEN production secret provisioning",

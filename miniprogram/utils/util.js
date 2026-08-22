@@ -1,4 +1,6 @@
 // 通用工具
+const { prepareCallPayload, echoAssociationIds } = require('./observability')
+
 function pad(n) { return n < 10 ? '0' + n : '' + n }
 
 // serverDate/Date/字符串 -> "07-26 14:30"
@@ -174,10 +176,11 @@ function showLocationPickFail(err) {
   wx.showToast({ title: '无法选择位置,请检查微信位置权限或稍后重试', icon: 'none' })
 }
 
-// 云函数调用统一封装:失败弹toast并reject
+// 云函数调用统一封装:写操作补齐关联 ID,失败弹toast并reject
 function callFn(name, data) {
-  return wx.cloud.callFunction({ name, data }).then(res => {
-    const r = res.result
+  const payload = prepareCallPayload(name, data)
+  return wx.cloud.callFunction({ name, data: payload }).then(res => {
+    const r = echoAssociationIds(res.result, payload)
     if (r && r.ok === false) {
       wx.showToast({ title: r.msg || '操作失败', icon: 'none' })
       return Promise.reject(r)
@@ -187,6 +190,8 @@ function callFn(name, data) {
     if (!(err && err.ok === false)) {
       console.error(`[${name}]`, err)
       wx.showToast({ title: '网络异常,请重试', icon: 'none' })
+    } else {
+      echoAssociationIds(err, payload)
     }
     return Promise.reject(err)
   })
