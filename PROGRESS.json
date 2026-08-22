@@ -7,7 +7,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:27:16.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "27548fa",
+  "head": "0c2bba1",
   "current": {
     "id": "C5",
     "summary": "empty-page persist; residualScan continue; blockers budgeted"
