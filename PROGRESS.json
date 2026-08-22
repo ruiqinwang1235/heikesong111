@@ -7,7 +7,7 @@
   "state": "passed",
   "updatedAt": "2026-08-22T18:02:17.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "fc94158",
+  "head": "1b47145",
   "current": {
     "id": "C5",
     "summary": "budgeted residual walk; masters._id point query; charge empty/no-op reads"
