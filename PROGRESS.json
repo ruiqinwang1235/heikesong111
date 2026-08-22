@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T19:00:49.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "95b8d3a",
+  "head": "a36d8a6",
   "current": { "id": "C2b", "summary": "5 分钟 P95 保持 blocked；C2a 转人工前先 SET hold" },
   "next": "独立审查 C2a SET-before-manual；C2/C2b 待预发布 P95",
   "blockers": [

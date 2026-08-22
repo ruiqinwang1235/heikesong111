@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（C2/C2b blocked；C2a 转人工前先 SET hold；不声称 passed/merge）
+- state: `in_progress`（C2/C2b blocked a36d8a6；C2a 转人工前先 SET hold；不声称 passed/merge）
 - current: C2b blocked
 - next: 独立审查 SET-before-manual
 - blockers: C2b 缺预发布 5 分钟 P95
