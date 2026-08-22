@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（fresh createdAt sweep 已测，不声称 passed/merge）
+- state: `in_progress`（fresh createdAt sweep 已测 11e38ea，不声称 passed/merge）
 - current: 等待复审新投诉 5 分钟公平性与链式 orderBy
 - next: 审查会话复核本轮 commit
 - blockers: none

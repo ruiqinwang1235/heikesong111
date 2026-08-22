@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:03:22.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "5497581",
+  "head": "11e38ea",
   "current": { "id": "D5", "summary": "fresh createdAt sweep + overCapacity 已测，等待复审" },
   "next": "审查复核新投诉 5 分钟公平性与链式 orderBy",
   "blockers": [],
