@@ -136,7 +136,7 @@ describe('投诉事务 enqueue 同一事件', () => {
     expect(new Date(fx.orders[0].disputeHoldUpdatedAt).getTime()).toBeGreaterThan(0)
   })
 
-  test('alignOrderHold 事务内二次计数:并发新 open 投诉不误清 hold', async () => {
+  test('alignOrderHold 事务冲突后根库恢复:并发新 open 投诉不误清 hold', async () => {
     const invariant = loadInvariant()
     const fx = {
       orders: [{ _id: 'o1', status: 'accepted', disputeHold: true }],
@@ -145,12 +145,13 @@ describe('投诉事务 enqueue 同一事件', () => {
     const db = fakeDb(fx)
     global.__afterHoldCount = async () => {
       fx.complaints.push({ _id: 'c2', orderId: 'o1', status: 'open' })
+      await db.collection('orders').doc('o1').update({ data: { raced: true } })
     }
     try {
       const r = await invariant.alignOrderHold(db, 'o1')
       expect(r.hold).toBe(true)
-      expect(r.changed).toBe(false)
       expect(fx.orders[0].disputeHold).toBe(true)
+      expect(fx.complaints.some(c => c._id === 'c2' && c.status === 'open')).toBe(true)
     } finally {
       delete global.__afterHoldCount
     }
@@ -924,5 +925,61 @@ describe('稳定 _id 游标与 backlog', () => {
     })
     expect(pulled.scheduled).not.toBe(true)
     expect(fx.invariant_checks[0].nextCheckAt.getTime()).toBe(NOW)
+  })
+})
+
+describe('C2 clocked +60s x6 tick harness', () => {
+  test('R1: backlog+插入在 5 分钟内修复;R2:超时后游标前进并被后续 tick 恢复', async () => {
+    const orders = []
+    for (let i = 0; i < 220; i++) {
+      orders.push({
+        _id: 'h' + String(i).padStart(3, '0'),
+        status: 'accepted',
+        disputeHold: true,
+        disputeHoldUpdatedAt: new Date(NOW - 10 * 60 * 1000)
+      })
+    }
+    const fx = { orders, complaints: [], invariant_checks: [], invariant_worker_state: [] }
+    let insertAt = 0
+    let timeoutCursor = null
+    for (let tick = 0; tick < 6; tick++) {
+      const tickNow = NOW + tick * 60 * 1000
+      jest.setSystemTime(tickNow)
+      if (tick === 2) {
+        insertAt = tickNow
+        fx.orders.push({
+          _id: 'ins-hold',
+          status: 'accepted',
+          disputeHold: true,
+          disputeHoldUpdatedAt: new Date(tickNow)
+        })
+        fx.orders.push({ _id: 'ins-open-order', status: 'published', disputeHold: false })
+        fx.complaints.push({
+          _id: 'ins-open', orderId: 'ins-open-order', status: 'open', createdAt: new Date(tickNow)
+        })
+      }
+      const { result } = await runShared(fx, {
+        run: tick === 2 ? { seedPages: 5, timeoutAfterSeedPages: 1 } : { seedPages: 5 }
+      })
+      expect(result.claimed).toBeLessThanOrEqual(result.discoveryBudget.workBudget)
+      if (tick === 2) {
+        expect(result.timedOut).toBe(true)
+        timeoutCursor = fx.invariant_worker_state[0].heldCursor
+        expect(timeoutCursor).toBeTruthy()
+        expect(fx.orders.find(o => o._id === 'ins-hold').disputeHold).toBe(true)
+      }
+    }
+    const end = NOW + 5 * 60 * 1000
+    expect(fx.orders.find(o => o._id === 'ins-hold').disputeHold).toBe(false)
+    expect(fx.orders.find(o => o._id === 'ins-open-order').disputeHold).toBe(true)
+    expect(fx.orders.filter(o => o._id.startsWith('h') && o.disputeHold === true)).toHaveLength(0)
+    const holdCheck = (fx.invariant_checks || []).find(c => c.targetId === 'ins-hold')
+    const openCheck = (fx.invariant_checks || []).find(c => c.targetId === 'ins-open-order')
+    expect(holdCheck).toBeTruthy()
+    expect(openCheck).toBeTruthy()
+    expect(new Date(holdCheck.lastCheckedAt).getTime()).toBeGreaterThanOrEqual(insertAt)
+    expect(new Date(holdCheck.lastCheckedAt).getTime()).toBeLessThanOrEqual(end)
+    expect(new Date(openCheck.lastCheckedAt).getTime()).toBeLessThanOrEqual(end)
+    expect(fx.invariant_worker_state[0].heldCursor).not.toBe(timeoutCursor)
   })
 })

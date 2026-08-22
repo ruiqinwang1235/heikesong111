@@ -61,7 +61,8 @@ const TRIGGER = Object.freeze({
   source: 'cloud.timer',
   clientCallable: false,
   slaClaimed: false,
-  freshWindowMs: FRESH_WINDOW_MS
+  freshWindowMs: FRESH_WINDOW_MS,
+  discoverySlaMs: FRESH_WINDOW_MS
 })
 
 // 可审查复合查询契约:WHERE 等值 + 一个到期范围;ORDER/游标只用唯一 _id,不用可能同值的时间字段。
@@ -121,40 +122,57 @@ function holdWrite(shouldHold, db) {
   }
 }
 
+async function ensureHoldOnRoot(db, orderId) {
+  const upd = await db.collection('orders').where({
+    _id: orderId,
+    disputeHold: db.command.neq(true)
+  }).update({ data: holdWrite(true, db) })
+  return !!(upd && upd.stats && upd.stats.updated === 1)
+}
+
+async function recoverAlignFromRoot(db, orderId) {
+  const open = (await db.collection('complaints').where({ orderId, status: 'open' }).count()).total
+  if (open > 0) {
+    const changed = await ensureHoldOnRoot(db, orderId)
+    return { changed, hold: true, recovered: true }
+  }
+  const order = await getOptionalDoc(db.collection('orders'), orderId)
+  return { changed: false, hold: !!(order && order.disputeHold === true), recovered: true }
+}
+
 async function alignOrderHold(db, orderId) {
   if (!orderId) return { changed: false }
-  const cmd = db.command
-  const firstOpen = (await db.collection('complaints').where({ orderId, status: 'open' }).count()).total
-  if (typeof global !== 'undefined' && typeof global.__afterHoldCount === 'function') {
-    await global.__afterHoldCount(orderId)
-  }
-  const stillOpen = (await db.collection('complaints').where({ orderId, status: 'open' }).count()).total
-  if (stillOpen > 0) {
-    const upd = await db.collection('orders').where({
-      _id: orderId,
-      disputeHold: cmd.neq(true)
-    }).update({ data: holdWrite(true, db) })
-    return {
-      changed: !!(upd && upd.stats && upd.stats.updated === 1),
-      hold: true,
-      raced: firstOpen !== stillOpen
+  let tx
+  try {
+    tx = await startDbTransaction(db)
+    const order = await getOptionalDoc(tx.collection('orders'), orderId)
+    if (!order) {
+      await rollbackQuietly(tx)
+      return recoverAlignFromRoot(db, orderId)
     }
-  }
-  const cleared = await db.collection('orders').where({
-    _id: orderId,
-    disputeHold: true
-  }).update({ data: holdWrite(false, db) })
-  const racedOpen = (await db.collection('complaints').where({ orderId, status: 'open' }).count()).total
-  if (racedOpen > 0) {
-    await db.collection('orders').where({
+    if (typeof global !== 'undefined' && typeof global.__afterHoldCount === 'function') {
+      await global.__afterHoldCount(orderId)
+    }
+    const stillOpen = (await tx.collection('complaints').where({ orderId, status: 'open' }).count()).total
+    const shouldHold = stillOpen > 0
+    if ((order.disputeHold === true) === shouldHold) {
+      await rollbackQuietly(tx)
+      return recoverAlignFromRoot(db, orderId)
+    }
+    const cmd = db.command
+    const upd = await tx.collection('orders').where({
       _id: orderId,
-      disputeHold: cmd.neq(true)
-    }).update({ data: holdWrite(true, db) })
-    return { changed: true, hold: true, raced: true }
-  }
-  return {
-    changed: !!(cleared && cleared.stats && cleared.stats.updated === 1),
-    hold: false
+      disputeHold: shouldHold ? cmd.neq(true) : true
+    }).update({ data: holdWrite(shouldHold, db) })
+    if (!upd || upd.stats.updated !== 1) {
+      await rollbackQuietly(tx)
+      return recoverAlignFromRoot(db, orderId)
+    }
+    await tx.commit()
+    return recoverAlignFromRoot(db, orderId)
+  } catch (e) {
+    await rollbackQuietly(tx)
+    return recoverAlignFromRoot(db, orderId)
   }
 }
 
