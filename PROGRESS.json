@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:58:01.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "1b017a9",
+  "head": "6c58bd9",
   "current": { "id": "C2", "summary": "报告条款 5 分钟发现/修复保持 blocked，不用假时钟标 done" },
   "next": "独立审查预算内超容量处置；C2/U3 待预发布 P95",
   "blockers": [

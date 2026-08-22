@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（C2 报告条款 blocked；假时钟不标 done；不声称 passed/merge）
+- state: `in_progress`（C2 报告条款 blocked 6c58bd9；假时钟不标 done；不声称 passed/merge）
 - current: C2 blocked
 - next: 独立审查预算内超容量处置
 - blockers: C2 缺预发布 5 分钟 P95
