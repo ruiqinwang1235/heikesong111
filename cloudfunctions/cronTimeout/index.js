@@ -5,6 +5,8 @@ const db = cloud.database()
 const _ = db.command
 
 const { STATUS } = require('./biz')
+const { ORDER_USER_CLEAR_FIELDS } = require('./deletionMatrix')
+const { runDeletionPhase } = require('./deletionWorker')
 const deleteFilesStrict = require('./storage')(cloud)
 const log = require('./logger')('cronTimeout')
 
@@ -153,7 +155,10 @@ exports.main = async () => {
     statsCredited: 0, statsFailed: 0, statsFailedIds: [],
     reviewStatsCredited: 0, reviewStatsFailed: 0,
     privacyCleaned: 0, mediaCleanupRetried: 0, mediaApplyRetried: 0,
-    uploadLogsResolved: 0, uploadOrphansCleaned: 0, error: ''
+    uploadLogsResolved: 0, uploadOrphansCleaned: 0,
+    deletionTicketsClaimed: 0, deletionBatches: 0, deletionExecuted: 0,
+    deletionBlocked: 0, deletionRetry: 0, deletionPhaseFailed: 0,
+    privacyCursor: null, error: ''
   }
 
   let disputeHoldCursors = { held: null, open: null, autoConfirm: null }
@@ -335,11 +340,26 @@ exports.main = async () => {
     //    完结时间,先用带索引的 publishedAt 粗筛,再逐单按终态时间精判
     //    有未处理投诉的订单跳过;privacyCleaned 标记防重,_.neq(true) 同时命中缺字段的历史订单
     const RETENTION_MS = 180 * 24 * 3600 * 1000
-    const stale2 = (await db.collection('orders').where({
+    let privacyCursor = null
+    try {
+      const recent = (await db.collection('cron_logs').orderBy('startedAt', 'desc').limit(20).get()).data
+      const saved = recent.find(row => row.privacyCursorReadFailed !== true)
+      privacyCursor = saved && saved.privacyCursor ? saved.privacyCursor : null
+    } catch (e) {
+      log.error('privacy cursor read failed, restarting at head', {}, e)
+    }
+    const privacyFilter = {
       status: _.in([STATUS.COMPLETED, STATUS.CANCELLED]),
       publishedAt: _.lt(new Date(now - RETENTION_MS)),
       privacyCleaned: _.neq(true)
-    }).limit(50).get()).data
+    }
+    if (privacyCursor) privacyFilter._id = _.gt(privacyCursor)
+    let stale2 = (await db.collection('orders').where(privacyFilter).orderBy('_id', 'asc').limit(50).get()).data
+    if (privacyCursor && stale2.length === 0) {
+      delete privacyFilter._id
+      stale2 = (await db.collection('orders').where(privacyFilter).orderBy('_id', 'asc').limit(50).get()).data
+    }
+    result.privacyCursor = stale2.length === 50 ? stale2[stale2.length - 1]._id : null
 
     for (const o of stale2) {
       // 完结时间:确认(含自动确认)取 confirmedAt,取消取 cancelledAt;历史缺失保守回退发布时间
@@ -356,15 +376,31 @@ exports.main = async () => {
         continue
       }
       await db.collection('orders').doc(o._id).update({
-        data: {
-          userPhone: '', userName: '', addressDetail: '', masterPhone: '', photos: [],
+        data: Object.assign({}, ORDER_USER_CLEAR_FIELDS, {
           privacyCleaned: true, privacyCleanedAt: db.serverDate()
-        }
+        })
       })
       result.privacyCleaned++
     }
 
-    // 4) 违规图删除失败的补偿重试:mediaCheckCallback 打了 cleanupPending 的记录
+    // 3b) 删除工单续跑:只认领 deletion_requests,按矩阵游标处理主体数据。
+    //     本阶段不得出队 moderation_jobs / outbox_events / callback inbox,
+    //     也不得删除 cleanupPending 已认领的文件(留给阶段 4)。
+    try {
+      const del = await runDeletionPhase({
+        db,
+        now: new Date(now),
+        deleteFilesStrict,
+        log
+      })
+      Object.assign(result, del.counters || {})
+    } catch (e) {
+      result.deletionPhaseFailed = 1
+      log.error('deletion phase failed', {}, e)
+    }
+
+    // 4) T0-05 违规图删除失败补偿:只处理 media_checks.cleanupPending
+    //    与删除阶段互斥,避免同一 fileID 被两个阶段重复 deleteFile。
     const pendingClean = (await db.collection('media_checks')
       .where({ cleanupPending: true }).limit(20).get()).data
     for (const c of pendingClean) {

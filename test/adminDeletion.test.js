@@ -293,11 +293,25 @@ describe('requestDeletion 中间态防重置', () => {
     expect(fx.deletion_requests[0].status).toBe(st)
   })
 
-  test('closed 后再次申请:重开新一轮', async () => {
-    const fx = { deletion_requests: [{ _id: U, openid: U, status: 'closed' }], masters: [] }
-    const r = await callReq(fx)
-    expect(r.already).toBe(false)
-    expect(fx.deletion_requests[0].status).toBe('open')
-    expect(fx.deletion_requests[0].reopenedAt).toBeTruthy()
+  test('closed 后再次申请:新建随机工单,旧单保持 closed', async () => {
+    const prev = process.env.DELETION_PSEUDONYM_KEY
+    process.env.DELETION_PSEUDONYM_KEY = 't006-deletion-pseudonym-key-32bytes!'
+    try {
+      const fx = {
+        deletion_requests: [{ _id: U, openid: U, status: 'closed' }],
+        masters: [],
+        key_escrow: [],
+        audit_ledger: [],
+        config: []
+      }
+      const r = await callReq(fx)
+      expect(r.already).toBe(false)
+      expect(r.requestId).toMatch(/^del_/)
+      expect(fx.deletion_requests.some(row => row._id === U && row.status === 'closed')).toBe(true)
+      expect(fx.deletion_requests.some(row => row._id === r.requestId && row.status === 'open')).toBe(true)
+    } finally {
+      if (prev === undefined) delete process.env.DELETION_PSEUDONYM_KEY
+      else process.env.DELETION_PSEUDONYM_KEY = prev
+    }
   })
 })

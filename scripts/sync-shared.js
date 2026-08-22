@@ -19,7 +19,12 @@ const MAP = {
   'mediaApply.js': ['mediaCheckCallback', 'cronTimeout'],
   'collections.js': ['login', 'admin'],
   'moderation.js': ['admin', 'applyMaster', 'getListings', 'getOrders', 'grabOrder',
-                    'mediaCheckCallback', 'publishListing', 'publishOrder', 'moderationWorker'],
+                     'mediaCheckCallback', 'publishListing', 'publishOrder', 'moderationWorker'],
+  // 删除/去标识化:申请入口与 cron 删除阶段共用矩阵、账本、密钥托管与 worker
+  'deletionMatrix.js': ['requestDeletion', 'cronTimeout'],
+  'keyEscrow.js': ['requestDeletion', 'cronTimeout'],
+  'auditLedger.js': ['requestDeletion', 'cronTimeout'],
+  'deletionWorker.js': ['cronTimeout'],
   // 日志同步到全部云函数:console.error 逐步迁移,新函数直接用
   'logger.js': ['login', 'publishOrder', 'getOrders', 'grabOrder', 'finishOrder', 'confirmOrder',
                 'cancelOrder', 'submitReview', 'applyMaster', 'complain', 'requestDeletion',
