@@ -101,7 +101,8 @@ const REQUIRED_INVARIANT_TRIGGER = {
   config: '0 */1 * * * * *',
   source: 'cloud.timer',
   clientCallable: false,
-  discoverySlaMs: 5 * 60 * 1000
+  slaClaimed: false,
+  freshWindowMs: 5 * 60 * 1000
 }
 
 const GUARDED_LOGGER_FUNCTIONS = [
@@ -813,7 +814,8 @@ function checkInvariantContracts(rootDir, checks, sources) {
   for (const field of ['nextCheckAt', 'nextRetryAt', 'lastCheckedAt', 'leaseUntil', 'evidence']) {
     if (!shared.includes(field)) problems.push('invariant_checks.field:' + field)
   }
-  if (!shared.includes('DISCOVERY_SLA_MS') || !shared.includes('5 * 60 * 1000')) problems.push('discovery SLA 5min')
+  if (!shared.includes('slaClaimed: false')) problems.push('must not claim 5min SLA')
+  if (!shared.includes('FRESH_WINDOW_MS')) problems.push('fresh window')
   if (!shared.includes("status: CHECK_STATUS.QUEUED") || !shared.includes('nextCheckAt')) {
     problems.push('due query status+nextCheckAt')
   }
@@ -835,7 +837,7 @@ function checkInvariantContracts(rootDir, checks, sources) {
     checks,
     'invariant.contracts',
     problems.length ? 'fail' : 'pass',
-    problems.length ? '投诉冻结不变量 worker 契约缺失' : '不变量检查事件、分钟级 worker 来源闸与 5 分钟 SLA 静态声明完整',
+    problems.length ? '投诉冻结不变量 worker 契约缺失' : '不变量检查事件、分钟级 worker 来源闸与 fresh-window 声明完整(未宣称 5 分钟 SLA)',
     problems.length ? { invalid: sorted(problems) } : undefined
   )
 }

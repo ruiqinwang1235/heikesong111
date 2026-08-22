@@ -128,8 +128,8 @@ CI 通过一次 `npm run test:coverage` 执行全量离线测试和覆盖率检�
    - `orders`:`status↑ + publishedAt↑`、`status↑ + finishedAt↑`(cronTimeout 定时关单/自动确认)
    - `masters`:`openid↑`(唯一)、`status↑`、`status↑ + cityKey↑ + memberExpireAt↑`(发单后圈同城有效会员推订阅通知)、`status↑ + cityKey↑ + memberExpireAt↑ + lastNotifiedAt↑`(新单通知轮转选取;memberExpireAt 是范围条件,排序在内存完成,单城师傅量大后如变慢再调优)
    - `reviews`:`orderId↑`
-   - `complaints`:`orderId↑ + status↑`(投诉单单去重查询)、`fromOpenid↑ + createdAt↓`(24h 限频)、`status↑ + _id↑`(不变量 worker 轮转扫描 open 投诉)、`status↑ + createdAt↑ + _id↑`(5 分钟窗口新投诉独立扫描,不跟 _id 游标排队)
-   - `orders`:`disputeHold↑ + _id↑`(不变量 worker 轮转扫描孤立冻结)、`disputeHold↑ + disputeHoldUpdatedAt↓ + _id↓`(5 分钟窗口新冻结,complain/admin/cron/repair 写入时间戳)
+   - `complaints`:`orderId↑ + status↑`(投诉单单去重查询)、`fromOpenid↑ + createdAt↓`(24h 限频)、`status↑ + _id↑`(不变量 worker 轮转扫描 open 投诉)、`status↑ + createdAt↑ + _id↑`(fresh-window 新投诉扫描,非 SLA)
+   - `orders`:`disputeHold↑ + _id↑`(不变量 worker 轮转扫描孤立冻结)、`disputeHold↑ + disputeHoldUpdatedAt↓ + _id↓`(fresh-window 新冻结,complain/admin/cron/repair 写入时间戳,非 SLA)
    - `invariant_checks`:`status↑ + nextCheckAt↑ + _id↑`、`status↑ + nextRetryAt↑ + _id↑`、`status↑ + leaseUntil↑ + _id↑`、`targetType↑ + targetId↑`(WHERE 到期字段 + 唯一 `_id` 排序/游标;nextRetryAt 只服务失败退避查询)
    - `invariant_events`:`checkId↑ + _id↑`(确定性 check/repair/triage 事件)
    - `invariant_worker_state`:`_id` 点查(open/held 种子游标,值为投诉/订单 `_id`)

@@ -4,12 +4,14 @@
   "title": "关键一致性事务化 / 投诉冻结不变量 worker",
   "role": "implementer",
   "state": "in_progress",
-  "updatedAt": "2026-08-22T18:28:28.000Z",
+  "updatedAt": "2026-08-22T18:40:07.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "f5d5e05",
-  "current": { "id": "D5", "summary": "隔离 timestamp D2 + 遗留告警 + 每页游标落盘，待独立 audit" },
-  "next": "独立审查复核，不标 passed",
-  "blockers": [],
+  "head": "e0f4e6c",
+  "current": { "id": "C2b", "summary": "5 分钟发现/修复 SLA 未证明，保持 blocked" },
+  "next": "独立审查复核；C2b 待预发布 P95，不标 passed",
+  "blockers": [
+    { "id": "C2b", "text": "5 分钟发现/修复 SLA 无预发布 P95/真库时钟证据", "since": "2026-08-22T18:40:07.000Z" }
+  ],
   "acceptance": [
     {
       "id": "D1",
@@ -48,8 +50,8 @@
       "kind": "deliverable",
       "text": "投诉事务同时写入带确定性 ID 的不变量检查事件，并配置使用复合索引、稳定游标、租约和有界批次的分钟级补偿 worker；记录 lastCheckedAt、异常证据和处置结果，不能依赖现有每小时 cron 才发现孤立状态",
       "status": "done",
-      "evidence": "D2 isolated timestamp path (m010 behind cursor/outside head); legacyHeldAlarm + fail-closed contract; timeBudgetMs/opBudget/timeoutAfterSeedPages persist-after-page; cronTimeout holdWrite; slaClaimed=false; test/invariant.test.js",
-      "note": "5 分钟 SLA 未宣称。待独立 audit，不声称 passed"
+      "evidence": "minute worker + holdWrite copies; cursor advances on timeout/overCapacity; no default 15s deadline; test/invariant.test.js",
+      "note": "不宣称 5 分钟 SLA"
     },
     {
       "id": "D6",
@@ -68,12 +70,20 @@
       "note": "基线"
     },
     {
-      "id": "C2",
+      "id": "C2a",
       "kind": "check",
-      "text": "任一未结订单投诉都对应 disputeHold=true；故意构造的孤立冻结标志或孤立投诉在 5 分钟内被不变量任务发现，并按可证明规则修复或转人工",
+      "text": "任一未结订单投诉都对应 disputeHold=true；孤立 hold/投诉可被 worker 发现并按规则修复或转人工",
       "status": "done",
-      "evidence": "timestamp fresh isolated; legacy no-ts alarm/fail-closed; 44/797; slaClaimed=false",
-      "note": "撤回 5 分钟 SLA 宣称。真实 P95 见 U3"
+      "evidence": "test/invariant.test.js 全状态 + D2 timestamp + alignOrderHold 并发补测",
+      "note": "离线证明；不含 5 分钟 SLA"
+    },
+    {
+      "id": "C2b",
+      "kind": "check",
+      "text": "故意构造的孤立冻结标志或孤立投诉在 5 分钟内被不变量任务发现并修复或转人工",
+      "status": "blocked",
+      "evidence": "",
+      "note": "未宣称 SLA；缺预发布 P95/真库时钟。见 U3"
     },
     {
       "id": "C3",
@@ -87,19 +97,22 @@
   "unverified": [
     { "id": "U1", "text": "真实 wx-server-sdk 多 orderBy/复合索引", "reason": "未连真库" },
     { "id": "U2", "text": "invariantWorker timer/ACL", "reason": "仅 config.json" },
-    { "id": "U3", "text": "5 分钟发现/修复 SLA 预发布 P95", "reason": "已撤回 SLA 宣称" },
+    { "id": "U3", "text": "5 分钟发现/修复 SLA 预发布 P95", "reason": "未宣称且无真机/预发布证据" },
     { "id": "U4", "text": "真实 AppID / 云环境 / 真机", "reason": "preflight 占位失败" }
   ],
   "tests": {
     "command": "eslint . && sync-shared --check && jest --runInBand && preflight --check",
-    "passed": 797,
+    "passed": 798,
     "failed": 0,
-    "ranAt": "2026-08-22T18:28:28.000Z",
+    "ranAt": "2026-08-22T18:40:07.000Z",
     "suites": 44,
     "preflight": "27 passed, 2 failed (placeholder AppID/values)"
   },
   "filesChanged": [
     "cloudfunctions/_shared/invariant.js",
+    "cloudfunctions/invariantWorker/index.js",
+    "scripts/preflight.js",
+    "docs/DEPLOYMENT_PREFLIGHT.md",
     "test/invariant.test.js"
   ]
 }

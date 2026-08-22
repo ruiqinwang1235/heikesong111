@@ -1,5 +1,5 @@
 // 受控分钟级投诉/冻结不变量 worker。客户端不可直接调用；真实触发器/ACL 需部署前验证。
-// 发现 SLA: 5 分钟。触发器每分钟跑一次，查询 status + nextCheckAt/nextRetryAt 到期项。
+// 不宣称 5 分钟发现 SLA。触发器每分钟跑一次；吞吐由 workBudget/seedPages 界定，无默认 15s 墙钟。
 const crypto = require('crypto')
 const cloud = require('wx-server-sdk')
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV })
@@ -45,5 +45,5 @@ exports.main = async (event) => {
     batchSize: invariant.BATCH_SIZE,
     owner: 'invariantWorker'
   })
-  return { ok: true, result, discoverySlaMs: invariant.DISCOVERY_SLA_MS }
+  return { ok: true, result, slaClaimed: false, freshWindowMs: invariant.FRESH_WINDOW_MS }
 }

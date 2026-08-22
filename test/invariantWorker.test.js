@@ -50,15 +50,17 @@ afterEach(() => {
 })
 
 describe('触发器与查询契约', () => {
-  test('声明分钟级触发器、复合查询字段和 5 分钟发现 SLA', () => {
+  test('声明分钟级触发器、复合查询字段且不宣称 5 分钟 SLA', () => {
     const invariant = loadInvariant()
     expect(invariant.TRIGGER).toMatchObject({
       functionName: 'invariantWorker',
       name: 'invariant-minute',
       config: '0 */1 * * * * *',
-      discoverySlaMs: 5 * 60 * 1000
+      slaClaimed: false,
+      freshWindowMs: 5 * 60 * 1000
     })
-    expect(invariant.DISCOVERY_SLA_MS).toBe(5 * 60 * 1000)
+    expect(invariant.FRESH_WINDOW_MS).toBe(5 * 60 * 1000)
+    expect(invariant.DISCOVERY_BUDGET.slaClaimed).toBe(false)
     expect(invariant.QUERY_CONTRACTS.dueChecks).toMatchObject({
       collection: 'invariant_checks', equality: { status: 'queued' }, range: 'nextCheckAt',
       orderBy: ['nextCheckAt', '_id']
@@ -150,7 +152,8 @@ describe('覆盖全部订单状态的发现与修复', () => {
     }
     const res = await runWorker(fx)
     expect(res.ok).toBe(true)
-    expect(res.discoverySlaMs).toBe(5 * 60 * 1000)
+    expect(res.slaClaimed).toBe(false)
+    expect(res.freshWindowMs).toBe(5 * 60 * 1000)
     expect(fx.orders[0].disputeHold).toBe(true)
     expect(fx.invariant_checks[0]).toMatchObject({
       lastOutcome: 'set_hold', status: 'queued'

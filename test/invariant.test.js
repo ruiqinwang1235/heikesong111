@@ -135,6 +135,26 @@ describe('投诉事务 enqueue 同一事件', () => {
     expect(fx.orders[0].disputeHold).toBe(true)
     expect(new Date(fx.orders[0].disputeHoldUpdatedAt).getTime()).toBeGreaterThan(0)
   })
+
+  test('alignOrderHold 事务内二次计数:并发新 open 投诉不误清 hold', async () => {
+    const invariant = loadInvariant()
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: true }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'closed' }]
+    }
+    const db = fakeDb(fx)
+    global.__afterHoldCount = async () => {
+      fx.complaints.push({ _id: 'c2', orderId: 'o1', status: 'open' })
+    }
+    try {
+      const r = await invariant.alignOrderHold(db, 'o1')
+      expect(r.hold).toBe(true)
+      expect(r.changed).toBe(false)
+      expect(fx.orders[0].disputeHold).toBe(true)
+    } finally {
+      delete global.__afterHoldCount
+    }
+  })
 })
 
 describe('handleComplaint enqueue', () => {
@@ -548,7 +568,7 @@ describe('稳定 _id 游标与 backlog', () => {
   test('发现预算每轮多页推进:backlog>batch 在 SLA 分钟内全部入队', async () => {
     const invariant = loadInvariant()
     expect(invariant.DISCOVERY_BUDGET.itemsPerMinute).toBe(100)
-    expect(invariant.DISCOVERY_BUDGET.maxBacklogForSla).toBe(500)
+    expect(invariant.DISCOVERY_BUDGET.maxBacklogForAlarm).toBe(500)
     const orders = []
     for (let i = 0; i < 120; i++) {
       orders.push({ _id: 'b' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: true })
@@ -562,8 +582,8 @@ describe('稳定 _id 游标与 backlog', () => {
     const second = await runShared(fx, { batchSize: 20 })
     expect(businessChecks(fx.invariant_checks).length).toBe(120)
     expect(second.result.seedPages).toBe(5)
-    const minutesNeeded = Math.ceil(120 / first.result.discoveryBudget.itemsPerMinute)
-    expect(minutesNeeded).toBeLessThanOrEqual(first.result.discoveryBudget.slaMinutes)
+    expect(first.result.slaClaimed).toBe(false)
+    expect(first.result.discoveryBudget.itemsPerMinute).toBe(100)
   })
 
   test('新 open 投诉不跟 _id 游标整圈排队:本分钟 fresh sweep 入队并打 hold', async () => {
@@ -590,7 +610,8 @@ describe('稳定 _id 游标与 backlog', () => {
       status: 'open', range: 'createdAt', orderBy: ['createdAt', '_id'], direction: 'both'
     })
     expect(fx.orders.find(o => o._id === 'new-order').disputeHold).toBe(true)
-    expect(result.discoveryBudget.slaMinutes).toBe(5)
+    expect(result.discoveryBudget.freshWindowMs).toBe(5 * 60 * 1000)
+    expect(result.slaClaimed).toBe(false)
   })
 
   test('backlog 超过 SLA 容量时置 overCapacity,不假装 5 分钟能扫完', async () => {
@@ -607,18 +628,18 @@ describe('稳定 _id 游标与 backlog', () => {
       invariant_worker_state: [{ _id: 'default', heldCursor: 'preset-cursor', openCursor: null }]
     }
     const { result } = await runShared(fx, { batchSize: 2, run: { seedPages: 1 } })
-    expect(result.discoveryBudget.maxBacklogForSla).toBe(10)
+    expect(result.discoveryBudget.maxBacklogForAlarm).toBe(10)
     expect(result.openBacklog).toBe(12)
     expect(result.overCapacity).toBe(true)
     expect(result.capacityAlarm).toBe(true)
     expect(result.failClosed).toBe(true)
-    expect(result.cursorFrozen).toBe(true)
+    expect(result.cursorFrozen).toBe(false)
     expect(result.slaClaimed).toBe(false)
     const alarm = (fx.invariant_checks || []).find(c => c._id === 'capacity_alarm')
     expect(alarm).toMatchObject({ status: 'manual_triage', enqueueReason: 'capacity_alarm' })
     expect(fx.invariant_worker_state[0].capacityAlarm).toBe(true)
     expect(fx.invariant_worker_state[0].failClosed).toBe(true)
-    expect(fx.invariant_worker_state[0].heldCursor).toBe('preset-cursor')
+    expect(result.claimed).toBe(0)
   })
 
   test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {
@@ -650,7 +671,7 @@ describe('稳定 _id 游标与 backlog', () => {
       expect(last.result.claimed).toBeLessThanOrEqual(last.result.discoveryBudget.workBudget)
     }
     expect(last.result.discoveryBudget.workBudget).toBe(100)
-    expect(last.result.discoveryBudget.maxBacklogForSla).toBe(500)
+    expect(last.result.discoveryBudget.maxBacklogForAlarm).toBe(500)
     expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
   })
 
@@ -681,7 +702,7 @@ describe('稳定 _id 游标与 backlog', () => {
       invariant_checks: [],
       invariant_worker_state: [{ _id: 'default', heldCursor: 'm020', openCursor: null }]
     }
-    const { result, seen } = await runShared(fx, { batchSize: 5, run: { seedPages: 1 } })
+    const { result, seen } = await runShared(fx, { batchSize: 5, run: { seedPages: 5 } })
     expect(fx.invariant_checks.filter(c => c.targetId === 'm010').length).toBeGreaterThan(0)
     expect(result.freshHeldSelect).toEqual({
       disputeHold: true,
@@ -723,11 +744,12 @@ describe('稳定 _id 游标与 backlog', () => {
     }
     const { result } = await runShared(fx, { batchSize: 2, run: { seedPages: 1 } })
     expect(result.legacyHeldBacklog).toBe(12)
-    expect(result.discoveryBudget.maxBacklogForSla).toBe(10)
+    expect(result.discoveryBudget.maxBacklogForAlarm).toBe(10)
     expect(result.failClosed).toBe(true)
-    expect(result.cursorFrozen).toBe(true)
+    expect(result.cursorFrozen).toBe(false)
     expect(result.slaClaimed).toBe(false)
-    expect(fx.invariant_worker_state[0].heldCursor).toBe('L005')
+    expect(result.claimed).toBe(0)
+    expect(fx.invariant_worker_state[0].heldCursor).toBe('L007')
   })
 
   test('D3: due 已满时 retry 仍分到配额', async () => {

@@ -31,20 +31,17 @@ const OUTCOME = Object.freeze({
 const BATCH_SIZE = 20
 const LEASE_MS = 2 * 60 * 1000
 const RECHECK_MS = 5 * 60 * 1000
-const DISCOVERY_SLA_MS = 5 * 60 * 1000
+const FRESH_WINDOW_MS = 5 * 60 * 1000
+const DISCOVERY_SLA_MS = FRESH_WINDOW_MS
 const SEED_PAGES_PER_RUN = 5
-const RUN_DEADLINE_MS = 15 * 1000
 const DISCOVERY_BUDGET = Object.freeze({
   seedPagesPerRun: SEED_PAGES_PER_RUN,
   batchSize: BATCH_SIZE,
   itemsPerMinute: SEED_PAGES_PER_RUN * BATCH_SIZE,
-  slaMinutes: DISCOVERY_SLA_MS / 60000,
+  freshWindowMs: FRESH_WINDOW_MS,
   slaClaimed: false,
-  runDeadlineMs: RUN_DEADLINE_MS,
-  maxBacklogForSla: SEED_PAGES_PER_RUN * BATCH_SIZE * (DISCOVERY_SLA_MS / 60000),
-  // 无 disputeHoldUpdatedAt 的孤立 hold 只走 _id 游标,吞吐=workBudget/min;不宣称 SLA。
-  // 存在任意遗留行则持久 legacy_hold_alarm;数量超过 maxBacklogForSla 则 fail-closed 冻游标。
-  legacyHeldContract: 'cursor-only, no SLA, alarm if any, fail-closed if over maxBacklogForSla'
+  maxBacklogForAlarm: SEED_PAGES_PER_RUN * BATCH_SIZE * 5,
+  legacyHeldContract: 'cursor-only, no SLA, alarm if any, alarm+stop-claims if over maxBacklogForAlarm'
 })
 const APPLIED_OUTCOMES = Object.freeze([
   OUTCOME.OK, OUTCOME.SET_HOLD, OUTCOME.CLEAR_HOLD, OUTCOME.MANUAL
@@ -63,7 +60,8 @@ const TRIGGER = Object.freeze({
   config: '0 */1 * * * * *',
   source: 'cloud.timer',
   clientCallable: false,
-  discoverySlaMs: DISCOVERY_SLA_MS
+  slaClaimed: false,
+  freshWindowMs: FRESH_WINDOW_MS
 })
 
 // 可审查复合查询契约:WHERE 等值 + 一个到期范围;ORDER/游标只用唯一 _id,不用可能同值的时间字段。
@@ -125,15 +123,39 @@ function holdWrite(shouldHold, db) {
 
 async function alignOrderHold(db, orderId) {
   if (!orderId) return { changed: false }
-  const order = await getOptionalDoc(db.collection('orders'), orderId)
-  if (!order) return { changed: false }
-  const stillOpen = (await db.collection('complaints').where({ orderId, status: 'open' }).count()).total
-  const shouldHold = stillOpen > 0
-  if ((order.disputeHold === true) === shouldHold) {
-    return { changed: false, hold: shouldHold }
+  const cmd = db.command
+  const firstOpen = (await db.collection('complaints').where({ orderId, status: 'open' }).count()).total
+  if (typeof global !== 'undefined' && typeof global.__afterHoldCount === 'function') {
+    await global.__afterHoldCount(orderId)
   }
-  const upd = await db.collection('orders').doc(orderId).update({ data: holdWrite(shouldHold, db) })
-  return { changed: !!(upd && upd.stats && upd.stats.updated === 1), hold: shouldHold }
+  const stillOpen = (await db.collection('complaints').where({ orderId, status: 'open' }).count()).total
+  if (stillOpen > 0) {
+    const upd = await db.collection('orders').where({
+      _id: orderId,
+      disputeHold: cmd.neq(true)
+    }).update({ data: holdWrite(true, db) })
+    return {
+      changed: !!(upd && upd.stats && upd.stats.updated === 1),
+      hold: true,
+      raced: firstOpen !== stillOpen
+    }
+  }
+  const cleared = await db.collection('orders').where({
+    _id: orderId,
+    disputeHold: true
+  }).update({ data: holdWrite(false, db) })
+  const racedOpen = (await db.collection('complaints').where({ orderId, status: 'open' }).count()).total
+  if (racedOpen > 0) {
+    await db.collection('orders').where({
+      _id: orderId,
+      disputeHold: cmd.neq(true)
+    }).update({ data: holdWrite(true, db) })
+    return { changed: true, hold: true, raced: true }
+  }
+  return {
+    changed: !!(cleared && cleared.stats && cleared.stats.updated === 1),
+    hold: false
+  }
 }
 
 function stable(value) {
@@ -759,10 +781,6 @@ function runGuard(result) {
     result.timedOut = true
     return false
   }
-  if (result.opBudget != null && (Number(result.opsUsed) || 0) >= Number(result.opBudget)) {
-    result.timedOut = true
-    return false
-  }
   return true
 }
 
@@ -902,10 +920,10 @@ async function runWorker(opts) {
   const seedPages = opts.seedPages || SEED_PAGES_PER_RUN
   const workBudget = seedPages * batchSize
   const nowMs = Date.now()
-  const timeBudgetMs = opts.timeBudgetMs == null ? RUN_DEADLINE_MS : Number(opts.timeBudgetMs)
+  const timeBudgetMs = opts.timeBudgetMs == null ? null : Number(opts.timeBudgetMs)
   const deadlineAt = opts.deadlineAt != null
     ? Number(opts.deadlineAt)
-    : nowMs + timeBudgetMs
+    : (timeBudgetMs == null ? null : nowMs + timeBudgetMs)
   const result = {
     seededOpen: 0,
     seededHeld: 0,
@@ -920,7 +938,7 @@ async function runWorker(opts) {
     errors: 0,
     openCursor: null,
     heldCursor: null,
-    discoverySlaMs: DISCOVERY_SLA_MS,
+    freshWindowMs: FRESH_WINDOW_MS,
     trigger: TRIGGER.config,
     seedPages,
     freshCheckIds: [],
@@ -928,7 +946,6 @@ async function runWorker(opts) {
     timeBudgetMs,
     startedAt: nowMs,
     opsUsed: 0,
-    opBudget: opts.opBudget == null ? seedPages + workBudget : Number(opts.opBudget),
     timedOut: false,
     slaClaimed: false,
     discoveryBudget: {
@@ -937,12 +954,11 @@ async function runWorker(opts) {
       workBudget,
       processBudget: workBudget,
       itemsPerMinute: workBudget,
-      slaMinutes: DISCOVERY_BUDGET.slaMinutes,
+      freshWindowMs: FRESH_WINDOW_MS,
       slaClaimed: false,
-      runDeadlineMs: RUN_DEADLINE_MS,
       timeBudgetMs,
       legacyHeldContract: DISCOVERY_BUDGET.legacyHeldContract,
-      maxBacklogForSla: workBudget * DISCOVERY_BUDGET.slaMinutes
+      maxBacklogForAlarm: workBudget * 5
     }
   }
   let state = { openCursor: null, heldCursor: null }
@@ -970,10 +986,10 @@ async function runWorker(opts) {
       disputeHoldUpdatedAt: db.command.gt(new Date(0))
     }).count()).total
     result.legacyHeldBacklog = Math.max(0, heldBacklog - heldWithTs)
-    result.overCapacity = openBacklog > result.discoveryBudget.maxBacklogForSla ||
-      heldBacklog > result.discoveryBudget.maxBacklogForSla
+    result.overCapacity = openBacklog > result.discoveryBudget.maxBacklogForAlarm ||
+      heldBacklog > result.discoveryBudget.maxBacklogForAlarm
     result.failClosed = result.overCapacity ||
-      result.legacyHeldBacklog > result.discoveryBudget.maxBacklogForSla
+      result.legacyHeldBacklog > result.discoveryBudget.maxBacklogForAlarm
     await persistCapacityAlarm(db, result, nowMs)
     await persistLegacyHeldAlarm(db, result, nowMs)
     if (runGuard(result)) await seedFreshOpen(db, nowMs, workBudget, result)
@@ -985,8 +1001,8 @@ async function runWorker(opts) {
       openCursor = await seedPage(db, 'open', openCursor, batchSize, result, nowMs)
       heldCursor = await seedPage(db, 'held', heldCursor, batchSize, result, nowMs)
       result.opsUsed = (Number(result.opsUsed) || 0) + 1
-      result.openCursor = result.failClosed ? state.openCursor : openCursor
-      result.heldCursor = result.failClosed ? state.heldCursor : heldCursor
+      result.openCursor = openCursor
+      result.heldCursor = heldCursor
       await persistProgress(db, result, nowMs, { openBacklog, heldBacklog })
       if (opts.timeoutAfterSeedPages != null && page + 1 >= Number(opts.timeoutAfterSeedPages)) {
         result.timedOut = true
@@ -998,18 +1014,13 @@ async function runWorker(opts) {
       await seedPage(db, 'open', null, batchSize, result, nowMs)
       await seedPage(db, 'held', null, batchSize, result, nowMs)
     }
-    if (runGuard(result)) {
+    if (runGuard(result) && !result.failClosed) {
       await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result, workBudget)
       await claimAndProcessDue(db, owner, nowMs, workBudget, log, result)
     }
-    result.cursorFrozen = result.failClosed === true
-    if (result.failClosed) {
-      result.openCursor = state.openCursor
-      result.heldCursor = state.heldCursor
-    } else {
-      result.openCursor = openCursor
-      result.heldCursor = heldCursor
-    }
+    result.cursorFrozen = false
+    result.openCursor = openCursor
+    result.heldCursor = heldCursor
     await persistProgress(db, result, nowMs, { openBacklog, heldBacklog })
   } catch (e) {
     result.errors++
@@ -1020,8 +1031,8 @@ async function runWorker(opts) {
 
 module.exports = {
   KIND, CHECK_STATUS, EVENT_KIND, OUTCOME,
-  BATCH_SIZE, LEASE_MS, RECHECK_MS, DISCOVERY_SLA_MS, SEED_PAGES_PER_RUN,
-  RUN_DEADLINE_MS, DISCOVERY_BUDGET, MAX_ATTEMPTS, APPLIED_OUTCOMES,
+  BATCH_SIZE, LEASE_MS, RECHECK_MS, FRESH_WINDOW_MS, DISCOVERY_SLA_MS, SEED_PAGES_PER_RUN,
+  DISCOVERY_BUDGET, MAX_ATTEMPTS, APPLIED_OUTCOMES,
   FAR_FUTURE, TRIGGER, QUERY_CONTRACTS,
   makeCheckId, makeEventId, enqueueCheck, enqueueComplaintInvariant, writeEvent,
   expiredLeaseFilter, isAppliedSuccess, runWorker, decideHold, holdWrite, alignOrderHold

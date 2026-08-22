@@ -16,7 +16,7 @@ node scripts/preflight.js --check --json
 - 小程序/云函数根目录一致；20 个云函数目录都拥有 `index.js`、`package.json`、`package-lock.json`，且 package metadata 与 lockfile 根依赖一致。
 - `cloud.openapi.*` 的静态调用与对应云函数 `config.json` 的 `permissions.openapi` 完全一致。
 - 订单池、订单、师傅、投诉、商品和取号查询所需的索引已经在仓库声明；声明与当前 README 的部署清单保持同一组字段和方向。
-- `mediaCheckCallback` 只接受受控 HMAC adapter 转发的 `wxa_media_check` envelope；`moderationWorker` 的分钟级 timer、内部来源闸和 `clientCallable=false` 声明存在且与代码目录对应。原生微信回调不能直接绕过 adapter。`invariantWorker` 以同样的分钟级 timer（`0 */1 * * * * *`）和 `clientCallable=false` 声明 5 分钟发现 SLA；仓库声明 `invariant_checks` / `invariant_events` / `invariant_worker_state` 及对应复合索引。真实云索引、timer payload/ACL 仍未验证。
+- `mediaCheckCallback` 只接受受控 HMAC adapter 转发的 `wxa_media_check` envelope；`moderationWorker` 的分钟级 timer、内部来源闸和 `clientCallable=false` 声明存在且与代码目录对应。原生微信回调不能直接绕过 adapter。`invariantWorker` 以同样的分钟级 timer（`0 */1 * * * * *`）和 `clientCallable=false` 运行，**不宣称 5 分钟发现 SLA**；fresh-window 仅用于新投诉/新冻结查询。仓库声明 `invariant_checks` / `invariant_events` / `invariant_worker_state` 及对应复合索引。真实云索引、timer payload/ACL 仍未验证。
 - `cloudfunctions/_shared/logger.js` 导出结构化 logger，并能输出带 `level`、`fn`、`msg`、`ts` 固定字段的单行 JSON；预检通过一次受控 logger 行为探针验证这一必要契约，不绑定具体源码表达式。关键业务函数的 logger 副本和关联键锚点也受静态检查。`publishOrder` 的客户端/云函数 `requestId` 是 T0-01 的硬依赖；若当前代码尚未合入该业务实现，预检应当失败，不能用已有 `orderId/traceId` 冒充完成。
 - `callFn` 为写操作补齐并传播 `correlationId/requestId`；`cloudfunctions/_shared/observability.js` 约定业务事件、技术指标和 outbox 字段，事件/outbox 记录继承父关联 ID 且不得包含原始 OPENID/手机号/地址/fileID。微信 API `accepted` 不得写成最终送达。
 - 根 `package.json` 的 Jest `coverageThreshold` 与 `test:coverage`、两个 GitHub Actions workflow 必须实际执行 lint、覆盖率门槛、`sync-shared --check` 和 preflight。
@@ -116,7 +116,8 @@ node scripts/preflight.js --check --json
       "config": "0 */1 * * * * *",
       "source": "cloud.timer",
       "clientCallable": false,
-      "discoverySlaMs": 300000
+      "slaClaimed": false,
+      "freshWindowMs": 300000
     }
   ],
   "indexes": [
