@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:28:28.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "55cdfd4",
+  "head": "f5d5e05",
   "current": { "id": "D5", "summary": "隔离 timestamp D2 + 遗留告警 + 每页游标落盘，待独立 audit" },
   "next": "独立审查复核，不标 passed",
   "blockers": [],

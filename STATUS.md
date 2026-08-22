@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（已撤回 5 分钟 SLA 宣称，待独立 audit，不声称 passed/merge）
+- state: `in_progress`（已撤回 5 分钟 SLA 宣称 f5d5e05，待独立 audit，不声称 passed/merge）
 - current: 隔离 timestamp D2 + 遗留告警 + 每页游标落盘
 - next: 独立审查复核
 - blockers: none
