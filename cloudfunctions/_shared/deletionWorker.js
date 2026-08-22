@@ -183,14 +183,29 @@ async function unlinkModerationJobsForHost(db, hostId, subjectId, subjectOpenid,
   return handled
 }
 
-async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId) {
+async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budgetState) {
+  const plan = HOST_LINKED_SCAN_PLAN[0]
+  const cursor = (ticket.cursor && ticket.cursor.scanKey === plan.key) ? ticket.cursor : {
+    scanKey: plan.key,
+    hostOffset: 0
+  }
+  if (!budgetState || budgetState.left <= 0) {
+    return { continued: true, cursor }
+  }
   const hostIds = await collectSubjectHostIds(db, target, {
     subjectId,
     processedTargets: ticket.processedTargets
   })
-  for (const hostId of hostIds) {
-    await unlinkModerationJobsForHost(db, hostId, subjectId, target, ticket.summary)
+  let offset = cursor.hostOffset || 0
+  while (offset < hostIds.length && budgetState.left > 0) {
+    const n = await unlinkModerationJobsForHost(db, hostIds[offset], subjectId, target, ticket.summary)
+    budgetState.left -= Math.max(n, 1)
+    offset += 1
   }
+  if (offset < hostIds.length) {
+    return { continued: true, cursor: { scanKey: plan.key, hostOffset: offset } }
+  }
+  return { continued: false, cursor: { scanKey: null, afterId: null }, hostCount: hostIds.length }
 }
 
 async function residualHostLinkedJobs(db, target, options) {
@@ -448,6 +463,8 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
   return handled
 }
 
+// 完成门:只读、必须扫完才能标 executed。分页走与 sweep 相同的组合索引,
+// 不消耗 mutation docBudget——提前停会漏报残留或误标完成。
 async function residualScan(db, target, options) {
   const residuals = []
   for (const check of residualScanPlan()) {
@@ -513,6 +530,7 @@ async function resolveTarget(db, ticket) {
 function nextScanIndex(ticket) {
   const cursor = ticket.cursor || {}
   if (!cursor.scanKey) return 0
+  if (HOST_LINKED_SCAN_PLAN[0] && cursor.scanKey === HOST_LINKED_SCAN_PLAN[0].key) return SCAN_PLAN.length
   const idx = SCAN_PLAN.findIndex(step => step.key === cursor.scanKey)
   return idx < 0 ? 0 : idx
 }
@@ -566,7 +584,9 @@ async function processTicket(deps, ticket, budgetState) {
   const deletedFiles = new Set()
   const reservedFiles = await loadReservedCleanupFiles(db)
   let scanIdx = nextScanIndex(ticket)
-  let afterId = (ticket.cursor && ticket.cursor.afterId) || null
+  const onHostSweep = !!(ticket.cursor && HOST_LINKED_SCAN_PLAN[0] &&
+    ticket.cursor.scanKey === HOST_LINKED_SCAN_PLAN[0].key)
+  let afterId = onHostSweep ? null : ((ticket.cursor && ticket.cursor.afterId) || null)
   let batches = 0
 
   while (scanIdx < SCAN_PLAN.length && budgetState.left > 0) {
@@ -656,7 +676,20 @@ async function processTicket(deps, ticket, budgetState) {
     ticket.summary = Object.assign({}, ticket.summary, { userRemoved: true })
   }
 
-  await sweepHostLinkedModerationJobs(db, ticket, target, subjectId)
+  const sweep = await sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budgetState)
+  if (sweep.continued) {
+    await updateTicket(db, ticket._id, {
+      status: DELETION_STATUS.PENDING_RETRY,
+      cursor: sweep.cursor,
+      progress: ticket.progress,
+      summary: ticket.summary,
+      processedTargets: ticket.processedTargets,
+      leaseToken: '',
+      leaseExpiresAt: new Date(0),
+      lastRunAt: db.serverDate()
+    })
+    return { status: DELETION_STATUS.PENDING_RETRY, continued: true, batches, hostSweep: true }
+  }
 
   const residuals = await residualScan(db, target, {
     subjectId,
@@ -700,6 +733,7 @@ async function processTicket(deps, ticket, budgetState) {
 
   await updateTicket(db, ticket._id, {
     status: DELETION_STATUS.EXECUTED,
+    cursor: { scanKey: null, afterId: null },
     failedOps: [],
     lastBlockers: [],
     lastResiduals: [],

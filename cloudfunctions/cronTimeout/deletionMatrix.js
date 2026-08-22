@@ -471,6 +471,19 @@ const SCAN_PLAN = [
 //   2. 合并工单 processedTargets 中已处理的宿主 _id(商品硬删后只能靠这份名单);
 //   3. 再按 moderation_jobs.targetId == hostId 等值分页,每页 50 条。
 // cleanupPending=true 的 fileID 归 T0-05 媒体清理,残留核验不计为删除阶段失败。
+//
+// 微信云开发:等值 where + 不同字段 orderBy / _id 范围游标必须有组合索引,
+// 否则控制台会报 index not found(-502005)。已有 userOpenid+publishedAt、
+// sellerOpenid+createdAt、targetType+targetId+status 不能覆盖 orderBy('_id')。
+// masters._id 等值是主键点查,走内置 _id 索引,不另建复合索引。
+const HOST_LINKED_REQUIRED_INDEXES = [
+  { collection: 'orders', fields: [['userOpenid', 'asc'], ['_id', 'asc']] },
+  { collection: 'orders', fields: [['masterOpenid', 'asc'], ['_id', 'asc']] },
+  { collection: 'listings', fields: [['sellerOpenid', 'asc'], ['_id', 'asc']] },
+  { collection: 'masters', fields: [['openid', 'asc'], ['_id', 'asc']] },
+  { collection: 'moderation_jobs', fields: [['targetId', 'asc'], ['_id', 'asc']] }
+]
+
 const HOST_LINKED_SCAN_PLAN = [
   {
     key: 'moderation_jobs.host_linked',
@@ -481,6 +494,10 @@ const HOST_LINKED_SCAN_PLAN = [
     queryContract: 'page-hosts-by-owner-then-jobs-by-targetId',
     hostPageSize: 100,
     jobPageSize: 50,
+    requiredIndexes: HOST_LINKED_REQUIRED_INDEXES,
+    primaryKeyQueries: [
+      { collection: 'masters', ownerField: '_id', index: 'builtin-_id' }
+    ],
     viaHosts: [
       { collection: 'orders', ownerField: 'userOpenid', hostIdField: '_id' },
       { collection: 'orders', ownerField: 'masterOpenid', hostIdField: '_id' },
@@ -548,6 +565,7 @@ module.exports = {
   ORDER_USER_CLEAR_FIELDS,
   DELETION_MATRIX,
   SCAN_PLAN,
+  HOST_LINKED_REQUIRED_INDEXES,
   HOST_LINKED_SCAN_PLAN,
   matrixCollections,
   findMatrixRows,

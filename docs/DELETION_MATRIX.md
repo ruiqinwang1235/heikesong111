@@ -67,14 +67,14 @@
 - `outbox_events` 以订单 `_id` + `targetVersion` 为键,`targetRefs.masterIdHash` 已是哈希,没有原始 OPENID。订单匿名化后 outbox 行保留作通知证据,删除 worker 不得把它当任务队列出队。
 - `moderation_callback_inbox` 只存 `traceId` / payload digest / signature digest,通过 job 关联宿主,没有主体字段。
 - `moderation_worker_state` 是 `_id=default` 的系统游标单例。
-- `moderation_jobs` 的 order/listing `targetId` 是宿主记录 ID;只有师傅资质/头像任务的 `targetId` 可能等于 OPENID。直接身份扫描仍按 `targetId === OPENID`。宿主关联任务必须先按 `orders.userOpenid` / `orders.masterOpenid` / `listings.sellerOpenid` / `masters._id|openid` 分页收集宿主 ID(并合并工单 `processedTargets`,因为商品会硬删),再按 `moderation_jobs.targetId` 等值分页。`fileID` 可能含 `/orders/<OPENID>/` 或 `/listings/<OPENID>/`;删除阶段置空非 `cleanupPending` 的 `fileID`,主体型 `targetId` 改为伪名。`cleanupPending=true` 的 `fileID` 归 T0-05,本阶段不删云文件。
+- `moderation_jobs` 的 order/listing `targetId` 是宿主记录 ID;只有师傅资质/头像任务的 `targetId` 可能等于 OPENID。直接身份扫描仍按 `targetId === OPENID`。宿主关联任务必须先按 `orders.userOpenid` / `orders.masterOpenid` / `listings.sellerOpenid` / `masters._id|openid` 分页收集宿主 ID(并合并工单 `processedTargets`,因为商品会硬删),再按 `moderation_jobs.targetId` 等值分页。微信云开发要求这些 `where(等值)+orderBy(_id)` 使用组合索引,已写入 `HOST_LINKED_REQUIRED_INDEXES` / 预检 manifest / README;`masters._id` 等值走内置主键。`fileID` 可能含 `/orders/<OPENID>/` 或 `/listings/<OPENID>/`;删除阶段置空非 `cleanupPending` 的 `fileID`,主体型 `targetId` 改为伪名。`cleanupPending=true` 的 `fileID` 归 T0-05,本阶段不删云文件。
 - 残留核验必须证明:属于被删主体的宿主记录上,不再残留含该主体的 `moderation_jobs.fileID`(T0-05 `cleanupPending` 例外)。这不是 `targetId === OPENID` 能单独覆盖的。
 
 ## 4. Worker 与 cron 阶段边界
 
 - 状态:`open` / `running` / `pending_retry` / `executed` / `closed`。
 - 每集合稳定游标(`scanKey` + `_id > afterId`)+ 小批量(默认 50)+ 租约(默认 60s)。
-- 单轮文档预算用尽即停,工单保持可续跑;完成前按矩阵 `scanIdentityFields` 与 `HOST_LINKED_SCAN_PLAN` 做残留核验。
+- 单轮文档预算用尽即停,工单保持可续跑。身份扫描与 host-linked sweep 共用 `docBudget`;sweep 按宿主偏移续跑。残留核验是完成门,只读且必须扫完,不消耗 mutation 预算(提前停会漏报或误标完成)。
 - 管理员仍在 `config.adminOpenids` 时阻断,不删数据。
 - `cronTimeout` 阶段互斥:
   1. 隐私生命周期(完结订单 180 天)

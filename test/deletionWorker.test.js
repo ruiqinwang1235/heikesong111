@@ -7,11 +7,13 @@ const {
   DELETION_MATRIX,
   SCAN_PLAN,
   HOST_LINKED_SCAN_PLAN,
+  HOST_LINKED_REQUIRED_INDEXES,
   residualScanPlan,
   hostLinkedScanPlan,
   declaredIdentityFields,
   MATRIX_VERSION
 } = require('../cloudfunctions/_shared/deletionMatrix')
+const { REQUIRED_INDEXES } = require('../scripts/preflight')
 
 const KEY = 't006-deletion-pseudonym-key-32bytes!'
 const TARGET = 'user-del-1000'
@@ -152,6 +154,16 @@ describe('处置矩阵终审覆盖当前集合', () => {
       'orders.masterOpenid',
       'orders.userOpenid'
     ].sort())
+    expect(plan[0].requiredIndexes).toEqual(HOST_LINKED_REQUIRED_INDEXES)
+    expect(plan[0].primaryKeyQueries).toEqual([
+      { collection: 'masters', ownerField: '_id', index: 'builtin-_id' }
+    ])
+    const declared = REQUIRED_INDEXES.map(item =>
+      item.collection + '|' + item.fields.map(field => field[0] + ':' + field[1]).join(','))
+    for (const index of HOST_LINKED_REQUIRED_INDEXES) {
+      const key = index.collection + '|' + index.fields.map(field => field[0] + ':' + field[1]).join(',')
+      expect(declared).toContain(key)
+    }
   })
 })
 
@@ -406,6 +418,48 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
       })
     ])
     expect(left.some(item => item.collection === 'moderation_jobs' && item.field === 'targetId')).toBe(false)
+  })
+
+  test('host-linked sweep 消耗 docBudget 并按 hostOffset 续跑', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.users = []
+    fx.orders = Array.from({ length: 40 }, (_, i) => ({
+      _id: 'h' + pad(i + 1),
+      userOpenid: TARGET,
+      status: 'completed',
+      photos: []
+    }))
+    fx.moderation_jobs = fx.orders.map(order => ({
+      _id: 'job-' + order._id,
+      targetType: 'order',
+      targetId: order._id,
+      fileID: 'cloud://env/orders/' + TARGET + '/r/' + order._id + '.jpg',
+      status: 'pass'
+    }))
+    let hostSweepSeen = 0
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 15, batchSize: 15 })
+      if (fx.deletion_requests[0].status === 'pending_retry' &&
+          fx.deletion_requests[0].cursor &&
+          fx.deletion_requests[0].cursor.scanKey === 'moderation_jobs.host_linked') {
+        hostSweepSeen += 1
+        expect(fx.deletion_requests[0].cursor.hostOffset).toBeGreaterThan(0)
+      }
+    }
+    expect(rounds).toBeGreaterThan(3)
+    expect(hostSweepSeen).toBeGreaterThan(0)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.every(row => row.fileID === '')).toBe(true)
+    const left = await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: fx.deletion_requests[0].processedTargets
+    })
+    expect(left).toEqual([])
   })
 
   test('宿主订单/商品审核任务解绑 fileID,无关订单任务不动,T0-05 cleanup 不删文件', async () => {

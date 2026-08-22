@@ -330,6 +330,25 @@ describe('deployment preflight', () => {
     for (const value of Object.values(external.secrets)) expect(`${result.stdout}\n${result.stderr}`).not.toContain(value)
   })
 
+  test('删号 host-linked 组合索引从 manifest 去掉后会阻断预检', () => {
+    const fixture = copyFixture()
+    fixtures.push(fixture)
+    configureFixture(fixture)
+    const manifestPath = path.join(fixture, 'docs', 'DEPLOYMENT_PREFLIGHT.md')
+    const manifest = fs.readFileSync(manifestPath, 'utf8')
+    const stripped = manifest.replace(
+      '{ "collection": "moderation_jobs", "fields": [["targetId", "asc"], ["_id", "asc"]] },\n',
+      ''
+    )
+    expect(stripped).not.toBe(manifest)
+    fs.writeFileSync(manifestPath, stripped)
+    const report = runPreflight({ rootDir: fixture })
+    expect(report.ok).toBe(false)
+    const indexCheck = report.checks.find(check => check.id === 'manifest.indexes')
+    expect(indexCheck.status).toBe('fail')
+    expect(indexCheck.details.missing.join(' ')).toContain('moderation_jobs|targetId:asc,_id:asc')
+  })
+
   test('权限声明漂移会阻断预检', () => {
     const fixture = copyFixture()
     fixtures.push(fixture)
