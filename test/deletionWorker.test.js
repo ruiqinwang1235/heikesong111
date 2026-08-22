@@ -233,7 +233,7 @@ describe('超过 1000 条稳定游标续跑', () => {
       status: 'completed',
       photos: []
     }))
-    const first = await runPhase(fx, { docBudget: 50, batchSize: 50 })
+    const first = await runPhase(fx, { docBudget: 20, batchSize: 50 })
     expect(first.res.counters.deletionExecuted).toBe(0)
     expect(fx.deletion_requests[0].status).toBe('pending_retry')
     expect(fx.deletion_requests[0].cursor.afterId).toBeTruthy()
@@ -1011,6 +1011,40 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     expect(reservedIdx.length).toBeGreaterThan(0)
     for (let i = 1; i < reservedIdx.length; i += 1) {
       expect(reservedIdx[i]).toBeGreaterThanOrEqual(reservedIdx[i - 1])
+    }
+  })
+
+  test('多行各 1 张图在紧预算下 reserved 续跑能收敛,不卡在 idx=0', async () => {
+    const fx = baseFx({
+      users: [],
+      orders: Array.from({ length: 12 }, (_, i) => ({
+        _id: 'ord-m' + pad(i + 1),
+        userOpenid: TARGET,
+        status: 'completed',
+        photos: ['cloud://env/orders/' + TARGET + '/m' + pad(i + 1) + '.jpg']
+      }))
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = { scanKey: 'orders.userOpenid', afterId: null }
+    const pauses = []
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 50) {
+      rounds += 1
+      const { res } = await runPhase(fx, { docBudget: 10, batchSize: 20 })
+      const cursor = fx.deletion_requests[0].cursor || {}
+      if (cursor.pendingRowId) {
+        pauses.push(cursor.pendingRowId + ':' + (cursor.reservedFileIdx || 0))
+      }
+      expect(res.budget.spent + res.budget.left).toBe(10)
+      expect(cursor.scanKey).not.toBe('upload_logs.openid')
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.orders.every(row => row.userOpenid === prepared.subjectId)).toBe(true)
+    for (let i = 1; i < pauses.length; i += 1) {
+      expect(pauses[i]).not.toBe(pauses[i - 1])
     }
   })
 

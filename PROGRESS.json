@@ -5,12 +5,12 @@
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
   "state": "in_progress",
-  "updatedAt": "2026-08-22T18:40:54.000Z",
+  "updatedAt": "2026-08-22T18:53:14.000Z",
   "branch": "codex/t006-deletion-privacy",
   "head": "8f4c971",
   "current": {
     "id": "C5",
-    "summary": "reserved-row resume; cleanupPending targetId remap; docBudget contract"
+    "summary": "identity pageBy costs 1; pending reserved resume skips full page"
   },
   "next": "parent re-audit; do not claim passed (PII detector/cloud storage/ACL unverified)",
   "blockers": [],
@@ -116,7 +116,7 @@
       "kind": "check",
       "text": "重复点击、双 worker、批次中断、文件部分失败最终收敛",
       "status": "done",
-      "evidence": "test/deletionWorker.test.js 12-photo reserved resume; master _id===OPENID cleanupPending remap; DOC_BUDGET_CONTRACT spent+left",
+      "evidence": "test/deletionWorker.test.js 12x1 photo docBudget=10 reserved resume; pageBy charged as one query",
       "note": "offline only. not passed: PII detector/cloud storage/ACL unverified"
     }
   ],
@@ -164,9 +164,9 @@
   ],
   "tests": {
     "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache ; node scripts/preflight.js --check",
-    "passed": 781,
+    "passed": 782,
     "failed": 0,
-    "ranAt": "2026-08-22T18:40:54.000Z",
+    "ranAt": "2026-08-22T18:53:14.000Z",
     "suites": 45,
     "eslint": 0,
     "syncShared": "ok",

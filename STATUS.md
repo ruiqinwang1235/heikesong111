@@ -1,7 +1,7 @@
 # STATUS — T0-06 删除全量与去标识化
 
 - state: in_progress (offline gates green; not claiming passed)
-- current: reserved-row resume; cleanupPending targetId remap; docBudget contract
+- current: identity pageBy costs 1; pending reserved resume skips full page
 - next: parent re-audit; PII/cloud/ACL unverified
 - blockers: none for offline code; cannot mark passed
 - done/total: 13/13 offline acceptance; unverified U1–U8 remain
@@ -9,12 +9,12 @@
 - model: xai-oauth / grok-4.6
 - unverified: key escrow; platform logs; backups; real cloud/AppID; ledger ACL; console indexes; fileID substring; PII detector
 
-reserved 预算用尽停在当前行(`pendingRowId`/`reservedFileIdx`)续跑,不 `identityRestartCursor` 振荡。cleanupPending 的 `media_checks.targetId===OPENID` 仍改伪名,fileID 留给 T0-05。`DOC_BUDGET_CONTRACT` 计入 escrow 与 `users.count`; `spent+left` 守恒可测。
+身份 `pageBy` 按一次查询扣 1,不再按行数扣费。pending reserved 只续跑 fileID,不重读整页。12 行×1 图 + `docBudget=10` 不再卡在 idx=0。`applyAction` 的 `users.count` 有剩余预算才扣。cleanupPending targetId 改写保留。
 
 ```
 eslint .            → 0
 sync-shared --check → ok
-jest --runInBand    → 45 suites / 781 passed
+jest --runInBand    → 45 suites / 782 passed
 preflight --check   → 26 pass / 2 expected placeholder fails
 ```
 
