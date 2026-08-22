@@ -5,6 +5,7 @@ const db = cloud.database()
 const _ = db.command
 
 const { STATUS } = require('./biz')
+const invariant = require('./invariant')
 const deleteFilesStrict = require('./storage')(cloud)
 const log = require('./logger')('cronTimeout')
 
@@ -89,7 +90,7 @@ async function reconcileOneDisputeHold(orderId, clearOrphans) {
     }
     if ((order.disputeHold === true) !== shouldHold) {
       const upd = await tx.collection('orders').doc(orderId).update({
-        data: { disputeHold: shouldHold, disputeHoldUpdatedAt: db.serverDate() }
+        data: invariant.holdWrite(shouldHold, db)
       })
       if (upd.stats.updated !== 1) throw new Error('disputeHold changed concurrently')
       await tx.commit()

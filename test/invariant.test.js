@@ -128,6 +128,12 @@ describe('投诉事务 enqueue 同一事件', () => {
     expect(again.idempotent).toBe(true)
     expect(fx.complaints).toHaveLength(1)
     expect(fx.invariant_events.filter(e => e._id === seedId)).toHaveLength(1)
+    fx.orders[0].disputeHold = false
+    delete fx.orders[0].disputeHoldUpdatedAt
+    const repaired = await complain(fx, { orderId: 'o1', requestId: 'after-apply', content: '师傅迟到两小时未沟通' })
+    expect(repaired.idempotent).toBe(true)
+    expect(fx.orders[0].disputeHold).toBe(true)
+    expect(new Date(fx.orders[0].disputeHoldUpdatedAt).getTime()).toBeGreaterThan(0)
   })
 })
 
@@ -161,6 +167,11 @@ describe('handleComplaint enqueue', () => {
     expect(fx.complaints[0].status).toBe('closed')
     expect(fx.orders[0].disputeHold).toBe(false)
     expect(fx.invariant_checks[0].enqueueReason).toBe('complaint_closed')
+    fx.orders[0].disputeHold = true
+    const again = await handleComplaint(fx, { complaintId: 'c1', note: '已电话调解' })
+    expect(again).toMatchObject({ ok: true, duplicated: true })
+    expect(fx.orders[0].disputeHold).toBe(false)
+    expect(new Date(fx.orders[0].disputeHoldUpdatedAt).getTime()).toBeGreaterThan(0)
   })
 })
 
@@ -575,7 +586,7 @@ describe('稳定 _id 游标与 backlog', () => {
     const { result } = await runShared(fx, { batchSize: 10, run: { seedPages: 1 } })
     expect(result.freshOpenCandidates).toBe(1)
     expect(result.freshOpenSelect).toEqual({
-      status: 'open', range: 'createdAt', orderBy: ['createdAt', '_id'], direction: 'desc'
+      status: 'open', range: 'createdAt', orderBy: ['createdAt', '_id'], direction: 'both'
     })
     expect(fx.orders.find(o => o._id === 'new-order').disputeHold).toBe(true)
     expect(result.discoveryBudget.slaMinutes).toBe(5)
@@ -589,15 +600,24 @@ describe('稳定 _id 游标与 backlog', () => {
       complaints.push({ _id: id, orderId: 'o' + id, status: 'open', createdAt: new Date(NOW - 10 * 60 * 1000) })
       orders.push({ _id: 'o' + id, status: 'accepted', disputeHold: false })
     }
-    const fx = { orders, complaints }
+    const fx = {
+      orders,
+      complaints,
+      invariant_worker_state: [{ _id: 'default', heldCursor: 'preset-cursor', openCursor: null }]
+    }
     const { result } = await runShared(fx, { batchSize: 2, run: { seedPages: 1 } })
     expect(result.discoveryBudget.maxBacklogForSla).toBe(10)
     expect(result.openBacklog).toBe(12)
     expect(result.overCapacity).toBe(true)
     expect(result.capacityAlarm).toBe(true)
+    expect(result.failClosed).toBe(true)
+    expect(result.cursorFrozen).toBe(true)
+    expect(result.slaClaimed).toBe(false)
     const alarm = (fx.invariant_checks || []).find(c => c._id === 'capacity_alarm')
     expect(alarm).toMatchObject({ status: 'manual_triage', enqueueReason: 'capacity_alarm' })
     expect(fx.invariant_worker_state[0].capacityAlarm).toBe(true)
+    expect(fx.invariant_worker_state[0].failClosed).toBe(true)
+    expect(fx.invariant_worker_state[0].heldCursor).toBe('preset-cursor')
   })
 
   test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {
@@ -734,14 +754,36 @@ describe('稳定 _id 游标与 backlog', () => {
       })
     }
     await runShared({ orders, complaints }, { batchSize: 4, run: { seedPages: 1 } })
-    const newestHeld = ['n011', 'n010', 'n009', 'n008']
-    const oldest = ['n000', 'n001', 'n002', 'n003']
+    const newestHeld = ['n011', 'n010']
+    const oldestHeld = ['n000', 'n001']
     newestHeld.forEach(id => {
       expect(orders.find(o => o._id === id).disputeHold).toBe(true)
     })
-    oldest.forEach(id => {
-      expect(orders.find(o => o._id === id).disputeHold).toBe(false)
+    oldestHeld.forEach(id => {
+      expect(orders.find(o => o._id === id).disputeHold).toBe(true)
     })
+    expect(orders.find(o => o._id === 'n005').disputeHold).toBe(false)
+  })
+
+  test('到期截止后停止 claim 并持久化游标,不宣称 SLA', async () => {
+    const orders = []
+    for (let i = 0; i < 20; i++) {
+      orders.push({ _id: 't' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: true })
+    }
+    const fx = {
+      orders,
+      complaints: [],
+      invariant_worker_state: [{ _id: 'default', heldCursor: 't005', openCursor: null }]
+    }
+    const { result } = await runShared(fx, {
+      batchSize: 10,
+      run: { seedPages: 1, deadlineAt: NOW }
+    })
+    expect(result.timedOut).toBe(true)
+    expect(result.claimed).toBe(0)
+    expect(result.slaClaimed).toBe(false)
+    expect(fx.invariant_worker_state[0].heldCursor).toBe('t005')
+    expect(fx.invariant_worker_state[0].timedOut).toBe(true)
   })
 
   test('D6: 主 due 队列插入更小 _id 的到期项下一轮能领到', async () => {

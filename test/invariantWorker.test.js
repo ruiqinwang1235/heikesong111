@@ -78,7 +78,7 @@ describe('触发器与查询契约', () => {
     })
     expect(invariant.QUERY_CONTRACTS.freshOpen).toMatchObject({
       collection: 'complaints', equality: { status: 'open' }, range: 'createdAt',
-      orderBy: ['createdAt', '_id'], direction: 'desc'
+      orderBy: ['createdAt', '_id'], direction: 'both'
     })
     expect(invariant.QUERY_CONTRACTS.freshHeld).toMatchObject({
       collection: 'orders', equality: { disputeHold: true },

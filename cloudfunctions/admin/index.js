@@ -547,6 +547,7 @@ const actions = {
       }
       if (c.status !== 'open') {
         await rollbackQuietly(tx, { complaintId })
+        if (c.orderId) await invariant.alignOrderHold(db, c.orderId)
         if (sameComplaintHandling(c, openid, cleanNote)) return { ok: true, duplicated: true }
         return bad('该投诉已被其他处理操作关闭,请刷新')
       }
@@ -584,6 +585,7 @@ const actions = {
         // 与投诉提交相同,commit 的响应可能在云端已落库后才超时。只有根库中
         // operator+规范化处理记录都相同才收敛为幂等成功;其他处理载荷不能冒充。
         const persisted = await getOptionalDoc(db.collection('complaints'), complaintId)
+        if (persisted && persisted.orderId) await invariant.alignOrderHold(db, persisted.orderId)
         if (sameComplaintHandling(persisted, openid, cleanNote)) return { ok: true, duplicated: true }
         if (persisted && persisted.status !== 'open') return bad('该投诉已被其他处理操作关闭,请刷新')
       } catch (readError) {

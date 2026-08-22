@@ -272,6 +272,7 @@ exports.main = async (event) => {
       const persisted = await getOptionalDoc(db.collection('complaints'), request.complaintId)
       if (persisted) {
         if (!sameComplaint(persisted, expected)) return bad('请求标识已用于其他投诉,请换一个请求标识')
+        await invariant.alignOrderHold(db, orderId)
         return idempotent(request.complaintId)
       }
     } catch (readError) {

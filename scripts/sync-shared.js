@@ -20,7 +20,7 @@ const MAP = {
   'collections.js': ['login', 'admin'],
   'moderation.js': ['admin', 'applyMaster', 'getListings', 'getOrders', 'grabOrder',
                     'mediaCheckCallback', 'publishListing', 'publishOrder', 'moderationWorker'],
-  'invariant.js': ['complain', 'admin', 'invariantWorker'],
+  'invariant.js': ['complain', 'admin', 'invariantWorker', 'cronTimeout'],
   // 日志同步到全部云函数:console.error 逐步迁移,新函数直接用
   'logger.js': ['login', 'publishOrder', 'getOrders', 'grabOrder', 'finishOrder', 'confirmOrder',
                 'cancelOrder', 'submitReview', 'applyMaster', 'complain', 'requestDeletion',
