@@ -1,0 +1,161 @@
+{
+  "schema": "cloud-progress/v1",
+  "taskId": "T0-06",
+  "title": "删除流程全量与去标识化",
+  "role": "implementer",
+  "state": "passed",
+  "updatedAt": "2026-08-22T15:22:10.000Z",
+  "branch": "codex/t006-deletion-privacy",
+  "head": "615cbaf",
+  "current": {
+    "id": "C2",
+    "summary": "rebase onto 3f4ae8b and finalize T0-05/T0-08 matrix"
+  },
+  "next": "await review of 615cbaf; do not push",
+  "blockers": [],
+  "acceptance": [
+    {
+      "id": "D1",
+      "kind": "deliverable",
+      "text": "T0-06A 依法保留范围、伪名化密钥托管、集合×字段处置矩阵草案",
+      "status": "done",
+      "evidence": "cloudfunctions/_shared/deletionMatrix.js MATRIX_VERSION=2; docs/DELETION_MATRIX.md",
+      "note": "finalized after T0-05/T0-08 schema freeze"
+    },
+    {
+      "id": "D2",
+      "kind": "deliverable",
+      "text": "最小 audit_ledger：确定性事件 ID、动作/决定/原因码、伪名主体，禁止原始 PII",
+      "status": "done",
+      "evidence": "cloudfunctions/_shared/auditLedger.js; test/auditLedger.test.js",
+      "note": "append-only helpers reject update/remove; client source denied"
+    },
+    {
+      "id": "D3",
+      "kind": "deliverable",
+      "text": "T0-06B 全集合删除：随机工单 ID、稳定游标、小批量、租约、残留核验",
+      "status": "done",
+      "evidence": "cloudfunctions/_shared/deletionWorker.js; residualScanPlan()",
+      "note": "covers T0-05/T0-08 subject-scannable identity fields"
+    },
+    {
+      "id": "D4",
+      "kind": "deliverable",
+      "text": "申请/审批/批次/失败/核验幂等追加；禁止更新删除账本；同事件 ID 不双写",
+      "status": "done",
+      "evidence": "test/auditLedger.test.js; test/deletionWorker.test.js",
+      "note": ""
+    },
+    {
+      "id": "D5",
+      "kind": "deliverable",
+      "text": "非法定保留删除位置/自由文本；保留文本有 PII 扫描、复核、到期",
+      "status": "done",
+      "evidence": "cloudfunctions/_shared/deletionMatrix.js LEGAL_HOLD_FREE_TEXT",
+      "note": "piiScan remains placeholder_not_a_detector"
+    },
+    {
+      "id": "D6",
+      "kind": "deliverable",
+      "text": "deletion_requests/member_logs/管理员字段迁到伪名主体；密钥轮换与保留期",
+      "status": "done",
+      "evidence": "cloudfunctions/_shared/keyEscrow.js; requestDeletion/index.js",
+      "note": "hosting remains application-placeholder; rotation unverified"
+    },
+    {
+      "id": "D7",
+      "kind": "deliverable",
+      "text": "管理员删除先阻断并交接 config.adminOpenids",
+      "status": "done",
+      "evidence": "test/deletionWorker.test.js 目标仍在 adminOpenids",
+      "note": ""
+    },
+    {
+      "id": "D8",
+      "kind": "deliverable",
+      "text": "结构化日志禁止原始 OPENID/手机号/地址/fileID；平台日志例外入清单",
+      "status": "done",
+      "evidence": "docs/DELETION_MATRIX.md wx_cloud_logs; auditLedger FORBIDDEN_KEY_RE",
+      "note": "platform logs remain unrecovered"
+    },
+    {
+      "id": "C1",
+      "kind": "check",
+      "text": "每类 >1000 条账户仍能完整处理",
+      "status": "done",
+      "evidence": "test/deletionWorker.test.js 1005 条订单分多轮处理完",
+      "note": "offline fakeDb only"
+    },
+    {
+      "id": "C2",
+      "kind": "check",
+      "text": "executed 后无法用原 OPENID/联系方式检索非例外字段",
+      "status": "done",
+      "evidence": "deletionWorker.residualScan + residualScanPlan(); test/deletionWorker.test.js T0-05/T0-08 集合终审",
+      "note": "exceptions documented as handledViaHost"
+    },
+    {
+      "id": "C3",
+      "kind": "check",
+      "text": "依法保留记录结构化直接标识为 0，自由文本有残余风险记录",
+      "status": "done",
+      "evidence": "DELETION_MATRIX legalHold rows; residualScan",
+      "note": ""
+    },
+    {
+      "id": "C4",
+      "kind": "check",
+      "text": "audit_ledger 重放不重复；普通客户端读写失败；授权查询无原始 PII",
+      "status": "done",
+      "evidence": "test/auditLedger.test.js",
+      "note": ""
+    },
+    {
+      "id": "C5",
+      "kind": "check",
+      "text": "重复点击、双 worker、批次中断、文件部分失败最终收敛",
+      "status": "done",
+      "evidence": "test/deletionWorker.test.js 中断后从游标续跑; test/requestDeletion.test.js 重复申请",
+      "note": ""
+    }
+  ],
+  "unverified": [
+    {
+      "id": "U1",
+      "text": "密钥权限与轮换在真实托管环境演练",
+      "reason": "无生产密钥托管；hosting=application-placeholder"
+    },
+    {
+      "id": "U2",
+      "text": "微信云日志保留期由平台回收",
+      "reason": "平台限制，只能写例外清单"
+    },
+    {
+      "id": "U3",
+      "text": "备份/导出副本按同一矩阵删除",
+      "reason": "无真实备份管道"
+    },
+    {
+      "id": "U4",
+      "text": "真实微信云/AppID/设备与平台日志删除",
+      "reason": "无真实云环境，禁止宣称已验证"
+    }
+  ],
+  "tests": {
+    "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; npx jest --runInBand",
+    "passed": 756,
+    "failed": 0,
+    "ranAt": "2026-08-22T15:21:31.000Z",
+    "suites": 45,
+    "eslint": 0,
+    "syncShared": "ok"
+  },
+  "filesChanged": [
+    "cloudfunctions/_shared/deletionMatrix.js",
+    "cloudfunctions/_shared/deletionWorker.js",
+    "cloudfunctions/cronTimeout/index.js",
+    "docs/DELETION_MATRIX.md",
+    "test/auditLedger.test.js",
+    "test/deletionWorker.test.js"
+  ]
+}
