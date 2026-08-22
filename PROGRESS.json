@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T17:55:20.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "57dd896",
+  "head": "ee809d6",
   "current": { "id": "D5", "summary": "复合索引 orderBy + catch 覆盖测试已补，等待复审" },
   "next": "审查复核：catch 无 doc.update、due/lease orderBy(range,_id)、同值 nextCheckAt 不漏项",
   "blockers": [],
