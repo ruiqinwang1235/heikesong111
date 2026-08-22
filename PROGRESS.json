@@ -5,9 +5,9 @@
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
   "state": "passed",
-  "updatedAt": "2026-08-22T17:28:29.000Z",
+  "updatedAt": "2026-08-22T17:29:20.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "3cfd26b",
+  "head": "bddc8e7",
   "current": {
     "id": "C2",
     "summary": "host-linked residual proven via arrayContaining; direct identity residuals kept"
