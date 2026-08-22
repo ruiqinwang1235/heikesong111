@@ -697,50 +697,105 @@ async function tryDeleteFiles(deleteFilesStrict, files, failedFiles, tag, seen, 
 }
 
 async function loadAdminOpenids(db) {
-  const cfg = (await db.collection('config').doc('app').get().catch(() => ({ data: null }))).data
-  return (cfg && cfg.adminOpenids) || []
+  try {
+    const cfg = (await db.collection('config').doc('app').get()).data
+    return (cfg && cfg.adminOpenids) || []
+  } catch (err) {
+    if (isDocumentNotFound(err)) return []
+    throw err
+  }
 }
 
-async function findBlockers(db, target, ticket) {
+function budgetExhausted(budgetState) {
+  return !!(budgetState && budgetState.left <= 0)
+}
+
+function chargeRead(budgetState, n) {
+  if (!budgetState) return true
+  const cost = n || 1
+  if (budgetState.left < cost) {
+    budgetState.left = 0
+    return false
+  }
+  budgetState.left -= cost
+  return true
+}
+
+async function findBlockers(db, target, ticket, budgetState) {
   const blockers = []
   const reasons = []
+  const incoming = (ticket && ticket.cursor) || {}
+  const pastGate = incoming.scanKey && incoming.scanKey !== 'blockers' && incoming.phase !== 'blockers'
+  function pause(step) {
+    if (pastGate) return { continued: false, blockers, reasons }
+    return {
+      continued: true,
+      blockers,
+      reasons,
+      cursor: { phase: 'blockers', scanKey: 'blockers', blockerStep: step }
+    }
+  }
+  if (budgetExhausted(budgetState)) return pause('admin')
+
   const admins = await loadAdminOpenids(db)
+  if (!chargeRead(budgetState, 1)) return pause('admin')
   if (admins.indexOf(target) >= 0) {
     blockers.push('管理员未交接或未撤权')
     reasons.push(LEDGER_REASON.ADMIN_HANDOVER_REQUIRED)
-    return { blockers, reasons }
+    return { continued: false, blockers, reasons }
   }
 
+  if (budgetExhausted(budgetState)) return pause('userActive')
   const userActive = (await db.collection('orders').where({
     userOpenid: target,
     status: db.command.in(ACTIVE_ORDER_STATUSES)
   }).limit(1).get()).data
+  if (!chargeRead(budgetState, 1)) return pause('userActive')
   if (userActive.length) {
     blockers.push('进行中订单(作为用户)')
     reasons.push(LEDGER_REASON.ACTIVE_ORDER)
   }
+
+  if (budgetExhausted(budgetState)) return pause('masterActive')
   const masterActive = (await db.collection('orders').where({
     masterOpenid: target,
     status: db.command.in(ACTIVE_ORDER_STATUSES)
   }).limit(1).get()).data
+  if (!chargeRead(budgetState, 1)) return pause('masterActive')
   if (masterActive.length) {
     blockers.push('进行中订单(作为师傅)')
     reasons.push(LEDGER_REASON.ACTIVE_ORDER)
   }
 
+  if (budgetExhausted(budgetState)) return pause('ownOpen')
   const ownOpen = (await db.collection('complaints').where({
     fromOpenid: target,
     status: 'open'
   }).count()).total
+  if (!chargeRead(budgetState, 1)) return pause('ownOpen')
   if (ownOpen) {
     blockers.push('本人发起的未结投诉')
     reasons.push(LEDGER_REASON.OPEN_COMPLAINT)
   }
 
-  // 涉及其订单的未结投诉:按游标扫双方订单 ID,避免 limit(1000) 漏检
+  if (pastGate) return { continued: false, blockers, reasons }
   if (!blockers.length) {
-    const related = await hasRelatedOpenComplaint(db, target)
-    if (related) {
+    const related = await hasRelatedOpenComplaint(db, target, budgetState, incoming)
+    if (related.continued) {
+      return {
+        continued: true,
+        blockers,
+        reasons,
+        cursor: {
+          phase: 'blockers',
+          scanKey: 'blockers',
+          blockerStep: 'related',
+          blockerFieldIdx: related.blockerFieldIdx,
+          blockerAfterId: related.blockerAfterId
+        }
+      }
+    }
+    if (related.found) {
       blockers.push('涉及其订单的未结投诉')
       reasons.push(LEDGER_REASON.OPEN_COMPLAINT)
     }
@@ -750,34 +805,51 @@ async function findBlockers(db, target, ticket) {
     blockers.push('管理员未交接或未撤权')
     reasons.push(LEDGER_REASON.ADMIN_HANDOVER_REQUIRED)
   }
-  return { blockers, reasons }
+  return { continued: false, blockers, reasons }
 }
 
-async function hasRelatedOpenComplaint(db, target) {
-  for (const field of ['userOpenid', 'masterOpenid']) {
-    let afterId = null
+async function hasRelatedOpenComplaint(db, target, budgetState, cursor) {
+  const fields = ['userOpenid', 'masterOpenid']
+  let fieldIdx = cursor && cursor.blockerStep === 'related' && typeof cursor.blockerFieldIdx === 'number'
+    ? cursor.blockerFieldIdx
+    : 0
+  let afterId = cursor && cursor.blockerStep === 'related' ? (cursor.blockerAfterId || null) : null
+  for (; fieldIdx < fields.length; fieldIdx += 1) {
     for (;;) {
-      const page = await pageBy(db, 'orders', field, target, afterId, 100)
+      if (budgetExhausted(budgetState)) {
+        return { continued: true, found: false, blockerFieldIdx: fieldIdx, blockerAfterId: afterId }
+      }
+      const page = await pageBy(db, 'orders', fields[fieldIdx], target, afterId, 100)
+      if (!chargeRead(budgetState, 1)) {
+        return { continued: true, found: false, blockerFieldIdx: fieldIdx, blockerAfterId: afterId }
+      }
       const ids = page.rows.map(row => row._id)
       if (ids.length) {
         for (const group of chunkIds(ids, IN_QUERY_CHUNK)) {
+          if (budgetExhausted(budgetState)) {
+            return { continued: true, found: false, blockerFieldIdx: fieldIdx, blockerAfterId: afterId }
+          }
           const cnt = (await db.collection('complaints').where({
             orderId: db.command.in(group),
             status: 'open'
           }).count()).total
-          if (cnt) return true
+          if (!chargeRead(budgetState, 1)) {
+            return { continued: true, found: false, blockerFieldIdx: fieldIdx, blockerAfterId: afterId }
+          }
+          if (cnt) return { continued: false, found: true }
         }
       }
       if (!page.next) break
       afterId = page.next
     }
+    afterId = null
   }
-  return false
+  return { continued: false, found: false }
 }
 
 async function applyAction(deps, ticket, target, subjectId, step, rows, failedFiles) {
   const { db, deleteFilesStrict, deletedFiles, reservedFiles, budgetState } = deps
-  const summary = ticket.summary || {
+  const summary = Object.assign({
     ordersAnonymized: 0,
     masterOrdersAnonymized: 0,
     reviewsUnlinked: 0,
@@ -793,7 +865,7 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
     userRemoved: false,
     masterRemoved: false,
     ticketsScrubbed: 0
-  }
+  }, ticket.summary || {})
   const processedTargets = ticket.processedTargets || { orders: [], listings: [], masters: [] }
   let handled = 0
 
@@ -945,10 +1017,42 @@ async function residualIdentityScan(db, target, budgetState, cursor) {
 // 独立核验 API。processTicket 里 host-linked 走 budgeted residualHostLinkedWalk,
 // 这里的 host-linked 仅给测试/离线调用,同样流式分页,不先收集全部 hostId。
 async function residualScan(db, target, options) {
-  const walked = await residualIdentityScan(db, target, options && options.budgetState, options && options.cursor)
-  const residuals = walked.residuals || []
-  const hostLinked = await residualHostLinkedJobs(db, target, options || {})
-  return residuals.concat(hostLinked)
+  const identity = await residualIdentityScan(
+    db, target, options && options.budgetState, options && options.cursor
+  )
+  const residuals = identity.residuals || []
+  if (identity.continued) {
+    return {
+      residuals,
+      continued: true,
+      cursor: {
+        phase: 'residual-identity',
+        identityCheckIdx: identity.identityCheckIdx,
+        identityResiduals: residuals
+      }
+    }
+  }
+  const walked = await residualHostLinkedJobs(db, target, Object.assign({}, options || {}, { returnWalk: true }))
+  if (walked.count) {
+    residuals.push({ collection: 'moderation_jobs', field: 'fileID', via: 'host_linked', count: walked.count })
+  }
+  if (walked.mediaCount) {
+    residuals.push({ collection: 'media_checks', field: 'fileID', via: 'host_linked', count: walked.mediaCount })
+  }
+  if (walked.continued) {
+    return {
+      residuals,
+      continued: true,
+      cursor: walked.cursor,
+      count: walked.count || 0,
+      mediaCount: walked.mediaCount || 0
+    }
+  }
+  return {
+    residuals,
+    continued: false,
+    cursor: { scanKey: null, afterId: null }
+  }
 }
 
 async function claimTicket(db, ticket, now, leaseMs, owner) {
@@ -1005,6 +1109,7 @@ function nextScanIndex(ticket) {
   const cursor = ticket.cursor || {}
   if (!cursor.scanKey) return 0
   if (HOST_LINKED_SCAN_PLAN[0] && cursor.scanKey === HOST_LINKED_SCAN_PLAN[0].key) return SCAN_PLAN.length
+  if (cursor.scanKey === 'blockers' || cursor.phase === 'blockers') return 0
   const idx = SCAN_PLAN.findIndex(step => step.key === cursor.scanKey)
   return idx < 0 ? 0 : idx
 }
@@ -1028,7 +1133,19 @@ async function processTicket(deps, ticket, budgetState) {
     ? (ticket.subjectId || 'sub_legacy')
     : resolved.subjectId
 
-  const blocked = await findBlockers(db, target, ticket)
+  const blocked = await findBlockers(db, target, ticket, budgetState)
+  if (blocked.continued) {
+    await updateTicket(db, ticket._id, {
+      status: DELETION_STATUS.PENDING_RETRY,
+      cursor: blocked.cursor,
+      summary: ticket.summary,
+      processedTargets: ticket.processedTargets,
+      leaseToken: '',
+      leaseExpiresAt: new Date(0),
+      lastRunAt: db.serverDate()
+    })
+    return { status: DELETION_STATUS.PENDING_RETRY, continued: true, blockersScan: true }
+  }
   if (blocked.blockers.length) {
     await writeLedger(db, {
       ticketId: ticket._id,
@@ -1072,7 +1189,10 @@ async function processTicket(deps, ticket, budgetState) {
       scanIdx += 1
       afterId = null
       await updateTicket(db, ticket._id, {
-        cursor: { scanKey: SCAN_PLAN[scanIdx] ? SCAN_PLAN[scanIdx].key : null, afterId: null }
+        cursor: { scanKey: SCAN_PLAN[scanIdx] ? SCAN_PLAN[scanIdx].key : null, afterId: null },
+        progress: ticket.progress,
+        summary: ticket.summary,
+        processedTargets: ticket.processedTargets
       })
       continue
     }
@@ -1140,6 +1260,13 @@ async function processTicket(deps, ticket, budgetState) {
   if (scanIdx < SCAN_PLAN.length || afterId) {
     await updateTicket(db, ticket._id, {
       status: DELETION_STATUS.PENDING_RETRY,
+      cursor: {
+        scanKey: SCAN_PLAN[scanIdx] ? SCAN_PLAN[scanIdx].key : null,
+        afterId: afterId || null
+      },
+      progress: ticket.progress,
+      summary: ticket.summary,
+      processedTargets: ticket.processedTargets,
       leaseToken: '',
       leaseExpiresAt: new Date(0),
       lastRunAt: db.serverDate()
