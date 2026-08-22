@@ -56,6 +56,7 @@ const REQUIRED_INDEXES = [
   { collection: 'outbox_events', fields: [['targetId', 'asc'], ['targetVersion', 'asc'], ['status', 'asc']] },
   { collection: 'moderation_reviews', fields: [['jobId', 'asc'], ['_id', 'asc']] },
   { collection: 'orders', fields: [['disputeHold', 'asc'], ['_id', 'asc']] },
+  { collection: 'orders', fields: [['disputeHold', 'asc'], ['disputeHoldUpdatedAt', 'desc'], ['_id', 'desc']] },
   { collection: 'complaints', fields: [['status', 'asc'], ['_id', 'asc']] },
   { collection: 'complaints', fields: [['status', 'asc'], ['createdAt', 'asc'], ['_id', 'asc']] },
   { collection: 'invariant_checks', fields: [['status', 'asc'], ['nextCheckAt', 'asc'], ['_id', 'asc']] },

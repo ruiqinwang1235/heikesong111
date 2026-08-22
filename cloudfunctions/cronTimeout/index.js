@@ -88,7 +88,9 @@ async function reconcileOneDisputeHold(orderId, clearOrphans) {
       return { changed: false, hold: order.disputeHold === true }
     }
     if ((order.disputeHold === true) !== shouldHold) {
-      const upd = await tx.collection('orders').doc(orderId).update({ data: { disputeHold: shouldHold } })
+      const upd = await tx.collection('orders').doc(orderId).update({
+        data: { disputeHold: shouldHold, disputeHoldUpdatedAt: db.serverDate() }
+      })
       if (upd.stats.updated !== 1) throw new Error('disputeHold changed concurrently')
       await tx.commit()
       committed = true

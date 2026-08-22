@@ -564,7 +564,7 @@ const actions = {
           const shouldHold = stillOpen > 0
           if ((order.disputeHold === true) !== shouldHold) {
             const holdRes = await tx.collection('orders').doc(c.orderId).update({
-              data: { disputeHold: shouldHold }
+              data: invariant.holdWrite(shouldHold, db)
             })
             if (holdRes.stats.updated !== 1) throw new Error('disputeHold changed concurrently')
           }

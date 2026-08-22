@@ -81,7 +81,8 @@ describe('触发器与查询契约', () => {
       orderBy: ['createdAt', '_id'], direction: 'desc'
     })
     expect(invariant.QUERY_CONTRACTS.freshHeld).toMatchObject({
-      collection: 'orders', equality: { disputeHold: true }, range: '_id', direction: 'desc'
+      collection: 'orders', equality: { disputeHold: true },
+      range: 'disputeHoldUpdatedAt', orderBy: ['disputeHoldUpdatedAt', '_id'], direction: 'desc'
     })
   })
 

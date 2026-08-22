@@ -52,6 +52,7 @@ describe('complain', () => {
     expect(fx.complaints[0]).toMatchObject({ orderId: 'o1', status: 'open', fromRole: 'user' })
       // 投诉记录与冻结标记在同一事务提交,不存在应用层先后窗口
       expect(fx.orders[0].disputeHold).toBe(true)
+      expect(new Date(fx.orders[0].disputeHoldUpdatedAt).getTime()).toBeGreaterThan(0)
   })
 
   test('被拒绝的投诉(围观者/重复/限频)不打冻结标记', async () => {

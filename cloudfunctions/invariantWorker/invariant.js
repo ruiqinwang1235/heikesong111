@@ -104,11 +104,18 @@ const QUERY_CONTRACTS = Object.freeze({
   freshHeld: Object.freeze({
     collection: 'orders',
     equality: { disputeHold: true },
-    range: '_id',
-    orderBy: ['_id'],
+    range: 'disputeHoldUpdatedAt',
+    orderBy: ['disputeHoldUpdatedAt', '_id'],
     direction: 'desc'
   })
 })
+
+function holdWrite(shouldHold, db) {
+  return {
+    disputeHold: !!shouldHold,
+    disputeHoldUpdatedAt: db.serverDate()
+  }
+}
 
 function stable(value) {
   if (Array.isArray(value)) return value.map(stable)
@@ -381,9 +388,20 @@ async function seedFreshOpen(db, nowMs, limit, result) {
 }
 
 async function seedFreshHeld(db, nowMs, limit, result) {
-  result.freshHeldSelect = { disputeHold: true, range: '_id', orderBy: ['_id'], direction: 'desc' }
+  const since = new Date(nowMs - DISCOVERY_SLA_MS)
+  const filter = {
+    disputeHold: true,
+    disputeHoldUpdatedAt: db.command.gt(since)
+  }
+  result.freshHeldSelect = {
+    disputeHold: true,
+    range: 'disputeHoldUpdatedAt',
+    orderBy: ['disputeHoldUpdatedAt', '_id'],
+    direction: 'desc'
+  }
   const page = (await db.collection('orders')
-    .where({ disputeHold: true })
+    .where(filter)
+    .orderBy('disputeHoldUpdatedAt', 'desc')
     .orderBy('_id', 'desc')
     .limit(limit)
     .get()).data
@@ -535,7 +553,9 @@ async function processClaimedCheck(db, check, owner, nowMs, log) {
     const openCount = (await tx.collection('complaints').where({ orderId, status: 'open' }).count()).total
     const decision = decideHold(order, openCount)
     if (decision.repair === true || decision.repair === false) {
-      const upd = await tx.collection('orders').doc(orderId).update({ data: { disputeHold: decision.repair } })
+      const upd = await tx.collection('orders').doc(orderId).update({
+        data: holdWrite(decision.repair, db)
+      })
       if (upd.stats.updated !== 1) throw new Error('disputeHold changed concurrently')
     }
     const attempts = Number(current.attempts) || 0
@@ -751,6 +771,44 @@ async function claimAndProcessDue(db, owner, nowMs, workBudget, log, result) {
   }
 }
 
+const CAPACITY_ALARM_ID = 'capacity_alarm'
+
+async function persistCapacityAlarm(db, result, nowMs) {
+  const over = result.overCapacity === true
+  result.capacityAlarm = over
+  const existing = await getOptionalDoc(db.collection('invariant_checks'), CAPACITY_ALARM_ID)
+  if (!over && !existing) return
+  const data = {
+    kind: KIND,
+    targetType: 'worker',
+    targetId: WORKER_STATE_ID,
+    status: over ? CHECK_STATUS.MANUAL : CHECK_STATUS.SETTLED,
+    lastOutcome: over ? OUTCOME.MANUAL : OUTCOME.OK,
+    lastError: over ? 'backlog exceeds 5-minute work budget' : '',
+    lastCheckedAt: db.serverDate(),
+    enqueueReason: 'capacity_alarm',
+    nextCheckAt: EPOCH,
+    nextRetryAt: EPOCH,
+    leaseOwner: '',
+    leaseUntil: EPOCH,
+    updatedAt: db.serverDate()
+  }
+  if (!existing) {
+    await db.collection('invariant_checks').add({
+      data: Object.assign({ _id: CAPACITY_ALARM_ID, createdAt: db.serverDate() }, data)
+    })
+  } else if (existing.status !== data.status || existing.lastError !== data.lastError) {
+    await db.collection('invariant_checks').doc(CAPACITY_ALARM_ID).update({ data })
+  }
+  await writeEvent(db, db, {
+    checkId: CAPACITY_ALARM_ID,
+    kind: EVENT_KIND.TRIAGE,
+    action: over ? 'capacity_over' : 'capacity_ok',
+    attempt: over ? 1 : 0,
+    outcome: over ? OUTCOME.MANUAL : OUTCOME.OK
+  }).catch(() => {})
+}
+
 async function runWorker(opts) {
   const db = opts.db
   const log = opts.log
@@ -809,6 +867,7 @@ async function runWorker(opts) {
     result.heldBacklog = heldBacklog
     result.overCapacity = openBacklog > result.discoveryBudget.maxBacklogForSla ||
       heldBacklog > result.discoveryBudget.maxBacklogForSla
+    await persistCapacityAlarm(db, result, nowMs)
     await seedFreshOpen(db, nowMs, workBudget, result)
     await seedFreshHeld(db, nowMs, workBudget, result)
     let openCursor = state.openCursor
@@ -826,7 +885,11 @@ async function runWorker(opts) {
     await claimAndProcessDue(db, owner, nowMs, workBudget, log, result)
     await saveWorkerState(db, {
       openCursor: result.openCursor,
-      heldCursor: result.heldCursor
+      heldCursor: result.heldCursor,
+      capacityAlarm: result.capacityAlarm === true,
+      capacityAlarmAt: result.capacityAlarm ? new Date(nowMs) : null,
+      openBacklog,
+      heldBacklog
     })
   } catch (e) {
     result.errors++
@@ -841,5 +904,5 @@ module.exports = {
   DISCOVERY_BUDGET, MAX_ATTEMPTS, APPLIED_OUTCOMES,
   FAR_FUTURE, TRIGGER, QUERY_CONTRACTS,
   makeCheckId, makeEventId, enqueueCheck, enqueueComplaintInvariant, writeEvent,
-  expiredLeaseFilter, isAppliedSuccess, runWorker, decideHold
+  expiredLeaseFilter, isAppliedSuccess, runWorker, decideHold, holdWrite
 }

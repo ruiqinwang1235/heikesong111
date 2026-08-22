@@ -1,7 +1,7 @@
 # T0-04 STATUS
 
-- state: `in_progress`（D1-D7 已测 f154323，待独立 audit，不声称 passed/merge）
-- current: 统一 workBudget / due-retry 公平合并 / DESC fresh
+- state: `in_progress`（disputeHoldUpdatedAt fresh held 已测，待独立 audit，不声称 passed/merge）
+- current: 时间戳 fresh held + 持久 capacity_alarm
 - next: 独立审查复核
 - blockers: none
 - done/total: 8/9（D6=wont）

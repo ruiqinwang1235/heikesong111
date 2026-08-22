@@ -589,13 +589,15 @@ describe('稳定 _id 游标与 backlog', () => {
       complaints.push({ _id: id, orderId: 'o' + id, status: 'open', createdAt: new Date(NOW - 10 * 60 * 1000) })
       orders.push({ _id: 'o' + id, status: 'accepted', disputeHold: false })
     }
-    const { result } = await runShared(
-      { orders, complaints },
-      { batchSize: 2, run: { seedPages: 1 } }
-    )
+    const fx = { orders, complaints }
+    const { result } = await runShared(fx, { batchSize: 2, run: { seedPages: 1 } })
     expect(result.discoveryBudget.maxBacklogForSla).toBe(10)
     expect(result.openBacklog).toBe(12)
     expect(result.overCapacity).toBe(true)
+    expect(result.capacityAlarm).toBe(true)
+    const alarm = (fx.invariant_checks || []).find(c => c._id === 'capacity_alarm')
+    expect(alarm).toMatchObject({ status: 'manual_triage', enqueueReason: 'capacity_alarm' })
+    expect(fx.invariant_worker_state[0].capacityAlarm).toBe(true)
   })
 
   test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {
@@ -631,27 +633,42 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(fx.orders.every(o => o.disputeHold === false)).toBe(true)
   })
 
-  test('D2: heldCursor 之前的新孤立 hold 本分钟入 due,不必等完整集合', async () => {
+  test('D2: 新孤立 hold 用 disputeHoldUpdatedAt,不被 >limit 的合法旧 hold 挡住', async () => {
     const invariant = loadInvariant()
     const orders = []
-    for (let i = 0; i < 8; i++) {
-      orders.push({ _id: 'm' + String(i).padStart(3, '0'), status: 'accepted', disputeHold: true })
+    const oldTs = new Date(NOW - 10 * 60 * 1000)
+    for (let i = 0; i < 20; i++) {
+      orders.push({
+        _id: 'zzz' + String(i).padStart(3, '0'),
+        status: 'accepted',
+        disputeHold: true,
+        disputeHoldUpdatedAt: oldTs
+      })
     }
-    orders.push({ _id: 'aaa-new-hold', status: 'accepted', disputeHold: true })
+    orders.push({
+      _id: 'aaa-new-hold',
+      status: 'accepted',
+      disputeHold: true,
+      disputeHoldUpdatedAt: new Date(NOW - 1000)
+    })
     const fx = {
       orders,
       complaints: [],
-      invariant_worker_state: [{ _id: 'default', heldCursor: 'm003', openCursor: null }]
+      invariant_worker_state: [{ _id: 'default', heldCursor: 'zzz010', openCursor: null }]
     }
-    const { result } = await runShared(fx, { batchSize: 3, run: { seedPages: 1 } })
-    expect(result.freshHeldCandidates).toBeGreaterThan(0)
+    const { result } = await runShared(fx, { batchSize: 5, run: { seedPages: 1 } })
+    expect(result.freshHeldSelect).toEqual({
+      disputeHold: true,
+      range: 'disputeHoldUpdatedAt',
+      orderBy: ['disputeHoldUpdatedAt', '_id'],
+      direction: 'desc'
+    })
+    expect(result.freshHeldCandidates).toBe(1)
     const check = (fx.invariant_checks || []).find(c => c.targetId === 'aaa-new-hold')
     expect(check).toBeTruthy()
-    expect(check.status === 'queued' || check.status === 'settled' || check.status === 'leased').toBe(true)
     expect(check._id).toBe(invariant.makeCheckId('aaa-new-hold'))
-    await runShared(fx, { batchSize: 3, run: { seedPages: 1 } })
-    await runShared(fx, { batchSize: 3, run: { seedPages: 1 } })
     expect(fx.orders.find(o => o._id === 'aaa-new-hold').disputeHold).toBe(false)
+    expect(result.claimed).toBeLessThanOrEqual(result.discoveryBudget.workBudget)
   })
 
   test('D3: due 已满时 retry 仍分到配额', async () => {

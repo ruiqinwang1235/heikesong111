@@ -202,7 +202,9 @@ exports.main = async (event) => {
       if (inTx.status === 'open') {
         const currentOrder = await getOptionalDoc(tx.collection('orders'), orderId)
         if (currentOrder && currentOrder.disputeHold !== true) {
-          const repair = await tx.collection('orders').doc(orderId).update({ data: { disputeHold: true } })
+          const repair = await tx.collection('orders').doc(orderId).update({
+            data: invariant.holdWrite(true, db)
+          })
           if (repair.stats.updated !== 1) throw new Error('disputeHold repair failed')
           await invariant.enqueueComplaintInvariant(tx, db, {
             orderId, complaintId: request.complaintId, reason: 'complaint_hold_repair'
@@ -235,7 +237,7 @@ exports.main = async (event) => {
     }
 
     const claim = await tx.collection('orders').where({ _id: orderId, disputeHold: _.neq(true) })
-      .update({ data: { disputeHold: true } })
+      .update({ data: invariant.holdWrite(true, db) })
     if (claim.stats.updated !== 1) {
       await rollbackQuietly(tx, { complaintId: request.complaintId, orderId })
       return bad('该订单已有待处理投诉,平台会尽快联系您')
