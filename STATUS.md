@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（已撤回 5 分钟 SLA 宣称，待独立 audit，不声称 passed/merge）
+- state: `in_progress`（已撤回 5 分钟 SLA 宣称 df4fc19，待独立 audit，不声称 passed/merge）
 - current: deadline/fail-closed/两端 fresh + 副本已同步
 - next: 独立审查复核
 - blockers: none

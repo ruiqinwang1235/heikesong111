@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:22:33.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "8fa0edd",
+  "head": "df4fc19",
   "current": { "id": "D5", "summary": "撤回 SLA 宣称；deadline/fail-closed/两端 fresh 已测，待独立 audit" },
   "next": "独立审查复核，不标 passed",
   "blockers": [],
