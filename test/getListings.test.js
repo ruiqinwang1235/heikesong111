@@ -13,7 +13,9 @@ function listing(over = {}) {
     cityName: '青岛市', cityKey: '青岛', condition: 'used', title: '格力挂机', desc: '成色不错',
     brand: '格力', unitType: 'wall', hp: 'hp15', priceYuan: 1200, usedGrade: 'g9', usedYears: 'y1_3',
     photos: [fid('a'), fid('b')], photosRisk: false, deleting: false,
-    status: LISTING_STATUS.ON_SALE, createdAt: new Date(NOW - 3600 * 1000)
+    status: LISTING_STATUS.ON_SALE, createdAt: new Date(NOW - 3600 * 1000),
+    moderationState: 'approved', moderationVersion: 1, moderationApprovedVersion: 1,
+    moderationJobIds: ['job-l1']
   }, over)
 }
 
@@ -60,6 +62,17 @@ describe('market 市场列表', () => {
     expect(row).not.toHaveProperty('sellerDisplayName')
     expect(JSON.stringify(r)).not.toContain(PHONE)
     expect(JSON.stringify(r)).not.toContain('cityKey')
+  })
+
+  test('未审核/缺字段商品不出现在市场', async () => {
+    const fx = fixtures({
+      listings: [
+        listing({ _id: 'pending', moderationState: 'pending', moderationApprovedVersion: null }),
+        listing({ _id: 'legacy', moderationState: undefined, moderationVersion: undefined, moderationApprovedVersion: undefined })
+      ]
+    })
+    const r = await call('market', {}, fx)
+    expect(r.data).toHaveLength(0)
   })
 
   test('condition 筛选:非法值忽略,合法值生效', async () => {

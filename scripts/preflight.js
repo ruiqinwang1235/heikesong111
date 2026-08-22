@@ -51,8 +51,10 @@ const REQUIRED_INDEXES = [
   { collection: 'contact_logs', fields: [['viewerOpenid', 'asc']] },
   { collection: 'moderation_jobs', fields: [['traceId', 'asc'], ['createdAt', 'asc']] },
   { collection: 'moderation_jobs', fields: [['status', 'asc'], ['nextRetryAt', 'asc'], ['_id', 'asc']] },
+  { collection: 'moderation_jobs', fields: [['targetType', 'asc'], ['targetId', 'asc'], ['status', 'asc']] },
   { collection: 'moderation_callback_inbox', fields: [['status', 'asc'], ['nextRetryAt', 'asc'], ['_id', 'asc']] },
-  { collection: 'outbox_events', fields: [['targetId', 'asc'], ['targetVersion', 'asc'], ['status', 'asc']] }
+  { collection: 'outbox_events', fields: [['targetId', 'asc'], ['targetVersion', 'asc'], ['status', 'asc']] },
+  { collection: 'moderation_reviews', fields: [['jobId', 'asc'], ['_id', 'asc']] }
 ]
 
 const REQUIRED_CALLBACK = {
@@ -642,7 +644,10 @@ function scanOpenapiPermissions(rootDir, checks, observed) {
   for (const name of observed) {
     const dir = filePath(rootDir, `cloudfunctions/${name}`)
     const used = new Set()
+    const indexSource = readText(rootDir, `cloudfunctions/${name}/index.js`) || ''
     for (const jsFile of listJsFiles(dir)) {
+      if (path.basename(jsFile) === 'moderation.js' &&
+          !/\b(submitModerationJob|runWorker)\b/.test(indexSource)) continue
       const source = stripJsComments(fs.readFileSync(jsFile, 'utf8'))
       for (const match of source.matchAll(/cloud\.openapi\.((?:[A-Za-z0-9_$]+\.)+[A-Za-z0-9_$]+)\s*\(/g)) used.add(match[1])
     }

@@ -237,13 +237,17 @@ describe('限频与内容安全', () => {
     expect(res.msg).toContain('违规')
   })
 
-  test('内容安全接口自身异常 -> 放行(fail-open)', async () => {
+  test('内容安全接口自身异常 -> 订单落库但 fail-closed 不公开', async () => {
     const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
-    const { res } = await publish(baseEvent(), fixtures(), {
+    const fx = fixtures()
+    const { res } = await publish(baseEvent(), fx, {
       msgSec: async () => { throw { errCode: -1, errMsg: 'timeout' } }
     })
     errSpy.mockRestore()
     expect(res.ok).toBe(true)
+    expect(fx.orders[0].moderationState).not.toBe('approved')
+    expect(fx.moderation_jobs.some(job => job.kind === 'text' && job.status === 'unknown')).toBe(true)
+    expect(fx.outbox_events[0].status).toBe('blocked_moderation')
   })
 })
 
@@ -313,7 +317,9 @@ describe('requestId 幂等与确定性副作用', () => {
     expect(fx.orders).toHaveLength(1)
     expect(fx.media_checks).toHaveLength(1)
     expect(mediaCalls).toBe(1)
-    expect(sendCalls).toBe(1)
+    // 带图订单在媒体回调通过前不得外发新单通知
+    expect(sendCalls).toBe(0)
+    expect(fx.outbox_events[0].status).toBe('blocked_moderation')
   })
 
   test('同 requestId 但业务 payload 改变 -> 拒绝冲突,不静默返回旧单', async () => {
@@ -373,10 +379,11 @@ describe('requestId 幂等与确定性副作用', () => {
     expect(fx.orders).toHaveLength(1)
     expect(fx.media_checks).toHaveLength(1)
     expect(mediaCalls).toBe(1)
-    expect(sendCalls).toBe(2)
+    expect(sendCalls).toBe(0)
     const { makeNotifyKey } = require('../cloudfunctions/publishOrder/index')._internals
-    expect(fx.orders[0].notificationStates[makeNotifyKey('m1')]).toBe('sent')
-    expect(fx.orders[0].notificationStates[makeNotifyKey('m2')]).toBe('sent')
+    expect(fx.orders[0].notificationStates[makeNotifyKey('m1')]).toBe('pending')
+    expect(fx.orders[0].notificationStates[makeNotifyKey('m2')]).toBe('pending')
+    expect(fx.outbox_events[0].status).toBe('blocked_moderation')
   })
 
   test('确定性 ID 与 fingerprint 由 OPENID+requestId / 业务 payload 决定', () => {

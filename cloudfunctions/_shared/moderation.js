@@ -75,6 +75,10 @@ function makeOutboxEventId({ eventType, targetId, targetVersion }) {
 
 function makeCallbackCaptureId(payload) { return digest({ purpose: 'moderation-callback', payload }, 48) }
 
+function makeReviewId({ jobId, requestId, action }) {
+  return digest({ purpose: 'moderation-review', jobId, requestId: requestId || '', action }, 32)
+}
+
 function normalizeTraceId(value) {
   if (typeof value !== 'string') return ''
   const traceId = value.trim()
@@ -471,12 +475,32 @@ async function releaseOrderOutbox(db, order) {
   const release = await db.collection('outbox_events').where({
     _id: eventId,
     targetVersion: order.moderationVersion,
-    status: 'blocked_moderation'
-  }).update({ data: { status: 'released', releasedAt: db.serverDate(), updatedAt: db.serverDate() } })
+    status: db.command.in(['blocked_moderation', 'voided'])
+  }).update({ data: { status: 'released', releasedAt: db.serverDate(), cancelReason: '', updatedAt: db.serverDate() } })
   if (release.stats && release.stats.updated === 1) return { released: true, eventId, duplicate: false }
   const event = await getById(db, 'outbox_events', eventId)
   if (event && event.status === 'released') return { released: true, eventId, duplicate: true }
   return { released: false, eventId, reason: 'release_not_persisted' }
+}
+
+async function cancelOrderOutbox(db, order, reason) {
+  const targetVersion = getTargetVersion(order, TARGET_TYPE.ORDER)
+  if (!targetVersion) return { cancelled: false, reason: 'order moderation version missing' }
+  const eventId = makeOutboxEventId({ eventType: 'order.new_notification', targetId: order._id, targetVersion })
+  const cancel = await db.collection('outbox_events').where({
+    _id: eventId,
+    targetVersion,
+    status: db.command.in(['blocked_moderation', 'released'])
+  }).update({ data: {
+    status: 'voided',
+    cancelReason: String(reason || 'moderation voided').slice(0, 120),
+    cancelledAt: db.serverDate(),
+    updatedAt: db.serverDate()
+  } })
+  if (cancel.stats && cancel.stats.updated === 1) return { cancelled: true, eventId, duplicate: false }
+  const event = await getById(db, 'outbox_events', eventId)
+  if (event && event.status === 'voided') return { cancelled: true, eventId, duplicate: true }
+  return { cancelled: false, eventId, reason: event ? event.status : 'missing' }
 }
 
 async function isOrderOutboxReleased(db, order) {
@@ -516,6 +540,12 @@ async function recomputeTarget(db, targetType, targetId, targetVersion, log) {
     }
   }
   const desired = stateFromJobs(jobs, ids)
+  if (targetType === TARGET_TYPE.ORDER &&
+      (desired === MODERATION_STATE.RISKY || desired === MODERATION_STATE.DEAD_LETTER)) {
+    try { await cancelOrderOutbox(db, target, desired) } catch (e) {
+      if (log) log.error('moderation outbox cancel failed', { orderId: targetId, desired }, e)
+    }
+  }
   if (desired === MODERATION_STATE.APPROVED && targetType === TARGET_TYPE.ORDER) {
     try { await ensureOutboxEvent(db, target) } catch (e) {
       if (log) log.error('moderation outbox create failed', { orderId: targetId }, e)
@@ -897,8 +927,117 @@ async function applyRiskDocument(db, cloud, job, log) {
       throw new Error('risky media target apply not persisted')
     }
   }
+  if (job.targetType === TARGET_TYPE.LISTING) {
+    const left = await getTarget(db, TARGET_TYPE.LISTING, job.targetId)
+    if (left && !(left.photos || []).length) {
+      await db.collection('listings').where({
+        _id: job.targetId,
+        moderationVersion: job.targetVersion,
+        status: 'on_sale'
+      }).update({ data: {
+        status: 'off_shelf',
+        offShelfAt: db.serverDate(),
+        offShelfReason: '照片违规已移除,请删除该商品后重新发布',
+        moderationUpdatedAt: db.serverDate()
+      } })
+    }
+  }
   await cleanupRiskyFile(db, cloud, job, log)
   return { applied: true }
+}
+
+async function writeModerationReview(db, spec) {
+  const _id = makeReviewId(spec)
+  const existing = await getById(db, 'moderation_reviews', _id)
+  if (existing) return { review: existing, created: false }
+  const data = {
+    _id,
+    jobId: spec.jobId,
+    targetType: spec.targetType || '',
+    targetId: spec.targetId || '',
+    targetVersion: Number.isInteger(spec.targetVersion) ? spec.targetVersion : null,
+    action: spec.action,
+    decision: spec.decision || '',
+    operator: spec.operator || '',
+    reason: String(spec.reason || '').slice(0, 200),
+    requestId: spec.requestId || '',
+    createdAt: db.serverDate()
+  }
+  try {
+    await db.collection('moderation_reviews').add({ data })
+    return { review: data, created: true }
+  } catch (e) {
+    const reread = await getById(db, 'moderation_reviews', _id)
+    if (!reread) throw e
+    return { review: reread, created: false }
+  }
+}
+
+async function retryDeadLetterJob(db, job, operator, requestId) {
+  if (!job || job.status !== JOB_STATUS.DEAD_LETTER) return { ok: false, reason: 'not_dead_letter' }
+  const update = await db.collection('moderation_jobs').where({
+    _id: job._id,
+    status: JOB_STATUS.DEAD_LETTER
+  }).update({ data: {
+    status: JOB_STATUS.QUEUED,
+    attempts: 0,
+    nextRetryAt: db.serverDate(),
+    lastError: '',
+    lease: null,
+    lastRetryBy: operator || '',
+    lastRetryAt: db.serverDate(),
+    updatedAt: db.serverDate()
+  } })
+  if (!update.stats || update.stats.updated !== 1) {
+    const current = await getById(db, 'moderation_jobs', job._id)
+    if (current && current.status === JOB_STATUS.QUEUED) return { ok: true, duplicated: true }
+    return { ok: false, reason: 'retry_not_persisted' }
+  }
+  await writeModerationReview(db, {
+    jobId: job._id, requestId, action: 'retry', operator,
+    targetType: job.targetType, targetId: job.targetId, targetVersion: job.targetVersion
+  })
+  return { ok: true, duplicated: false }
+}
+
+async function applyManualDecision(db, cloud, job, decision, operator, reason, requestId, log) {
+  if (!job) return { ok: false, reason: 'missing_job' }
+  if (![JOB_STATUS.REVIEW, JOB_STATUS.UNKNOWN, JOB_STATUS.DEAD_LETTER].includes(job.status)) {
+    return { ok: false, reason: 'not_decidable' }
+  }
+  if (![JOB_STATUS.PASS, JOB_STATUS.RISKY, JOB_STATUS.REVIEW].includes(decision)) {
+    return { ok: false, reason: 'invalid_decision' }
+  }
+  const gate = await db.collection('moderation_jobs').where({
+    _id: job._id,
+    status: db.command.in([JOB_STATUS.REVIEW, JOB_STATUS.UNKNOWN, JOB_STATUS.DEAD_LETTER])
+  }).update({ data: {
+    status: decision,
+    applyState: 'pending',
+    aggregateState: 'pending',
+    manualDecision: decision,
+    manualOperator: operator || '',
+    manualReason: String(reason || '').slice(0, 200),
+    manualAt: db.serverDate(),
+    lease: null,
+    nextRetryAt: null,
+    lastError: decision === JOB_STATUS.RISKY ? 'manual reject' : '',
+    updatedAt: db.serverDate()
+  } })
+  if (!gate.stats || gate.stats.updated !== 1) {
+    const current = await getById(db, 'moderation_jobs', job._id)
+    if (current && current.manualDecision === decision && current.applyState === 'applied') {
+      return { ok: true, duplicated: true }
+    }
+    return { ok: false, reason: 'decision_not_persisted' }
+  }
+  const settled = Object.assign({}, job, { status: decision })
+  await applyCallbackEffects(db, cloud, settled, log)
+  await writeModerationReview(db, {
+    jobId: job._id, requestId, action: 'decide', decision, operator, reason,
+    targetType: job.targetType, targetId: job.targetId, targetVersion: job.targetVersion
+  })
+  return { ok: true, duplicated: false }
 }
 
 async function applyCallbackEffects(db, cloud, job, log) {
@@ -1554,12 +1693,13 @@ async function runWorker({ cloud, db, log, batchSize = 25, timeBudgetMs = 5000, 
 module.exports = {
   JOB_STATUS, MODERATION_STATE, TARGET_TYPE, MAX_ATTEMPTS, LEASE_MS,
   stableStringify, digest, hashText, makeModerationJobId, makeCorrelationId,
-  makeOutboxEventId, makeCallbackCaptureId, signCallbackEnvelope, verifyCallbackEnvelope,
+  makeOutboxEventId, makeCallbackCaptureId, makeReviewId, signCallbackEnvelope, verifyCallbackEnvelope,
   extractCallback, isPublicApproved, isPublicAvatarApproved, isCurrentTargetVersion, getTargetVersion,
   getTarget, textForTarget, textRef, jobSpecForText, jobSpecForMedia,
   ensureModerationJob, ensureTargetJobs, initializeTarget, attachJobs, supersedeTargetJobs,
-  submitModerationJob, recomputeTarget, ensureOutboxEvent, releaseOrderOutbox,
+  submitModerationJob, recomputeTarget, ensureOutboxEvent, releaseOrderOutbox, cancelOrderOutbox,
   isOrderOutboxReleased, captureCallback, findJobByTrace, processCallbackCapture,
   recoverExpiredLeases, runWorker, mirrorLegacyMediaCheck, applyAvatarPass, applyAvatarRisk,
-  applyRiskDocument, cleanupRiskyFile, errorText
+  applyRiskDocument, cleanupRiskyFile, errorText, writeModerationReview,
+  retryDeadLetterJob, applyManualDecision
 }

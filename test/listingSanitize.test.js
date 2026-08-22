@@ -38,7 +38,8 @@ const HIDDEN_FROM_CLIENT = [
   'sellerOpenid',   // 卖家身份标识,isOwner 由服务端判定后下发布尔
   'cityKey',        // 城市匹配键,内部用,展示走 cityName
   'deleting',       // 删除瞬态标记,内部竞态防线
-  'removedBy'       // 管理员 openid,仅 admin.listListings 可见,卖家只看 removedReason
+  'removedBy',      // 管理员 openid,仅 admin.listListings 可见,卖家只看 removedReason
+  'moderationJobIds', 'moderationUpdatedAt' // 审核任务书签,卖家只看 state/reason
 ]
 
 const ALL_FIELDS = [...new Set([...publishListingFields(), ...POST_PUBLISH_FIELDS])]

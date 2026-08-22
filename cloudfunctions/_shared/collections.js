@@ -6,7 +6,7 @@ const AUTO_COLLECTIONS = [
   'users', 'masters', 'orders', 'reviews', 'member_logs',
   'complaints', 'media_checks', 'deletion_requests', 'cron_logs', 'upload_logs',
   'listings', 'contact_logs', 'moderation_jobs', 'moderation_callback_inbox',
-  'moderation_worker_state', 'outbox_events'
+  'moderation_worker_state', 'outbox_events', 'moderation_reviews'
 ]
 
 module.exports = { AUTO_COLLECTIONS }

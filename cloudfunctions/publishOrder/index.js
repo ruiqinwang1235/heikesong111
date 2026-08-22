@@ -138,6 +138,7 @@ function makeNotificationStates(targets) {
 
 // 目标先落库为 pending，再创建全部确定性任务，最后才允许触发任何微信内容安全 API。
 // 文本任务通过后才提交图片任务；任一任务未 pass，目标都不会变成公开 approved。
+// 微信媒体 traceId 只作为外部子标识，记在 moderation_jobs.traceId，不替代 requestId/orderId。
 async function ensureModeration(order) {
   const prepared = await moderation.ensureTargetJobs(db, {
     targetType: moderation.TARGET_TYPE.ORDER,

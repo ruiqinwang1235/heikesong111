@@ -23,11 +23,15 @@ const FX = () => ({
       category: 'repair', publishedAt: RECENT(), expectEnd: FUTURE(),
       photos: ['cloud://x/orders/user-1/a.jpg', 'cloud://x/orders/user-1/b.jpg'],
       userPhone: '13800138000', addressDetail: '3栋502',
-      location: { type: 'Point', coordinates: [113.264385, 23.129112] }
+      location: { type: 'Point', coordinates: [113.264385, 23.129112] },
+      moderationState: 'approved', moderationVersion: 1, moderationApprovedVersion: 1,
+      moderationJobIds: ['job-o1']
     },
     {
       _id: 'o2', status: 'published', userOpenid: 'user-2', cityName: '广州市', cityKey: '广州',
-      category: 'repair', publishedAt: RECENT(), expectEnd: FUTURE(), photos: []
+      category: 'repair', publishedAt: RECENT(), expectEnd: FUTURE(), photos: [],
+      moderationState: 'approved', moderationVersion: 1, moderationApprovedVersion: 1,
+      moderationJobIds: ['job-o2']
     }
   ],
   masters: [{ _id: 'm1', openid: 'm1', status: 'approved', serviceCity: '广州市', cityKey: '广州', categories: ['repair'], memberExpireAt: FUTURE() }]

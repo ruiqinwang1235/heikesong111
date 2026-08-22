@@ -190,14 +190,18 @@ describe('照片安全闸门', () => {
     expect(deleted).toEqual(ev.photos)
   })
 
-  test('文本命中违规(87014)-> 拒绝并删除已上传照片', async () => {
+  test('文本命中违规(87014)-> 拒绝但保留商品与可审计任务', async () => {
     const ev = baseEvent()
-    const { res, deleted } = await publish(ev, fixtures(), {
+    const fx = fixtures()
+    const { res, deleted } = await publish(ev, fx, {
       msgSec: async () => { throw { errCode: 87014 } }
     })
     expect(res.ok).toBe(false)
     expect(res.msg).toContain('违规')
-    expect(deleted).toEqual(ev.photos)
+    expect(fx.listings).toHaveLength(1)
+    expect(fx.listings[0].moderationState).toBe('risky')
+    expect(fx.moderation_jobs.some(job => job.kind === 'text' && job.status === 'risky')).toBe(true)
+    expect(deleted).toEqual([])
   })
 })
 

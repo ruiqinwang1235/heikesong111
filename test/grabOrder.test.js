@@ -12,7 +12,9 @@ function fixtures() {
       _id: 'o1', status: 'published', userOpenid: 'user-1', cityName: '广州市', cityKey: '广州',
       category: 'repair', publishedAt: RECENT(), expectEnd: FUTURE(),
       userPhone: '13800138000', userName: '王先生', address: '某小区', addressDetail: '3栋502',
-      orderNo: 'AC1', masterOpenid: ''
+      orderNo: 'AC1', masterOpenid: '',
+      moderationState: 'approved', moderationVersion: 1, moderationApprovedVersion: 1,
+      moderationJobIds: ['job-o1']
     }],
     masters: [
       { _id: 'm1', openid: 'master-1', status: 'approved', serviceCity: '广州市',
@@ -74,6 +76,16 @@ describe('grabOrder 资格闸门', () => {
     const r = await grab(openid, fakeDb(fx))
     expect(r.ok).toBe(false)
     expect(r.msg).toContain(msgPart)
+    expect(fx.orders[0].status).toBe('published')
+  })
+
+  test('未审核订单不可抢', async () => {
+    const fx = fixtures()
+    fx.orders[0].moderationState = 'pending'
+    fx.orders[0].moderationApprovedVersion = null
+    const r = await grab('master-1', fakeDb(fx))
+    expect(r.ok).toBe(false)
+    expect(r.msg).toContain('审核')
     expect(fx.orders[0].status).toBe('published')
   })
 

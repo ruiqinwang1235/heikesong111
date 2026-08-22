@@ -6,6 +6,7 @@ Page({
     tabs: [
       { key: 'pending', label: '待审核' },
       { key: 'masters', label: '师傅' },
+      { key: 'moderation', label: '审核' },
       { key: 'orders', label: '订单' },
       { key: 'listings', label: '商品' },
       { key: 'complaints', label: '投诉' },
@@ -17,6 +18,13 @@ Page({
     listings: [],
     complaints: [],
     deletions: [],
+    moderationJobs: [],
+    moderationStatusMap: {
+      review: '待复核',
+      risky: '违规',
+      unknown: '未知',
+      dead_letter: '死信'
+    },
     orderPage: 0,
     listingPage: 0,
     listingHasMore: false,
@@ -82,6 +90,16 @@ Page({
           listings: res.data.map(this.mapListing),
           listingPage: 0,
           listingHasMore: !!res.hasMore,
+          loaded: true
+        })
+      } else if (tab === 'moderation') {
+        const res = await callFn('admin', { action: 'listModerationQueue' })
+        this.setData({
+          moderationJobs: (res.data || []).map(job => Object.assign(job, {
+            statusText: this.data.moderationStatusMap[job.status] || job.status,
+            canRetry: job.status === 'dead_letter',
+            canDecide: job.status === 'review' || job.status === 'unknown' || job.status === 'dead_letter'
+          })),
           loaded: true
         })
       } else if (tab === 'deletions') {
@@ -214,6 +232,52 @@ Page({
       wx.showToast({ title: `已下架 ${res.listingsOffShelf || 0} 件`, icon: 'none' })
       this.load()
     } catch (e) { /* 已提示 */ }
+  },
+
+  retryModeration(e) {
+    const id = e.currentTarget.dataset.id
+    wx.showModal({
+      title: '重提该死信任务?',
+      content: '将重新进入 queued，由 worker 再提交外部审核',
+      success: async r => {
+        if (!r.confirm) return
+        try {
+          await callFn('admin', {
+            action: 'retryModerationJob',
+            jobId: id,
+            requestId: 'r' + Date.now() + Math.random().toString(36).slice(2, 8)
+          })
+          wx.showToast({ title: '已重提', icon: 'none' })
+          this.load()
+        } catch (e) { /* 已提示 */ }
+      }
+    })
+  },
+
+  decideModeration(e) {
+    const { id, decision } = e.currentTarget.dataset
+    const title = decision === 'pass' ? '人工通过该任务?' : '人工判定违规?'
+    wx.showModal({
+      title,
+      editable: true,
+      placeholderText: '复核原因(必填,写入审计)',
+      confirmText: decision === 'pass' ? '通过' : '判定违规',
+      confirmColor: decision === 'pass' ? '#07C160' : '#CE3F36',
+      success: async r => {
+        if (!r.confirm) return
+        try {
+          await callFn('admin', {
+            action: 'decideModeration',
+            jobId: id,
+            decision,
+            reason: r.content || '',
+            requestId: 'd' + Date.now() + Math.random().toString(36).slice(2, 8)
+          })
+          wx.showToast({ title: '已记录', icon: 'none' })
+          this.load()
+        } catch (e) { /* 已提示 */ }
+      }
+    })
   },
 
   previewQual(e) {

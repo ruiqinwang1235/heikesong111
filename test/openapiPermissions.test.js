@@ -25,7 +25,10 @@ test('每个调用 cloud.openapi 的云函数都在 config.json 声明了对应�
   const problems = []
   for (const dir of fnDirs) {
     const used = new Set()
+    const indexSrc = fs.readFileSync(path.join(ROOT, dir, 'index.js'), 'utf8')
     for (const file of listJs(path.join(ROOT, dir))) {
+      // 共享 moderation 副本含微信送检实现,但只读可见性闸的函数不会真正调用。
+      if (path.basename(file) === 'moderation.js' && !/\b(submitModerationJob|runWorker)\b/.test(indexSrc)) continue
       const src = fs.readFileSync(file, 'utf8')
       // cloud.openapi.subscribeMessage.send / cloud.openapi.security.mediaCheckAsync ...
       for (const m of src.matchAll(/cloud\.openapi\.((?:\w+\.)+\w+)\(/g)) used.add(m[1])

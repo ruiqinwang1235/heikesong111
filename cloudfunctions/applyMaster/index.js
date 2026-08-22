@@ -48,50 +48,6 @@ async function submitTargetJobs(targetType, targetId, jobs, content) {
   }
 }
 
-function qualificationFingerprint(value) {
-  return moderation.digest({
-    realName: String(value.realName || '').trim(),
-    phone: String(value.phone || ''),
-    serviceCity: String(value.serviceCity || '').trim(),
-    cityKey: value.cityKey || '',
-    categories: Array.isArray(value.categories) ? value.categories : [],
-    intro: String(value.intro || '').trim(),
-    companyName: String(value.companyName || '').trim(),
-    qualPhotos: Array.isArray(value.qualPhotos) ? value.qualPhotos : [],
-    qualTypes: Array.isArray(value.qualTypes) ? value.qualTypes : []
-  }, 64)
-}
-
-async function deleteUnreferencedQualificationFiles(files, existing) {
-  const candidates = Array.isArray(files) ? [...new Set(files.filter(Boolean))] : []
-  if (!candidates.length) return { deleted: 0, skipped: 0 }
-  let masters
-  try {
-    masters = (await db.collection('masters').limit(1000).get()).data
-  } catch (e) {
-    log.error('qualification cleanup reference scan failed', { stage: 'qualification_cleanup' }, e)
-    return { deleted: 0, skipped: candidates.length, unknown: true }
-  }
-  const referenced = new Set()
-  for (const master of [existing, ...masters]) {
-    for (const field of ['qualPhotos', 'orphanQualPhotos']) {
-      for (const fileID of (master && Array.isArray(master[field]) ? master[field] : [])) referenced.add(fileID)
-    }
-    for (const field of ['avatarPhoto', 'avatarApprovedPhoto']) {
-      if (master && master[field]) referenced.add(master[field])
-    }
-  }
-  const safe = candidates.filter(fileID => !referenced.has(fileID))
-  if (!safe.length) return { deleted: 0, skipped: candidates.length }
-  try {
-    await deleteFilesStrict(safe)
-    return { deleted: safe.length, skipped: candidates.length - safe.length }
-  } catch (e) {
-    log.error('unreferenced qualification cleanup failed', { stage: 'qualification_cleanup' }, e)
-    return { deleted: 0, skipped: candidates.length, unknown: true }
-  }
-}
-
 async function resumeAvatarModeration(master, avatarPhoto) {
   const version = master.avatarModerationVersion
   const prepared = await moderation.ensureTargetJobs(db, {

@@ -142,7 +142,13 @@ describe('revokeMaster 资格撤销与商品联动(评审)', () => {
 
   test('auditMaster 通过不触发下架', async () => {
     const fx = withMaster()
-    fx.masters[0].status = 'pending'
+    Object.assign(fx.masters[0], {
+      status: 'pending',
+      qualificationModerationState: 'approved',
+      qualificationModerationVersion: 1,
+      qualificationModerationApprovedVersion: 1,
+      qualificationModerationJobIds: ['q1']
+    })
     const { res } = await callAdmin(fx, { action: 'auditMaster', masterId: 'm1', pass: true })
     expect(res.ok).toBe(true)
     expect(fx.listings[0].status).toBe(LISTING_STATUS.ON_SALE)

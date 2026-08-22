@@ -75,6 +75,10 @@ function makeOutboxEventId({ eventType, targetId, targetVersion }) {
 
 function makeCallbackCaptureId(payload) { return digest({ purpose: 'moderation-callback', payload }, 48) }
 
+function makeReviewId({ jobId, requestId, action }) {
+  return digest({ purpose: 'moderation-review', jobId, requestId: requestId || '', action }, 32)
+}
+
 function normalizeTraceId(value) {
   if (typeof value !== 'string') return ''
   const traceId = value.trim()
@@ -304,6 +308,13 @@ function jobDocument(spec, db, createdAt) {
     lease: null,
     traceId: '',
     lastError: '',
+    cleanupState: null,
+    cleanupAttempts: 0,
+    cleanupNextRetryAt: null,
+    cleanupLease: null,
+    cleanupLastError: '',
+    applyState: null,
+    aggregateState: null,
     createdAt,
     updatedAt: createdAt
   }
@@ -464,12 +475,32 @@ async function releaseOrderOutbox(db, order) {
   const release = await db.collection('outbox_events').where({
     _id: eventId,
     targetVersion: order.moderationVersion,
-    status: 'blocked_moderation'
-  }).update({ data: { status: 'released', releasedAt: db.serverDate(), updatedAt: db.serverDate() } })
+    status: db.command.in(['blocked_moderation', 'voided'])
+  }).update({ data: { status: 'released', releasedAt: db.serverDate(), cancelReason: '', updatedAt: db.serverDate() } })
   if (release.stats && release.stats.updated === 1) return { released: true, eventId, duplicate: false }
   const event = await getById(db, 'outbox_events', eventId)
   if (event && event.status === 'released') return { released: true, eventId, duplicate: true }
   return { released: false, eventId, reason: 'release_not_persisted' }
+}
+
+async function cancelOrderOutbox(db, order, reason) {
+  const targetVersion = getTargetVersion(order, TARGET_TYPE.ORDER)
+  if (!targetVersion) return { cancelled: false, reason: 'order moderation version missing' }
+  const eventId = makeOutboxEventId({ eventType: 'order.new_notification', targetId: order._id, targetVersion })
+  const cancel = await db.collection('outbox_events').where({
+    _id: eventId,
+    targetVersion,
+    status: db.command.in(['blocked_moderation', 'released'])
+  }).update({ data: {
+    status: 'voided',
+    cancelReason: String(reason || 'moderation voided').slice(0, 120),
+    cancelledAt: db.serverDate(),
+    updatedAt: db.serverDate()
+  } })
+  if (cancel.stats && cancel.stats.updated === 1) return { cancelled: true, eventId, duplicate: false }
+  const event = await getById(db, 'outbox_events', eventId)
+  if (event && event.status === 'voided') return { cancelled: true, eventId, duplicate: true }
+  return { cancelled: false, eventId, reason: event ? event.status : 'missing' }
 }
 
 async function isOrderOutboxReleased(db, order) {
@@ -509,6 +540,12 @@ async function recomputeTarget(db, targetType, targetId, targetVersion, log) {
     }
   }
   const desired = stateFromJobs(jobs, ids)
+  if (targetType === TARGET_TYPE.ORDER &&
+      (desired === MODERATION_STATE.RISKY || desired === MODERATION_STATE.DEAD_LETTER)) {
+    try { await cancelOrderOutbox(db, target, desired) } catch (e) {
+      if (log) log.error('moderation outbox cancel failed', { orderId: targetId, desired }, e)
+    }
+  }
   if (desired === MODERATION_STATE.APPROVED && targetType === TARGET_TYPE.ORDER) {
     try { await ensureOutboxEvent(db, target) } catch (e) {
       if (log) log.error('moderation outbox create failed', { orderId: targetId }, e)
@@ -771,18 +808,39 @@ async function cleanupRiskyFile(db, cloud, job, log) {
   if (!job || !job.fileID) return { skipped: true }
   const current = await getById(db, 'moderation_jobs', job._id)
   if (current && current.cleanupState === 'done') return { skipped: true, cleaned: true }
-  if (current && current.cleanupState === 'submitted') return { skipped: true, cleanupPending: true }
+  if (current && ['submitted', 'unknown', 'dead_letter', 'manual_review'].includes(current.cleanupState)) {
+    return { skipped: true, cleanupPending: true }
+  }
+  const retryAt = current && asDate(current.cleanupNextRetryAt)
+  if (retryAt && retryAt.getTime() > Date.now()) return { skipped: true, notDue: true }
+  const attempts = Number(current && current.cleanupAttempts) || 0
+  if (attempts >= MAX_ATTEMPTS) {
+    await db.collection('moderation_jobs').where({ _id: job._id }).update({ data: {
+      cleanupState: 'dead_letter',
+      cleanupPending: true,
+      manualReviewRequired: true,
+      cleanupLease: null,
+      cleanupNextRetryAt: null,
+      cleanupLastError: 'risky file cleanup exceeded retry limit',
+      updatedAt: db.serverDate()
+    } }).catch(() => {})
+    return { deadLetter: true, manualReviewRequired: true }
+  }
+  const lease = { owner: 'moderation-cleanup', expiresAt: new Date(Date.now() + LEASE_MS) }
   const claim = await db.collection('moderation_jobs').where({
     _id: job._id,
     cleanupState: db.command.neq('submitted')
   }).update({ data: {
     cleanupState: 'submitted',
     cleanupPending: true,
+    cleanupAttempts: db.command.inc(1),
+    cleanupLease: lease,
+    cleanupNextRetryAt: null,
     updatedAt: db.serverDate()
   } }).catch(() => ({ stats: { updated: 0 } }))
   if (!claim.stats || claim.stats.updated !== 1) {
     const reread = await getById(db, 'moderation_jobs', job._id)
-    if (reread && (reread.cleanupState === 'submitted' || reread.cleanupState === 'done')) {
+    if (reread && ['submitted', 'unknown', 'dead_letter', 'manual_review'].includes(reread.cleanupState)) {
       return { skipped: true, cleanupPending: reread.cleanupState !== 'done' }
     }
     return { cleanupPending: true }
@@ -791,30 +849,53 @@ async function cleanupRiskyFile(db, cloud, job, log) {
     await db.collection('moderation_jobs').where({ _id: job._id }).update({ data: {
       cleanupState: 'retryable',
       cleanupPending: true,
-      lastError: 'risky file cleanup unavailable',
+      cleanupLease: null,
+      cleanupNextRetryAt: new Date(Date.now() + backoff(attempts + 1)),
+      cleanupLastError: 'risky file cleanup unavailable',
       updatedAt: db.serverDate()
     } }).catch(() => {})
     return { cleanupPending: true }
   }
+  let externalError = null
   try {
     await cloud.deleteFile({ fileList: [job.fileID] })
-    await db.collection('moderation_jobs').where({ _id: job._id }).update({ data: {
+  } catch (e) {
+    externalError = e
+  }
+  if (!externalError) {
+    // 若删除成功但这次回写失败，保持 submitted；lease 恢复会标为 unknown/manual_review，
+    // 绝不把“可能已删除”的外部调用盲目重发。
+    try {
+      await db.collection('moderation_jobs').where({ _id: job._id, cleanupState: 'submitted' }).update({ data: {
       cleanupState: 'done',
       cleanupPending: false,
+      cleanupLease: null,
+      cleanupNextRetryAt: null,
       cleanedAt: db.serverDate(),
       updatedAt: db.serverDate()
-    } }).catch(() => {})
-    return { cleaned: true }
-  } catch (e) {
-    await db.collection('moderation_jobs').where({ _id: job._id }).update({ data: {
-      cleanupState: 'retryable',
-      cleanupPending: true,
-      lastError: errorText(e),
-      updatedAt: db.serverDate()
-    } }).catch(() => {})
-    if (log) log.error('risky media cleanup deferred', { jobId: job._id }, e)
-    return { cleanupPending: true }
+      } })
+      return { cleaned: true }
+    } catch (e) {
+      if (log) log.error('risky media cleanup result write unknown', { jobId: job._id }, e)
+      return { cleanupPending: true, unknown: true }
+    }
   }
+  const unknown = isUnknownExternalError(externalError)
+  await db.collection('moderation_jobs').where({ _id: job._id, cleanupState: 'submitted' }).update({ data: {
+    cleanupState: unknown ? 'unknown' : 'retryable',
+    cleanupPending: true,
+    manualReviewRequired: unknown ? true : false,
+    cleanupLease: null,
+    cleanupNextRetryAt: unknown ? null : new Date(Date.now() + backoff(attempts + 1)),
+    cleanupLastError: errorText(externalError),
+    updatedAt: db.serverDate()
+  } }).catch(() => {})
+  if (unknown) {
+    if (log) log.error('risky media cleanup outcome unknown', { jobId: job._id }, externalError)
+    return { cleanupPending: true, unknown: true, manualReviewRequired: true }
+  }
+  if (log) log.error('risky media cleanup deferred', { jobId: job._id }, externalError)
+  return { cleanupPending: true }
 }
 
 async function applyRiskDocument(db, cloud, job, log) {
@@ -846,8 +927,117 @@ async function applyRiskDocument(db, cloud, job, log) {
       throw new Error('risky media target apply not persisted')
     }
   }
+  if (job.targetType === TARGET_TYPE.LISTING) {
+    const left = await getTarget(db, TARGET_TYPE.LISTING, job.targetId)
+    if (left && !(left.photos || []).length) {
+      await db.collection('listings').where({
+        _id: job.targetId,
+        moderationVersion: job.targetVersion,
+        status: 'on_sale'
+      }).update({ data: {
+        status: 'off_shelf',
+        offShelfAt: db.serverDate(),
+        offShelfReason: '照片违规已移除,请删除该商品后重新发布',
+        moderationUpdatedAt: db.serverDate()
+      } })
+    }
+  }
   await cleanupRiskyFile(db, cloud, job, log)
   return { applied: true }
+}
+
+async function writeModerationReview(db, spec) {
+  const _id = makeReviewId(spec)
+  const existing = await getById(db, 'moderation_reviews', _id)
+  if (existing) return { review: existing, created: false }
+  const data = {
+    _id,
+    jobId: spec.jobId,
+    targetType: spec.targetType || '',
+    targetId: spec.targetId || '',
+    targetVersion: Number.isInteger(spec.targetVersion) ? spec.targetVersion : null,
+    action: spec.action,
+    decision: spec.decision || '',
+    operator: spec.operator || '',
+    reason: String(spec.reason || '').slice(0, 200),
+    requestId: spec.requestId || '',
+    createdAt: db.serverDate()
+  }
+  try {
+    await db.collection('moderation_reviews').add({ data })
+    return { review: data, created: true }
+  } catch (e) {
+    const reread = await getById(db, 'moderation_reviews', _id)
+    if (!reread) throw e
+    return { review: reread, created: false }
+  }
+}
+
+async function retryDeadLetterJob(db, job, operator, requestId) {
+  if (!job || job.status !== JOB_STATUS.DEAD_LETTER) return { ok: false, reason: 'not_dead_letter' }
+  const update = await db.collection('moderation_jobs').where({
+    _id: job._id,
+    status: JOB_STATUS.DEAD_LETTER
+  }).update({ data: {
+    status: JOB_STATUS.QUEUED,
+    attempts: 0,
+    nextRetryAt: db.serverDate(),
+    lastError: '',
+    lease: null,
+    lastRetryBy: operator || '',
+    lastRetryAt: db.serverDate(),
+    updatedAt: db.serverDate()
+  } })
+  if (!update.stats || update.stats.updated !== 1) {
+    const current = await getById(db, 'moderation_jobs', job._id)
+    if (current && current.status === JOB_STATUS.QUEUED) return { ok: true, duplicated: true }
+    return { ok: false, reason: 'retry_not_persisted' }
+  }
+  await writeModerationReview(db, {
+    jobId: job._id, requestId, action: 'retry', operator,
+    targetType: job.targetType, targetId: job.targetId, targetVersion: job.targetVersion
+  })
+  return { ok: true, duplicated: false }
+}
+
+async function applyManualDecision(db, cloud, job, decision, operator, reason, requestId, log) {
+  if (!job) return { ok: false, reason: 'missing_job' }
+  if (![JOB_STATUS.REVIEW, JOB_STATUS.UNKNOWN, JOB_STATUS.DEAD_LETTER].includes(job.status)) {
+    return { ok: false, reason: 'not_decidable' }
+  }
+  if (![JOB_STATUS.PASS, JOB_STATUS.RISKY, JOB_STATUS.REVIEW].includes(decision)) {
+    return { ok: false, reason: 'invalid_decision' }
+  }
+  const gate = await db.collection('moderation_jobs').where({
+    _id: job._id,
+    status: db.command.in([JOB_STATUS.REVIEW, JOB_STATUS.UNKNOWN, JOB_STATUS.DEAD_LETTER])
+  }).update({ data: {
+    status: decision,
+    applyState: 'pending',
+    aggregateState: 'pending',
+    manualDecision: decision,
+    manualOperator: operator || '',
+    manualReason: String(reason || '').slice(0, 200),
+    manualAt: db.serverDate(),
+    lease: null,
+    nextRetryAt: null,
+    lastError: decision === JOB_STATUS.RISKY ? 'manual reject' : '',
+    updatedAt: db.serverDate()
+  } })
+  if (!gate.stats || gate.stats.updated !== 1) {
+    const current = await getById(db, 'moderation_jobs', job._id)
+    if (current && current.manualDecision === decision && current.applyState === 'applied') {
+      return { ok: true, duplicated: true }
+    }
+    return { ok: false, reason: 'decision_not_persisted' }
+  }
+  const settled = Object.assign({}, job, { status: decision })
+  await applyCallbackEffects(db, cloud, settled, log)
+  await writeModerationReview(db, {
+    jobId: job._id, requestId, action: 'decide', decision, operator, reason,
+    targetType: job.targetType, targetId: job.targetId, targetVersion: job.targetVersion
+  })
+  return { ok: true, duplicated: false }
 }
 
 async function applyCallbackEffects(db, cloud, job, log) {
@@ -1114,14 +1304,140 @@ async function processCallbackCapture(db, capture, log, owner = 'moderation-work
   return Object.assign({ status: 'processed' }, outcome || {})
 }
 
+function legacyTargetType(type) {
+  if (type === 'order') return TARGET_TYPE.ORDER
+  if (type === 'listing') return TARGET_TYPE.LISTING
+  if (type === 'masterAvatar') return TARGET_TYPE.MASTER_AVATAR
+  if (type === 'master') return TARGET_TYPE.MASTER_QUALIFICATION
+  return null
+}
+
+function legacySuggest(check) {
+  if (['pass', 'review', 'risky', 'unknown'].includes(check && check.suggest)) return check.suggest
+  if (['pass', 'review', 'risky', 'unknown'].includes(check && check.status)) return check.status
+  return 'unknown'
+}
+
+function legacyLabel(value) {
+  if (Number.isInteger(value) && value >= 0 && value <= 999999) return value
+  if (typeof value === 'string' && value.length <= 32 && /^[A-Za-z0-9_-]+$/.test(value)) return value
+  return null
+}
+
+async function importLegacyMediaCheck(db, cloud, check, log) {
+  if (check && check.moderationJobId) {
+    const currentJob = await getById(db, 'moderation_jobs', check.moderationJobId)
+    if (currentJob) return { skipped: true, alreadyImported: true }
+  }
+  const targetType = legacyTargetType(check && check.type)
+  if (!targetType || !check.targetId || !check.fileID) {
+    await db.collection('media_checks').where({ _id: check && check._id }).update({ data: {
+      migrationState: 'manual_review',
+      migrationError: 'legacy moderation record lacks target/file reference',
+      updatedAt: db.serverDate()
+    } }).catch(() => {})
+    return { manualReview: true }
+  }
+  const targetVersionHint = Number(check.targetVersion) > 0 ? Number(check.targetVersion) : 1
+  const target = await initializeTarget(db, targetType, String(check.targetId), targetVersionHint)
+  if (!target) return { skipped: true }
+  const targetVersion = getTargetVersion(target, targetType)
+  if (Number(check.targetVersion) > 0 && targetVersion !== Number(check.targetVersion)) {
+    await db.collection('media_checks').where({ _id: check._id }).update({ data: {
+      status: 'superseded',
+      migrationState: 'superseded_stale_version',
+      updatedAt: db.serverDate()
+    } }).catch(() => {})
+    return { superseded: true }
+  }
+  const ensured = await ensureModerationJob(db, jobSpecForMedia({
+    targetType,
+    targetId: String(check.targetId),
+    targetVersion,
+    fileID: check.fileID,
+    slot: check.slot || 'photo:legacy',
+    legacyType: check.type,
+    orderId: targetType === TARGET_TYPE.ORDER ? String(check.targetId) : '',
+    listingId: targetType === TARGET_TYPE.LISTING ? String(check.targetId) : ''
+  }))
+  let job = ensured.job
+  const fields = targetFields(targetType)
+  const targetJobs = Array.isArray(target[fields.jobs]) ? target[fields.jobs] : []
+  if (!targetJobs.includes(job._id)) {
+    await attachJobs(db, targetType, String(check.targetId), targetVersion, [...targetJobs, job._id])
+  }
+  const hasFinalLegacyOutcome = ['processing', 'pass', 'review', 'risky', 'unknown'].includes(check.status) ||
+    ['pass', 'review', 'risky', 'unknown'].includes(check.suggest)
+  if (hasFinalLegacyOutcome && job.status !== JOB_STATUS.PASS && job.status !== JOB_STATUS.REVIEW &&
+      job.status !== JOB_STATUS.RISKY && job.status !== JOB_STATUS.UNKNOWN) {
+    const status = legacySuggest(check)
+    await db.collection('moderation_jobs').where({
+      _id: job._id,
+      status: db.command.in([JOB_STATUS.QUEUED, JOB_STATUS.SUBMITTING, JOB_STATUS.PENDING_CALLBACK])
+    }).update({ data: {
+      status,
+      label: legacyLabel(check.label),
+      traceId: check.traceId || '',
+      applyState: 'pending',
+      aggregateState: 'pending',
+      lease: null,
+      nextRetryAt: null,
+      lastError: status === JOB_STATUS.RISKY ? 'legacy content rejected' : '',
+      updatedAt: db.serverDate()
+    } })
+    job = await getById(db, 'moderation_jobs', job._id)
+    if (job) {
+      await applyCallbackEffects(db, cloud, job, log)
+      await db.collection('media_checks').where({ _id: check._id }).update({ data: {
+        status: jobStatusToLegacy(job.status),
+        migrationState: 'imported_applied',
+        updatedAt: db.serverDate()
+      } }).catch(() => {})
+      return { imported: true, applied: true }
+    }
+  }
+  await db.collection('media_checks').where({ _id: check._id }).update({ data: {
+    migrationState: 'imported_pending',
+    moderationJobId: job._id,
+    updatedAt: db.serverDate()
+  } }).catch(() => {})
+  return { imported: true, pending: true }
+}
+
+async function migrateLegacyMediaChecks(db, cloud, options = {}) {
+  const limit = Math.max(1, Math.min(100, Number(options.limit) || 25))
+  const page = await readStablePage(db, 'media_checks', options.cursor || null, limit)
+  const result = { cursor: options.cursor || null, imported: 0, applied: 0, manualReview: 0, errors: 0 }
+  let scanned = 0
+  for (const check of page.data) {
+    if (options.deadline && Date.now() >= options.deadline) break
+    scanned++
+    try {
+      const outcome = await importLegacyMediaCheck(db, cloud, check, options.log)
+      if (outcome.imported) result.imported++
+      if (outcome.applied) result.applied++
+      if (outcome.manualReview) result.manualReview++
+    } catch (e) {
+      result.errors++
+      if (options.log) options.log.error('legacy moderation migration failed', { checkId: check._id }, e)
+      break
+    }
+    result.cursor = check._id
+  }
+  if (scanned === page.data.length) result.cursor = page.next
+  return result
+}
+
 async function recoverExpiredLeases(db, nowMs, log, options = {}) {
   const limit = Math.max(1, Math.min(100, Number(options.limit) || 100))
   const deadline = options.deadline || (nowMs + Math.max(1, Number(options.timeBudgetMs) || 5000))
   const result = {
     jobCursor: options.jobCursor || null,
     callbackCursor: options.callbackCursor || null,
+    cleanupCursor: options.cleanupCursor || null,
     jobs: 0,
     callbacks: 0,
+    cleanups: 0,
     deadLettered: 0
   }
   const jobPage = await readStablePage(db, 'moderation_jobs', options.jobCursor || null, limit, { status: JOB_STATUS.SUBMITTING })
@@ -1166,6 +1482,33 @@ async function recoverExpiredLeases(db, nowMs, log, options = {}) {
     else result.callbacks++
   }
   result.callbackCursor = callbackScanned === callbackPage.data.length ? callbackPage.next : (callbackScanned ? callbackPage.data[callbackScanned - 1]._id : result.callbackCursor)
+  if (Date.now() >= deadline) return result
+  const cleanupPage = await readStablePage(db, 'moderation_jobs', options.cleanupCursor || null, limit, {
+    cleanupPending: true,
+    cleanupState: 'submitted'
+  })
+  let cleanupScanned = 0
+  for (const job of cleanupPage.data) {
+    if (Date.now() >= deadline) break
+    cleanupScanned++
+    const expires = job.cleanupLease && asDate(job.cleanupLease.expiresAt)
+    if (expires && expires.getTime() >= nowMs) continue
+    await db.collection('moderation_jobs').where({
+      _id: job._id,
+      cleanupPending: true,
+      cleanupState: 'submitted'
+    }).update({ data: {
+      cleanupState: 'unknown',
+      cleanupLease: null,
+      cleanupNextRetryAt: null,
+      manualReviewRequired: true,
+      cleanupLastError: 'cleanup lease expired; external outcome unknown',
+      updatedAt: db.serverDate()
+    } }).catch(() => {})
+    result.cleanups++
+    result.deadLettered++
+  }
+  result.cleanupCursor = cleanupScanned === cleanupPage.data.length ? cleanupPage.next : (cleanupScanned ? cleanupPage.data[cleanupScanned - 1]._id : result.cleanupCursor)
   return result
 }
 
@@ -1188,24 +1531,27 @@ async function loadWorkerState(db) {
 
 async function runWorker({ cloud, db, log, batchSize = 25, timeBudgetMs = 5000, owner = 'moderation-worker' }) {
   const started = Date.now()
-  const result = { callbacks: 0, jobs: 0, recovered: 0, deadLettered: 0, errors: 0, callbackCursor: null, jobCursor: null }
+  const result = { callbacks: 0, jobs: 0, recovered: 0, legacyImported: 0, deadLettered: 0, errors: 0, callbackCursor: null, jobCursor: null }
   const state = await loadWorkerState(db)
   const recovery = await recoverExpiredLeases(db, started, log, {
     limit: batchSize,
     deadline: started + timeBudgetMs,
-    jobCursor: state.recoveryJobCursor || null,
-    callbackCursor: state.recoveryCallbackCursor || null
+      jobCursor: state.recoveryJobCursor || null,
+      callbackCursor: state.recoveryCallbackCursor || null,
+      cleanupCursor: state.recoveryCleanupCursor || null
   }).catch(e => {
     if (log) log.error('moderation lease recovery failed', {}, e)
     return {
       jobCursor: state.recoveryJobCursor || null,
       callbackCursor: state.recoveryCallbackCursor || null,
+      cleanupCursor: state.recoveryCleanupCursor || null,
       jobs: 0,
       callbacks: 0,
+      cleanups: 0,
       deadLettered: 0
     }
   })
-  result.recovered = recovery.jobs + recovery.callbacks
+  result.recovered = recovery.jobs + recovery.callbacks + recovery.cleanups
   result.deadLettered += recovery.deadLettered
   let callbackPage
   try { callbackPage = await readStablePage(db, 'moderation_callback_inbox', state.callbackCursor || null, batchSize) } catch (e) {
@@ -1251,7 +1597,9 @@ async function runWorker({ cloud, db, log, batchSize = 25, timeBudgetMs = 5000, 
       jobCursor: state.jobCursor || null,
       recoveryJobCursor: recovery.jobCursor,
       recoveryCallbackCursor: recovery.callbackCursor,
-      updatedAt: db.serverDate()
+      recoveryCleanupCursor: recovery.cleanupCursor,
+      updatedAt: db.serverDate(),
+      legacyCursor: state.legacyCursor || null
     })
     return result
   }
@@ -1283,11 +1631,60 @@ async function runWorker({ cloud, db, log, batchSize = 25, timeBudgetMs = 5000, 
     }
   }
   if (jobScanned === jobPage.data.length) result.jobCursor = jobPage.next
+  let cleanupPage
+  try {
+    cleanupPage = await readStablePage(db, 'moderation_jobs', state.cleanupCursor || null, batchSize, { cleanupPending: true })
+  } catch (e) {
+    if (log) log.error('moderation cleanup cursor read failed', {}, e)
+    result.errors++
+    cleanupPage = { data: [], next: null }
+  }
+  let cleanupScanned = 0
+  let cleanupCursor = state.cleanupCursor || null
+  for (const job of cleanupPage.data) {
+    if (Date.now() - started >= timeBudgetMs) break
+    cleanupScanned++
+    cleanupCursor = job._id
+    if (job.cleanupState !== 'retryable') continue
+    const cleanupRetryAt = asDate(job.cleanupNextRetryAt)
+    if (cleanupRetryAt && cleanupRetryAt.getTime() > Date.now()) continue
+    try {
+      const cleanup = await cleanupRiskyFile(db, cloud, job, log)
+      if (cleanup.cleaned || cleanup.deadLetter) result.jobs++
+      if (cleanup.deadLetter) result.deadLettered++
+    } catch (e) {
+      result.errors++
+      if (log) log.error('moderation cleanup processing failed', { jobId: job._id }, e)
+      break
+    }
+  }
+  if (cleanupScanned === cleanupPage.data.length) cleanupCursor = cleanupPage.next
+  let legacyCursor = state.legacyCursor || null
+  if (Date.now() - started < timeBudgetMs) {
+    try {
+      const legacy = await migrateLegacyMediaChecks(db, cloud, {
+        cursor: state.legacyCursor || null,
+        limit: batchSize,
+        deadline: started + timeBudgetMs,
+        log
+      })
+      legacyCursor = legacy.cursor
+      result.legacyImported += legacy.imported
+      result.deadLettered += legacy.manualReview
+      result.errors += legacy.errors
+    } catch (e) {
+      result.errors++
+      if (log) log.error('legacy moderation cursor read failed', {}, e)
+    }
+  }
   await saveWorkerState(db, {
     callbackCursor: result.callbackCursor,
     jobCursor: result.jobCursor,
+    cleanupCursor,
+    legacyCursor,
     recoveryJobCursor: recovery.jobCursor,
     recoveryCallbackCursor: recovery.callbackCursor,
+    recoveryCleanupCursor: recovery.cleanupCursor,
     updatedAt: db.serverDate()
   })
   return result
@@ -1296,12 +1693,13 @@ async function runWorker({ cloud, db, log, batchSize = 25, timeBudgetMs = 5000, 
 module.exports = {
   JOB_STATUS, MODERATION_STATE, TARGET_TYPE, MAX_ATTEMPTS, LEASE_MS,
   stableStringify, digest, hashText, makeModerationJobId, makeCorrelationId,
-  makeOutboxEventId, makeCallbackCaptureId, signCallbackEnvelope, verifyCallbackEnvelope,
+  makeOutboxEventId, makeCallbackCaptureId, makeReviewId, signCallbackEnvelope, verifyCallbackEnvelope,
   extractCallback, isPublicApproved, isPublicAvatarApproved, isCurrentTargetVersion, getTargetVersion,
   getTarget, textForTarget, textRef, jobSpecForText, jobSpecForMedia,
   ensureModerationJob, ensureTargetJobs, initializeTarget, attachJobs, supersedeTargetJobs,
-  submitModerationJob, recomputeTarget, ensureOutboxEvent, releaseOrderOutbox,
+  submitModerationJob, recomputeTarget, ensureOutboxEvent, releaseOrderOutbox, cancelOrderOutbox,
   isOrderOutboxReleased, captureCallback, findJobByTrace, processCallbackCapture,
   recoverExpiredLeases, runWorker, mirrorLegacyMediaCheck, applyAvatarPass, applyAvatarRisk,
-  applyRiskDocument, errorText
+  applyRiskDocument, cleanupRiskyFile, errorText, writeModerationReview,
+  retryDeadLetterJob, applyManualDecision
 }

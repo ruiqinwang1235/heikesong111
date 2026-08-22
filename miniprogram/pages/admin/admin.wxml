@@ -7,6 +7,9 @@
       </text>
       <text wx:if="{{health.cron.error}}" class="text-danger">上次报错:{{health.cron.error}}</text>
       <text wx:if="{{health.mediaStuck}}" class="text-warn">图片送检卡住 {{health.mediaStuck}} 条(查消息推送配置)</text>
+      <text wx:if="{{health.deadLetterJobs}}" class="text-danger">审核死信 {{health.deadLetterJobs}}</text>
+      <text wx:if="{{health.reviewJobs}}" class="text-warn">待人工复核 {{health.reviewJobs}}</text>
+      <text wx:if="{{health.unknownJobs}}" class="text-warn">审核未知 {{health.unknownJobs}}</text>
       <text wx:if="{{health.pendingMasters}}">待审核 {{health.pendingMasters}}</text>
       <text wx:if="{{health.openComplaints}}">未结投诉 {{health.openComplaints}}</text>
       <text wx:if="{{health.openDeletions}}">删除申请 {{health.openDeletions}}</text>
@@ -71,6 +74,27 @@
     </view>
   </block>
 
+  <!-- 审核死信 / 复核 -->
+  <block wx:if="{{tab === 'moderation'}}">
+    <view class="empty" wx:if="{{loaded && !moderationJobs.length}}">
+      <view class="ic il-empty-order ic-big"></view><text>没有待复核或死信任务</text>
+    </view>
+    <view class="card" wx:for="{{moderationJobs}}" wx:key="_id">
+      <view class="row-between">
+        <view class="text-strong">{{item.targetType}} · {{item.kind}} · {{item.slot}}</view>
+        <view class="tag tag-danger">{{item.statusText}}</view>
+      </view>
+      <view class="text-sub mt8">目标 {{item.targetId}} · 版本 {{item.targetVersion}}</view>
+      <view class="text-sub mt8" wx:if="{{item.lastError}}">错误:{{item.lastError}}</view>
+      <view class="text-sub mt8">尝试 {{item.attempts}} 次</view>
+      <view class="action-row mt16" wx:if="{{item.canRetry || item.canDecide}}">
+        <button class="btn-ghost flex-1" wx:if="{{item.canRetry}}" bindtap="retryModeration" data-id="{{item._id}}">重提</button>
+        <button class="btn-primary flex-1" wx:if="{{item.canDecide}}" bindtap="decideModeration" data-id="{{item._id}}" data-decision="pass">通过</button>
+        <button class="btn-danger-ghost flex-1" wx:if="{{item.canDecide}}" bindtap="decideModeration" data-id="{{item._id}}" data-decision="risky">违规</button>
+      </view>
+    </view>
+  </block>
+
   <!-- 订单 -->
   <block wx:if="{{tab === 'orders'}}">
     <view class="empty" wx:if="{{loaded && !orders.length}}"><view class="ic il-empty-order ic-big"></view><text>暂无订单</text></view>
@@ -83,6 +107,7 @@
       <view class="text-sub mt8">用户 {{item.userPhone}}<text wx:if="{{item.masterName}}"> · 师傅 {{item.masterName}} {{item.masterPhone}}</text></view>
       <view class="text-sub mt8 text-danger" wx:if="{{item.rejectCount}}">被用户驳回 {{item.rejectCount}} 次{{item.lastRejectReason ? ':' + item.lastRejectReason : ''}}</view>
       <view class="text-sub mt8 text-danger" wx:if="{{item.photosRisk}}">有照片被内容安全检测判定违规,已自动摘除</view>
+      <view class="text-sub mt8 text-warn" wx:if="{{item.moderationState && item.moderationState !== 'approved'}}">审核:{{item.moderationState}}</view>
       <view class="mt8 desc-line">{{item.desc}}</view>
     </view>
     <button class="btn-ghost" wx:if="{{orders.length >= 20}}" bindtap="moreOrders">加载更多</button>
@@ -105,6 +130,7 @@
         </view>
       </view>
       <view class="text-sub mt8 text-danger" wx:if="{{item.photosRisk}}">有照片被内容安全检测判定违规,已自动摘除</view>
+      <view class="text-sub mt8 text-warn" wx:if="{{item.moderationState && item.moderationState !== 'approved'}}">审核:{{item.moderationState}}</view>
       <view class="text-sub mt8 text-danger" wx:if="{{item.removedReason}}">下架原因:{{item.removedReason}}</view>
       <view class="mt8 desc-line">{{item.desc}}</view>
       <button class="btn-danger-ghost mt16" wx:if="{{item.canTakedown}}"

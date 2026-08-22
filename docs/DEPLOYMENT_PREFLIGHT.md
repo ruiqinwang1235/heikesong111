@@ -129,8 +129,10 @@ node scripts/preflight.js --check --json
     { "collection": "contact_logs", "fields": [["viewerOpenid", "asc"]] },
     { "collection": "moderation_jobs", "fields": [["traceId", "asc"], ["createdAt", "asc"]] },
     { "collection": "moderation_jobs", "fields": [["status", "asc"], ["nextRetryAt", "asc"], ["_id", "asc"]] },
+    { "collection": "moderation_jobs", "fields": [["targetType", "asc"], ["targetId", "asc"], ["status", "asc"]] },
     { "collection": "moderation_callback_inbox", "fields": [["status", "asc"], ["nextRetryAt", "asc"], ["_id", "asc"]] },
-    { "collection": "outbox_events", "fields": [["targetId", "asc"], ["targetVersion", "asc"], ["status", "asc"]] }
+    { "collection": "outbox_events", "fields": [["targetId", "asc"], ["targetVersion", "asc"], ["status", "asc"]] },
+    { "collection": "moderation_reviews", "fields": [["jobId", "asc"], ["_id", "asc"]] }
   ],
   "observability": {
     "structuredLogger": "cloudfunctions/_shared/logger.js",

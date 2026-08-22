@@ -122,6 +122,7 @@ const actions = {
     const cats = category ? [category] : ((m && m.categories && m.categories.length) ? m.categories : ['repair'])
     const where = {
       status: STATUS.PUBLISHED,
+      moderationState: moderation.MODERATION_STATE.APPROVED,
       cityKey: (m && m.cityKey) || normalizeCity(city),
       userOpenid: _.neq('__smoke__'),
       category: _.in(cats),
@@ -191,6 +192,23 @@ const actions = {
       new Date(d.reopenedAt || d.createdAt) < new Date(Date.now() - 10 * 24 * 3600 * 1000)).length
     const pendingMasters = (await db.collection('masters').where({ status: 'pending' }).count()
       .catch(() => ({ total: 0 }))).total
+    const deadLetterJobs = (await db.collection('moderation_jobs').where({
+      status: moderation.JOB_STATUS.DEAD_LETTER
+    }).count().catch(() => ({ total: 0 }))).total
+    const reviewJobs = (await db.collection('moderation_jobs').where({
+      status: moderation.JOB_STATUS.REVIEW
+    }).count().catch(() => ({ total: 0 }))).total
+    const unknownJobs = (await db.collection('moderation_jobs').where({
+      status: moderation.JOB_STATUS.UNKNOWN
+    }).count().catch(() => ({ total: 0 }))).total
+    const blockedOutbox = (await db.collection('outbox_events').where({
+      status: 'blocked_moderation'
+    }).count().catch(() => ({ total: 0 }))).total
+    const callbackInboxQueued = (await db.collection('moderation_callback_inbox').where({
+      status: 'queued'
+    }).count().catch(() => ({ total: 0 }))).total
+    const workerState = (await db.collection('moderation_worker_state').doc('default').get()
+      .catch(() => ({ data: null }))).data
 
     return {
       ok: true,
@@ -201,7 +219,12 @@ const actions = {
         error: lastCron.error || '',
         closed: lastCron.closed, autoConfirmed: lastCron.autoConfirmed, privacyCleaned: lastCron.privacyCleaned
       } : { ageHours: null, stale: true, error: '', closed: 0, autoConfirmed: 0, privacyCleaned: 0 },
-      mediaStuck, mediaCleanupFailed, openComplaints, openDeletions, deletionsOverdue, pendingMasters
+      mediaStuck, mediaCleanupFailed, openComplaints, openDeletions, deletionsOverdue, pendingMasters,
+      deadLetterJobs, reviewJobs, unknownJobs, blockedOutbox, callbackInboxQueued,
+      workerCursor: workerState ? {
+        jobCursor: workerState.jobCursor || null,
+        callbackCursor: workerState.callbackCursor || null
+      } : null
     }
   },
 
@@ -387,6 +410,71 @@ const actions = {
   async complaints() {
     const data = (await db.collection('complaints').orderBy('createdAt', 'desc').limit(50).get()).data
     return { ok: true, data }
+  },
+
+  async listModerationQueue({ status = '' } = {}) {
+    const allowed = [
+      moderation.JOB_STATUS.DEAD_LETTER,
+      moderation.JOB_STATUS.REVIEW,
+      moderation.JOB_STATUS.UNKNOWN,
+      moderation.JOB_STATUS.RISKY
+    ]
+    const wanted = allowed.includes(status) ? [status] : allowed
+    const data = []
+    for (const jobStatus of wanted) {
+      const page = (await db.collection('moderation_jobs').where({ status: jobStatus })
+        .orderBy('_id', 'asc').limit(50).get()).data
+      data.push(...page)
+    }
+    return {
+      ok: true,
+      data: data.map(job => ({
+        _id: job._id,
+        targetType: job.targetType,
+        targetId: job.targetId,
+        targetVersion: job.targetVersion,
+        kind: job.kind,
+        slot: job.slot,
+        status: job.status,
+        attempts: job.attempts || 0,
+        lastError: job.lastError || '',
+        nextRetryAt: job.nextRetryAt || null,
+        manualDecision: job.manualDecision || '',
+        updatedAt: job.updatedAt || null
+      }))
+    }
+  },
+
+  async retryModerationJob({ jobId, requestId } = {}, openid) {
+    if (!jobId || typeof requestId !== 'string' || !requestId.trim() || requestId.trim().length > 64) {
+      return bad('缺少任务或请求标识')
+    }
+    const job = (await db.collection('moderation_jobs').where({ _id: jobId }).limit(1).get()).data[0]
+    if (!job) return bad('审核任务不存在')
+    const result = await moderation.retryDeadLetterJob(db, job, openid, requestId.trim())
+    if (!result.ok) return bad(result.reason === 'not_dead_letter' ? '仅死信任务可重提' : '重提失败,请刷新后重试')
+    return { ok: true, duplicated: !!result.duplicated }
+  },
+
+  async decideModeration({ jobId, decision, reason = '', requestId } = {}, openid) {
+    if (!jobId || typeof requestId !== 'string' || !requestId.trim() || requestId.trim().length > 64) {
+      return bad('缺少任务或请求标识')
+    }
+    if (!['pass', 'risky', 'review'].includes(decision)) return bad('决定不合法')
+    if (typeof reason !== 'string' || !reason.trim()) return bad('请填写复核原因')
+    const job = (await db.collection('moderation_jobs').where({ _id: jobId }).limit(1).get()).data[0]
+    if (!job) return bad('审核任务不存在')
+    const result = await moderation.applyManualDecision(
+      db, cloud, job, decision, openid, reason.trim(), requestId.trim(), log
+    )
+    if (!result.ok) {
+      const message = result.reason === 'not_decidable'
+        ? '当前任务不可人工决定'
+        : result.reason === 'invalid_decision' ? '决定不合法' : '复核写入失败,请刷新后重试'
+      return bad(message)
+    }
+    const reviewCount = (await db.collection('moderation_reviews').where({ jobId }).count()).total
+    return { ok: true, duplicated: !!result.duplicated, reviewCount }
   },
 
   // 商品总览(买空调频道):管理端视角含 removedBy;首图换临时链接供审阅
