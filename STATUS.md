@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（C2b 5 分钟 SLA 未证明，不声称 passed/merge）
+- state: `in_progress`（C2b 5 分钟 SLA 未证明 636de4b，不声称 passed/merge）
 - current: C2 已拆 C2a done / C2b blocked
 - next: 独立审查复核
 - blockers: C2b 缺预发布 P95

@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:40:07.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "e0f4e6c",
+  "head": "636de4b",
   "current": { "id": "C2b", "summary": "5 分钟发现/修复 SLA 未证明，保持 blocked" },
   "next": "独立审查复核；C2b 待预发布 P95，不标 passed",
   "blockers": [
