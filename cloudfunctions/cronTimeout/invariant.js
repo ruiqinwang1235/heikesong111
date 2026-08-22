@@ -41,7 +41,7 @@ const DISCOVERY_BUDGET = Object.freeze({
   freshWindowMs: FRESH_WINDOW_MS,
   slaClaimed: false,
   maxBacklogForAlarm: SEED_PAGES_PER_RUN * BATCH_SIZE * 5,
-  legacyHeldContract: 'cursor-only, no SLA, alarm if any, alarm+stop-claims if over maxBacklogForAlarm'
+  legacyHeldContract: 'cursor-only, no SLA, alarm if any, claims continue at workBudget'
 })
 const APPLIED_OUTCOMES = Object.freeze([
   OUTCOME.OK, OUTCOME.SET_HOLD, OUTCOME.CLEAR_HOLD, OUTCOME.MANUAL
@@ -130,49 +130,30 @@ async function ensureHoldOnRoot(db, orderId) {
   return !!(upd && upd.stats && upd.stats.updated === 1)
 }
 
-async function recoverAlignFromRoot(db, orderId) {
-  const open = (await db.collection('complaints').where({ orderId, status: 'open' }).count()).total
-  if (open > 0) {
-    const changed = await ensureHoldOnRoot(db, orderId)
-    return { changed, hold: true, recovered: true }
-  }
-  const order = await getOptionalDoc(db.collection('orders'), orderId)
-  return { changed: false, hold: !!(order && order.disputeHold === true), recovered: true }
-}
-
-async function alignOrderHold(db, orderId) {
+// after-apply 补偿不用 snapshot 事务:整库快照 commit 会覆盖并发 complain 已写入的
+// complaint+hold。主路径 complain/admin 已在同一事务里写投诉与冻结。此处只做根库
+// 条件更新:有 open 则 SET;CLEAR 后立刻复检,若并发 complain 已插入则再 SET。
+async function alignOrderHold(db, orderId, hooks) {
   if (!orderId) return { changed: false }
-  let tx
-  try {
-    tx = await startDbTransaction(db)
-    const order = await getOptionalDoc(tx.collection('orders'), orderId)
-    if (!order) {
-      await rollbackQuietly(tx)
-      return recoverAlignFromRoot(db, orderId)
-    }
-    if (typeof global !== 'undefined' && typeof global.__afterHoldCount === 'function') {
-      await global.__afterHoldCount(orderId)
-    }
-    const stillOpen = (await tx.collection('complaints').where({ orderId, status: 'open' }).count()).total
-    const shouldHold = stillOpen > 0
-    if ((order.disputeHold === true) === shouldHold) {
-      await rollbackQuietly(tx)
-      return recoverAlignFromRoot(db, orderId)
-    }
-    const cmd = db.command
-    const upd = await tx.collection('orders').where({
-      _id: orderId,
-      disputeHold: shouldHold ? cmd.neq(true) : true
-    }).update({ data: holdWrite(shouldHold, db) })
-    if (!upd || upd.stats.updated !== 1) {
-      await rollbackQuietly(tx)
-      return recoverAlignFromRoot(db, orderId)
-    }
-    await tx.commit()
-    return recoverAlignFromRoot(db, orderId)
-  } catch (e) {
-    await rollbackQuietly(tx)
-    return recoverAlignFromRoot(db, orderId)
+  const onAfterClear = hooks && typeof hooks.onAfterClear === 'function' ? hooks.onAfterClear : null
+  const stillOpen = (await db.collection('complaints').where({ orderId, status: 'open' }).count()).total
+  if (stillOpen > 0) {
+    const changed = await ensureHoldOnRoot(db, orderId)
+    return { changed, hold: true }
+  }
+  const cleared = await db.collection('orders').where({
+    _id: orderId,
+    disputeHold: true
+  }).update({ data: holdWrite(false, db) })
+  if (onAfterClear) await onAfterClear()
+  const racedOpen = (await db.collection('complaints').where({ orderId, status: 'open' }).count()).total
+  if (racedOpen > 0) {
+    await ensureHoldOnRoot(db, orderId)
+    return { changed: true, hold: true, raced: true }
+  }
+  return {
+    changed: !!(cleared && cleared.stats && cleared.stats.updated === 1),
+    hold: false
   }
 }
 
@@ -892,7 +873,7 @@ async function persistCapacityAlarm(db, result, nowMs) {
     targetId: WORKER_STATE_ID,
     status: over ? CHECK_STATUS.MANUAL : CHECK_STATUS.SETTLED,
     lastOutcome: over ? OUTCOME.MANUAL : OUTCOME.OK,
-    lastError: over ? 'backlog exceeds 5-minute work budget' : '',
+    lastError: over ? 'backlog exceeds maxBacklogForAlarm; claims still run at workBudget' : '',
     lastCheckedAt: db.serverDate(),
     enqueueReason: 'capacity_alarm',
     nextCheckAt: EPOCH,
@@ -928,6 +909,46 @@ async function persistLegacyHeldAlarm(db, result, nowMs) {
     attempt: 1,
     outcome: OUTCOME.MANUAL
   }).catch(() => {})
+}
+
+async function triageOpenWithoutHold(db, result, nowMs, limit) {
+  const page = (await db.collection('complaints')
+    .where({ status: 'open' })
+    .orderBy('_id', 'asc')
+    .limit(limit)
+    .get()).data
+  for (const row of page) {
+    if (!row || !row.orderId) continue
+    const order = await getOptionalDoc(db.collection('orders'), row.orderId)
+    if (order && order.disputeHold === true) continue
+    const queued = await enqueueCheck(db, db, {
+      orderId: row.orderId,
+      complaintId: row._id,
+      reason: 'over_capacity_open',
+      dueAt: new Date(nowMs),
+      nowMs
+    })
+    if (!queued || !queued.checkId) continue
+    const check = await getOptionalDoc(db.collection('invariant_checks'), queued.checkId)
+    if (!check || check.status !== CHECK_STATUS.QUEUED) continue
+    await db.collection('invariant_checks').doc(queued.checkId).update({
+      data: {
+        status: CHECK_STATUS.MANUAL,
+        lastOutcome: OUTCOME.MANUAL,
+        lastCheckedAt: db.serverDate(),
+        lastError: 'over_capacity_unclaimed',
+        evidence: {
+          rule: 'over_capacity_open',
+          orderId: row.orderId,
+          complaintId: row._id,
+          openBacklog: result.openBacklog
+        },
+        leaseOwner: '',
+        updatedAt: db.serverDate()
+      }
+    })
+    result.manualTriage++
+  }
 }
 
 async function runWorker(opts) {
@@ -1032,9 +1053,12 @@ async function runWorker(opts) {
       await seedPage(db, 'open', null, batchSize, result, nowMs)
       await seedPage(db, 'held', null, batchSize, result, nowMs)
     }
-    if (runGuard(result) && !result.failClosed) {
+    if (runGuard(result)) {
       await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result, workBudget)
       await claimAndProcessDue(db, owner, nowMs, workBudget, log, result)
+    }
+    if (result.failClosed) {
+      await triageOpenWithoutHold(db, result, nowMs, Math.max(workBudget, 20))
     }
     result.cursorFrozen = false
     result.openCursor = openCursor

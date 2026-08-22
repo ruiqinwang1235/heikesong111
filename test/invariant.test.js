@@ -136,25 +136,28 @@ describe('投诉事务 enqueue 同一事件', () => {
     expect(new Date(fx.orders[0].disputeHoldUpdatedAt).getTime()).toBeGreaterThan(0)
   })
 
-  test('alignOrderHold 事务冲突后根库恢复:并发新 open 投诉不误清 hold', async () => {
+  test('CLEAR 后并发 complain main:复检到新 open 则补回 hold', async () => {
     const invariant = loadInvariant()
     const fx = {
-      orders: [{ _id: 'o1', status: 'accepted', disputeHold: true }],
-      complaints: [{ _id: 'c1', orderId: 'o1', status: 'closed' }]
+      orders: [{
+        _id: 'o1', orderNo: 'N1', status: 'accepted',
+        userOpenid: 'u1', masterOpenid: 'm1', disputeHold: true
+      }],
+      complaints: []
     }
     const db = fakeDb(fx)
-    global.__afterHoldCount = async () => {
-      fx.complaints.push({ _id: 'c2', orderId: 'o1', status: 'open' })
-      await db.collection('orders').doc('o1').update({ data: { raced: true } })
-    }
-    try {
-      const r = await invariant.alignOrderHold(db, 'o1')
-      expect(r.hold).toBe(true)
-      expect(fx.orders[0].disputeHold).toBe(true)
-      expect(fx.complaints.some(c => c._id === 'c2' && c.status === 'open')).toBe(true)
-    } finally {
-      delete global.__afterHoldCount
-    }
+    const r = await invariant.alignOrderHold(db, 'o1', {
+      onAfterClear: async () => {
+        const created = await complain(fx, {
+          orderId: 'o1', requestId: 'race-new', content: '师傅迟到两小时未沟通'
+        })
+        expect(created.ok).toBe(true)
+      }
+    })
+    expect(r.hold).toBe(true)
+    expect(r.raced).toBe(true)
+    expect(fx.orders[0].disputeHold).toBe(true)
+    expect(fx.complaints.some(c => c.status === 'open')).toBe(true)
   })
 })
 
@@ -640,7 +643,15 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(alarm).toMatchObject({ status: 'manual_triage', enqueueReason: 'capacity_alarm' })
     expect(fx.invariant_worker_state[0].capacityAlarm).toBe(true)
     expect(fx.invariant_worker_state[0].failClosed).toBe(true)
-    expect(result.claimed).toBe(0)
+    expect(result.claimed).toBeGreaterThan(0)
+    expect(result.claimed).toBeLessThanOrEqual(result.discoveryBudget.workBudget)
+    const unresolved = orders.filter(o => o.disputeHold !== true)
+    unresolved.forEach(o => {
+      const check = (fx.invariant_checks || []).find(c => c.targetId === o._id)
+      expect(check).toBeTruthy()
+      expect(check.status === 'manual_triage' || check.lastOutcome === 'set_hold').toBe(true)
+    })
+    expect(unresolved.length + orders.filter(o => o.disputeHold === true).length).toBe(12)
   })
 
   test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {
@@ -749,8 +760,10 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(result.failClosed).toBe(true)
     expect(result.cursorFrozen).toBe(false)
     expect(result.slaClaimed).toBe(false)
-    expect(result.claimed).toBe(0)
+    expect(result.claimed).toBeGreaterThan(0)
+    expect(result.claimed).toBeLessThanOrEqual(result.discoveryBudget.workBudget)
     expect(fx.invariant_worker_state[0].heldCursor).toBe('L007')
+    expect(fx.orders.filter(o => o.disputeHold === false).length).toBe(result.claimed)
   })
 
   test('D3: due 已满时 retry 仍分到配额', async () => {

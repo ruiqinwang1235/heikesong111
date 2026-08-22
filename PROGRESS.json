@@ -4,12 +4,14 @@
   "title": "关键一致性事务化 / 投诉冻结不变量 worker",
   "role": "implementer",
   "state": "in_progress",
-  "updatedAt": "2026-08-22T18:44:16.000Z",
+  "updatedAt": "2026-08-22T18:52:06.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "791af41",
-  "current": { "id": "C2", "summary": "clocked +60s x6 harness 已测，待独立 accept；不标 passed" },
-  "next": "独立审查复核 R1/R2/R3；生产 P95 仍为 U3",
-  "blockers": [],
+  "head": "7404270",
+  "current": { "id": "C2b", "summary": "5 分钟生产 P95 仍 blocked；C2a 超容量不再停 claim" },
+  "next": "独立审查 C2a；C2b/U3 待预发布",
+  "blockers": [
+    { "id": "C2b", "text": "5 分钟发现/修复 SLA 无预发布 P95", "since": "2026-08-22T18:52:06.000Z" }
+  ],
   "acceptance": [
     {
       "id": "D1",
@@ -48,8 +50,8 @@
       "kind": "deliverable",
       "text": "投诉事务同时写入带确定性 ID 的不变量检查事件，并配置使用复合索引、稳定游标、租约和有界批次的分钟级补偿 worker；记录 lastCheckedAt、异常证据和处置结果，不能依赖现有每小时 cron 才发现孤立状态",
       "status": "done",
-      "evidence": "minute worker; cursor advances on timeout; config.json timeout=60; test/invariant.test.js C2 harness",
-      "note": "离线 clocked；生产 P95 见 U3"
+      "evidence": "failClosed alarms but claims continue; over-capacity leftover opens go manual_triage",
+      "note": "离线"
     },
     {
       "id": "D6",
@@ -68,12 +70,20 @@
       "note": "基线"
     },
     {
-      "id": "C2",
+      "id": "C2a",
       "kind": "check",
-      "text": "任一未结订单投诉都对应 disputeHold=true；故意构造的孤立冻结标志或孤立投诉在 5 分钟内被不变量任务发现，并按可证明规则修复或转人工",
+      "text": "任一未结订单投诉都对应 disputeHold=true；孤立 hold/投诉可被 worker 发现并修复或转人工",
       "status": "done",
-      "evidence": "test/invariant.test.js C2 clocked +60s x6: 220 backlog + tick2 insert/timeout, all repaired by +300s; alignOrderHold tx+conflict recover",
-      "note": "离线 clocked 证明，不是生产 P95。不把 C2 标 blocked。U3 仍 unverified。待独立 accept，不声称 passed"
+      "evidence": "12 open/no-hold overCapacity: claimed>0 and each row SET or manual_triage; CLEAR-then-complain main race; no production global hook",
+      "note": "超容量只告警不停 claim，避免 >500 legacy 死锁"
+    },
+    {
+      "id": "C2b",
+      "kind": "check",
+      "text": "故意构造的孤立冻结标志或孤立投诉在 5 分钟内被不变量任务发现并修复或转人工",
+      "status": "blocked",
+      "evidence": "",
+      "note": "生产/预发布 P95 未证。见 U3。不把 C2b 当通过"
     },
     {
       "id": "C3",
@@ -86,21 +96,20 @@
   ],
   "unverified": [
     { "id": "U1", "text": "真实 wx-server-sdk 多 orderBy/复合索引", "reason": "未连真库" },
-    { "id": "U2", "text": "invariantWorker timer/ACL", "reason": "config.json 已声明 timeout=60 与 clientCallable=false，真云未验" },
-    { "id": "U3", "text": "5 分钟发现/修复 SLA 预发布 P95", "reason": "仅离线 clocked harness，无预发布样本" },
+    { "id": "U2", "text": "invariantWorker timer/ACL", "reason": "config 已声明 timeout=60，真云未验" },
+    { "id": "U3", "text": "5 分钟发现/修复 SLA 预发布 P95", "reason": "C2b blocked" },
     { "id": "U4", "text": "真实 AppID / 云环境 / 真机", "reason": "preflight 占位失败" }
   ],
   "tests": {
     "command": "eslint . && sync-shared --check && jest --runInBand && preflight --check",
     "passed": 799,
     "failed": 0,
-    "ranAt": "2026-08-22T18:44:16.000Z",
+    "ranAt": "2026-08-22T18:52:06.000Z",
     "suites": 44,
     "preflight": "27 passed, 2 failed (placeholder AppID/values)"
   },
   "filesChanged": [
     "cloudfunctions/_shared/invariant.js",
-    "cloudfunctions/invariantWorker/config.json",
     "test/invariant.test.js"
   ]
 }
