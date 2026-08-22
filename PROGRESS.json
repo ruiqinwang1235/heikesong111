@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T17:51:45.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "785ff84",
+  "head": "cc35899",
   "current": { "id": "D5", "summary": "审查回修已落地，等待复审，不声称 passed/merge" },
   "next": "审查会话复核 catch 重读、leaseUntil 谓词、_id 游标与 after-apply 测试",
   "blockers": [],

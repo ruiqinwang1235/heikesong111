@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（审查 REWORK 回修已提交，不声称 passed/merge）
+- state: `in_progress`（审查 REWORK 回修已提交 cc35899，不声称 passed/merge）
 - current: D5 回修落地，等待复审
 - next: 审查复核 catch 重读、leaseUntil 谓词、_id 游标与 after-apply
 - blockers: none
