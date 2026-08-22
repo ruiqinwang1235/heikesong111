@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:44:16.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "6cbd906",
+  "head": "791af41",
   "current": { "id": "C2", "summary": "clocked +60s x6 harness 已测，待独立 accept；不标 passed" },
   "next": "独立审查复核 R1/R2/R3；生产 P95 仍为 U3",
   "blockers": [],

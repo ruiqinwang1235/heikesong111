@@ -1,6 +1,6 @@
 # T0-04 STATUS
 
-- state: `in_progress`（C2 有离线 clocked harness，待独立 accept，不声称 passed/merge）
+- state: `in_progress`（C2 有离线 clocked harness，待独立 accept 791af41，不声称 passed/merge）
 - current: R1 clocked 6-tick / R2 超时游标前进 / R3 事务冲突恢复
 - next: 独立审查复核
 - blockers: none
