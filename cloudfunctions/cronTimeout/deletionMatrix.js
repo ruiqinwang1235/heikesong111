@@ -312,8 +312,8 @@ const DELETION_MATRIX = [
     disposition: DISPOSITION.UNLINK_SUBJECT,
     legalHold: false,
     retention: 'technical_moderation_trace',
-    handledViaHost: 'order/listing jobs are keyed by host record id and are not equal to OPENID; only master_avatar/master_qualification targetId may equal the subject',
-    notes: '无 OPENID 字段。master 目标的 targetId 可能等于 OPENID。fileID 云路径可能含 openid。删除阶段只改伪名并置空 fileID,不删文件、不跑 apply/aggregate/outbox,避免与 T0-05 cleanup 双删。'
+    handledViaHost: 'order/listing jobs are keyed by host record id and are not equal to OPENID; only master_avatar/master_qualification targetId may equal the subject. Host-linked fileID residual uses HOST_LINKED_SCAN_PLAN, not a full-table scan.',
+    notes: '无 OPENID 字段。master 目标的 targetId 可能等于 OPENID。order/listing fileID 云路径可能含 /orders/<OPENID>/ 或 /listings/<OPENID>/。删除阶段按宿主记录解绑:置空非 cleanupPending 的 fileID,主体型 targetId 改为伪名;cleanupPending fileID 归 T0-05,本阶段不删文件、不跑 apply/aggregate/outbox。'
   },
   {
     collection: 'moderation_callback_inbox',
@@ -464,6 +464,37 @@ const SCAN_PLAN = [
   { key: 'deletion_requests.execution.operator', collection: 'deletion_requests', field: 'execution.operator', action: 'scrub_ticket_actor' }
 ]
 
+// 宿主关联扫描:moderation_jobs.targetId 是订单/商品/师傅文档 ID,不等于被删 OPENID。
+// 查询契约(有界、走索引,禁止全表扫 moderation_jobs):
+//   1. 按宿主集合的属主字段等值分页(orders.userOpenid/masterOpenid、
+//      listings.sellerOpenid、masters._id/openid),每页 100 条;
+//   2. 合并工单 processedTargets 中已处理的宿主 _id(商品硬删后只能靠这份名单);
+//   3. 再按 moderation_jobs.targetId == hostId 等值分页,每页 50 条。
+// cleanupPending=true 的 fileID 归 T0-05 媒体清理,残留核验不计为删除阶段失败。
+const HOST_LINKED_SCAN_PLAN = [
+  {
+    key: 'moderation_jobs.host_linked',
+    collection: 'moderation_jobs',
+    field: 'targetId',
+    action: 'unlink_moderation_job',
+    residualField: 'fileID',
+    queryContract: 'page-hosts-by-owner-then-jobs-by-targetId',
+    hostPageSize: 100,
+    jobPageSize: 50,
+    viaHosts: [
+      { collection: 'orders', ownerField: 'userOpenid', hostIdField: '_id' },
+      { collection: 'orders', ownerField: 'masterOpenid', hostIdField: '_id' },
+      { collection: 'listings', ownerField: 'sellerOpenid', hostIdField: '_id' },
+      { collection: 'masters', ownerField: '_id', hostIdField: '_id' },
+      { collection: 'masters', ownerField: 'openid', hostIdField: '_id' }
+    ]
+  }
+]
+
+function hostLinkedScanPlan() {
+  return HOST_LINKED_SCAN_PLAN.slice()
+}
+
 function matrixCollections() {
   return [...new Set(DELETION_MATRIX.map(row => row.collection))]
 }
@@ -517,8 +548,10 @@ module.exports = {
   ORDER_USER_CLEAR_FIELDS,
   DELETION_MATRIX,
   SCAN_PLAN,
+  HOST_LINKED_SCAN_PLAN,
   matrixCollections,
   findMatrixRows,
   residualScanPlan,
+  hostLinkedScanPlan,
   declaredIdentityFields
 }

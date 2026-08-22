@@ -3,15 +3,16 @@
   "taskId": "T0-06",
   "title": "删除流程全量与去标识化",
   "role": "implementer",
+  "model": "xai-oauth/grok-4.6",
   "state": "passed",
-  "updatedAt": "2026-08-22T16:10:00.000Z",
+  "updatedAt": "2026-08-22T17:28:29.000Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "9397de9",
+  "head": "3cfd26b",
   "current": {
-    "id": "C5",
-    "summary": "cron/media boundary, residual matrix, and audit-ledger mutation guards audited"
+    "id": "C2",
+    "summary": "host-linked residual proven via arrayContaining; direct identity residuals kept"
   },
-  "next": "review follow-up boundary commits; production ACL/storage immutability remains unverified",
+  "next": "review session (qiji/claude-opus-5); production ACL/key hosting remain unverified",
   "blockers": [],
   "acceptance": [
     {
@@ -35,8 +36,8 @@
       "kind": "deliverable",
       "text": "T0-06B 全集合删除：随机工单 ID、稳定游标、小批量、租约、残留核验",
       "status": "done",
-      "evidence": "cloudfunctions/_shared/deletionWorker.js; residualScanPlan()",
-      "note": "residualScanPlan generated from every matrix scanIdentityFields entry; non-scannable rows document handledViaHost"
+      "evidence": "cloudfunctions/_shared/deletionWorker.js residualHostLinkedJobs; HOST_LINKED_SCAN_PLAN queryContract=page-hosts-by-owner-then-jobs-by-targetId",
+      "note": "no full-table scan of moderation_jobs"
     },
     {
       "id": "D4",
@@ -91,8 +92,8 @@
       "kind": "check",
       "text": "executed 后无法用原 OPENID/联系方式检索非例外字段",
       "status": "done",
-      "evidence": "deletionWorker.residualScan + deletionMatrix.residualScanPlan; matrix-to-plan regression test",
-      "note": "exceptions documented as handledViaHost"
+      "evidence": "test/deletionWorker.test.js 残留核验能扫到宿主订单/商品/师傅任务上含主体的 fileID; 45/759 after review rework",
+      "note": "pre-execution fixture still reports direct identity residuals; host-linked asserted via arrayContaining"
     },
     {
       "id": "C3",
@@ -147,10 +148,10 @@
     }
   ],
   "tests": {
-    "command": "TMPDIR=/tmp npx eslint . ; TMPDIR=/tmp node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand",
-    "passed": 756,
+    "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache",
+    "passed": 759,
     "failed": 0,
-    "ranAt": "2026-08-22T16:00:00.000Z",
+    "ranAt": "2026-08-22T17:28:29.000Z",
     "suites": 45,
     "eslint": 0,
     "syncShared": "ok"
@@ -158,11 +159,11 @@
   "filesChanged": [
     "cloudfunctions/_shared/deletionMatrix.js",
     "cloudfunctions/_shared/deletionWorker.js",
-    "cloudfunctions/cronTimeout/index.js",
-    "docs/DELETION_MATRIX.md",
-    "test/auditLedger.test.js",
-    "test/deletionWorker.test.js",
+    "cloudfunctions/cronTimeout/deletionMatrix.js",
     "cloudfunctions/cronTimeout/deletionWorker.js",
+    "cloudfunctions/requestDeletion/deletionMatrix.js",
+    "docs/DELETION_MATRIX.md",
+    "test/deletionWorker.test.js",
     "STATUS.md",
     "PROGRESS.json"
   ]

@@ -3,6 +3,8 @@
 // 管理员主体必须先从 config.adminOpenids 撤权/交接。
 // 本阶段只处理 deletion_requests 工单;不得把 moderation_jobs / outbox_events
 // / callback inbox 当任务队列出队,也不得删除 T0-05 cleanupPending 已认领的文件。
+// 宿主关联的 moderation_jobs(targetId=订单/商品/师傅文档 ID)按 HOST_LINKED_SCAN_PLAN
+// 有界查询解绑,禁止全表扫描。
 
 const {
   DELETION_STATUS,
@@ -12,6 +14,7 @@ const {
   LEDGER_REASON,
   ORDER_USER_CLEAR_FIELDS,
   SCAN_PLAN,
+  HOST_LINKED_SCAN_PLAN,
   residualScanPlan
 } = require('./deletionMatrix')
 const { appendLedger } = require('./auditLedger')
@@ -74,20 +77,143 @@ function setPathData(field, value) {
   return data
 }
 
-async function loadReservedCleanupFiles(db) {
-  // T0-05 cleanupPending 文件归媒体清理阶段,删除阶段不得再删同一 fileID。
-  // 必须分页扫完,不能用固定前 100 条让后续记录与删除阶段重叠。
-  const reserved = new Set()
+function t05OwnsCleanup(row) {
+  return !!(row && row.cleanupPending === true)
+}
+
+function fileIdBearsSubject(fileID, subjectOpenid) {
+  return !!(fileID && subjectOpenid && String(fileID).indexOf(String(subjectOpenid)) >= 0)
+}
+
+function rememberHost(processedTargets, kind, id) {
+  if (!processedTargets[kind]) processedTargets[kind] = []
+  if (id && processedTargets[kind].indexOf(id) < 0) processedTargets[kind].push(id)
+}
+
+function pushUnique(list, id) {
+  if (id && list.indexOf(id) < 0) list.push(id)
+}
+
+async function pageCleanupPendingFileIds(db, collection, reserved) {
   let afterId = null
   for (;;) {
-    let query = db.collection('media_checks').where({ cleanupPending: true }).orderBy('_id', 'asc').limit(100)
-    if (afterId) query = db.collection('media_checks').where({ cleanupPending: true, _id: db.command.gt(afterId) }).orderBy('_id', 'asc').limit(100)
-    const rows = (await query.get()).data || []
+    const filter = { cleanupPending: true }
+    if (afterId) filter._id = db.command.gt(afterId)
+    const rows = (await db.collection(collection).where(filter).orderBy('_id', 'asc').limit(100).get()).data || []
     rows.forEach(row => { if (row.fileID) reserved.add(row.fileID) })
     if (rows.length < 100) break
     afterId = rows[rows.length - 1]._id
   }
+}
+
+async function loadReservedCleanupFiles(db) {
+  // T0-05 cleanupPending 文件归媒体清理阶段,删除阶段不得再删同一 fileID。
+  // media_checks 与 moderation_jobs 都必须分页扫完,不能用固定前 100 条漏约。
+  const reserved = new Set()
+  await pageCleanupPendingFileIds(db, 'media_checks', reserved)
+  await pageCleanupPendingFileIds(db, 'moderation_jobs', reserved)
   return reserved
+}
+
+async function collectHostIdsByOwner(db, ownerValue, viaHosts, pageSize) {
+  const ids = []
+  for (const via of viaHosts || []) {
+    let afterId = null
+    for (;;) {
+      const page = await pageBy(db, via.collection, via.ownerField, ownerValue, afterId, pageSize)
+      page.rows.forEach(row => pushUnique(ids, row[via.hostIdField] || row._id))
+      if (!page.next) break
+      afterId = page.next
+    }
+  }
+  return ids
+}
+
+async function collectSubjectHostIds(db, target, options) {
+  const plan = HOST_LINKED_SCAN_PLAN[0]
+  const pageSize = (plan && plan.hostPageSize) || 100
+  const ids = []
+  const pt = (options && options.processedTargets) || {}
+  ;['orders', 'listings', 'masters'].forEach(kind => {
+    (pt[kind] || []).forEach(id => pushUnique(ids, id))
+  })
+  ;(await collectHostIdsByOwner(db, target, plan.viaHosts, pageSize)).forEach(id => pushUnique(ids, id))
+  if (options && options.subjectId) {
+    (await collectHostIdsByOwner(db, options.subjectId, plan.viaHosts, pageSize)).forEach(id => pushUnique(ids, id))
+  }
+  pushUnique(ids, target)
+  return ids
+}
+
+async function unlinkOneModerationJob(db, row, subjectId, subjectOpenid, summary) {
+  if (!row || !row._id) return false
+  const data = { deletionUnlinkedAt: db.serverDate() }
+  let changed = false
+  if (row.targetId && String(row.targetId) === String(subjectOpenid)) {
+    data.targetId = subjectId
+    changed = true
+  }
+  // T0-05 认领的 cleanupPending 文件必须留下 fileID,否则清理阶段无法 deleteFile。
+  if (!t05OwnsCleanup(row) && row.fileID) {
+    data.fileID = ''
+    changed = true
+  }
+  if (!changed && row.deletionUnlinkedAt) return false
+  await db.collection('moderation_jobs').doc(row._id).update({ data })
+  if (summary) summary.moderationJobsUnlinked++
+  return true
+}
+
+async function unlinkModerationJobsForHost(db, hostId, subjectId, subjectOpenid, summary) {
+  if (!hostId) return 0
+  const plan = HOST_LINKED_SCAN_PLAN[0]
+  const jobPage = (plan && plan.jobPageSize) || 50
+  let afterId = null
+  let handled = 0
+  for (;;) {
+    const filter = { targetId: hostId }
+    if (afterId) filter._id = db.command.gt(afterId)
+    const rows = (await db.collection('moderation_jobs').where(filter).orderBy('_id', 'asc').limit(jobPage).get()).data || []
+    for (const row of rows) {
+      if (await unlinkOneModerationJob(db, row, subjectId, subjectOpenid, summary)) handled++
+    }
+    if (rows.length < jobPage) break
+    afterId = rows[rows.length - 1]._id
+  }
+  return handled
+}
+
+async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId) {
+  const hostIds = await collectSubjectHostIds(db, target, {
+    subjectId,
+    processedTargets: ticket.processedTargets
+  })
+  for (const hostId of hostIds) {
+    await unlinkModerationJobsForHost(db, hostId, subjectId, target, ticket.summary)
+  }
+}
+
+async function residualHostLinkedJobs(db, target, options) {
+  const hostIds = await collectSubjectHostIds(db, target, options)
+  const plan = HOST_LINKED_SCAN_PLAN[0]
+  const jobPage = (plan && plan.jobPageSize) || 50
+  let count = 0
+  for (const hostId of hostIds) {
+    let afterId = null
+    for (;;) {
+      const filter = { targetId: hostId }
+      if (afterId) filter._id = db.command.gt(afterId)
+      const rows = (await db.collection('moderation_jobs').where(filter).orderBy('_id', 'asc').limit(jobPage).get()).data || []
+      rows.forEach(row => {
+        if (t05OwnsCleanup(row)) return
+        if (fileIdBearsSubject(row.fileID, target)) count++
+      })
+      if (rows.length < jobPage) break
+      afterId = rows[rows.length - 1]._id
+    }
+  }
+  if (!count) return []
+  return [{ collection: 'moderation_jobs', field: 'fileID', via: 'host_linked', count }]
 }
 
 async function tryDeleteFiles(deleteFilesStrict, files, failedFiles, tag, seen, reserved) {
@@ -213,17 +339,19 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       summary.uploadLogsRemoved++
       if (row.fileIDs && row.fileIDs.length && row.status === 'pending') summary.filesDeleted += row.fileIDs.length
     } else if (step.action === 'delete_listings') {
+      await unlinkModerationJobsForHost(db, row._id, subjectId, target, summary)
       if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'listing photos', deletedFiles, reservedFiles))) continue
       await db.collection('listings').doc(row._id).remove()
       // cleanupPending 记录属于 T0-05 媒体清理阶段,保留到阶段 4 再删文件并清标记。
       await db.collection('media_checks').where({ targetId: row._id, cleanupPending: db.command.neq(true) }).remove()
       summary.listingsRemoved++
       if (row.photos) summary.filesDeleted += (row.photos || []).filter(Boolean).length
-      processedTargets.listings.push(row._id)
+      rememberHost(processedTargets, 'listings', row._id)
     } else if (step.action === 'delete_docs') {
       await db.collection(step.collection).doc(row._id).remove()
       if (step.collection === 'contact_logs') summary.contactLogsRemoved++
     } else if (step.action === 'anonymize_order_user') {
+      await unlinkModerationJobsForHost(db, row._id, subjectId, target, summary)
       if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'order photos', deletedFiles, reservedFiles))) continue
       const data = Object.assign({
         userOpenid: subjectId,
@@ -233,12 +361,14 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       await db.collection('orders').doc(row._id).update({ data })
       summary.ordersAnonymized++
       if (row.photos) summary.filesDeleted += (row.photos || []).filter(Boolean).length
-      processedTargets.orders.push(row._id)
+      rememberHost(processedTargets, 'orders', row._id)
     } else if (step.action === 'anonymize_order_master') {
+      await unlinkModerationJobsForHost(db, row._id, subjectId, target, summary)
       await db.collection('orders').doc(row._id).update({
         data: { masterOpenid: subjectId, masterName: '', masterPhone: '' }
       })
       summary.masterOrdersAnonymized++
+      rememberHost(processedTargets, 'orders', row._id)
     } else if (step.action === 'unlink_subject') {
       await db.collection(step.collection).doc(row._id).update({ data: setPathData(step.field, subjectId) })
       summary.reviewsUnlinked++
@@ -257,17 +387,18 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       })
       summary.memberLogsRetained++
     } else if (step.action === 'unlink_moderation_job') {
-      // 只解绑主体与清空 fileID;绝不删除 job.fileID,也不改 status/outbox。
-      await db.collection('moderation_jobs').doc(row._id).update({
-        data: { targetId: subjectId, fileID: '', deletionUnlinkedAt: db.serverDate() }
-      })
-      summary.moderationJobsUnlinked++
+      // 只解绑主体与清空非 T0-05 认领的 fileID;绝不删除云文件,也不改 status/outbox。
+      await unlinkOneModerationJob(db, row, subjectId, target, summary)
     } else if (step.action === 'unlink_moderation_review') {
       await db.collection('moderation_reviews').doc(row._id).update({
         data: setPathData(step.field, subjectId)
       })
       summary.moderationReviewsUnlinked++
     } else if (step.action === 'delete_master') {
+      await unlinkModerationJobsForHost(db, row._id, subjectId, target, summary)
+      if (row.openid && String(row.openid) !== String(row._id)) {
+        await unlinkModerationJobsForHost(db, row.openid, subjectId, target, summary)
+      }
       const masterFiles = [].concat(row.qualPhotos || [], row.orphanQualPhotos || [], row.avatarPhoto ? [row.avatarPhoto] : [])
       await db.collection('media_checks').where({ targetId: row._id, status: 'pending' })
         .update({ data: { status: 'superseded' } })
@@ -275,7 +406,8 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       await db.collection('masters').doc(row._id).remove()
       summary.masterRemoved = true
       summary.filesDeleted += masterFiles.filter(Boolean).length
-      processedTargets.masters.push(row._id)
+      rememberHost(processedTargets, 'masters', row._id)
+      if (row.openid) rememberHost(processedTargets, 'masters', row.openid)
     } else if (step.action === 'delete_user') {
       try {
         await db.collection('users').doc(row._id).remove()
@@ -303,8 +435,10 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
   if (processedTargets.orders.length || processedTargets.masters.length) {
     const scrubTargets = processedTargets.orders.concat(processedTargets.masters)
     if (scrubTargets.length) {
-      const rmc = await db.collection('media_checks').where({ targetId: db.command.in(scrubTargets) })
-        .update({ data: { fileID: '' } })
+      const rmc = await db.collection('media_checks').where({
+        targetId: db.command.in(scrubTargets),
+        cleanupPending: db.command.neq(true)
+      }).update({ data: { fileID: '' } })
       summary.mediaChecksUnlinked = (rmc.stats && rmc.stats.updated) || summary.mediaChecksUnlinked
     }
   }
@@ -314,7 +448,7 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
   return handled
 }
 
-async function residualScan(db, target) {
+async function residualScan(db, target, options) {
   const residuals = []
   for (const check of residualScanPlan()) {
     const filter = {}
@@ -322,7 +456,8 @@ async function residualScan(db, target) {
     const total = (await db.collection(check.collection).where(filter).count()).total
     if (total > 0) residuals.push({ collection: check.collection, field: check.field, count: total })
   }
-  return residuals
+  const hostLinked = await residualHostLinkedJobs(db, target, options || {})
+  return residuals.concat(hostLinked)
 }
 
 async function claimTicket(db, ticket, now, leaseMs, owner) {
@@ -521,7 +656,12 @@ async function processTicket(deps, ticket, budgetState) {
     ticket.summary = Object.assign({}, ticket.summary, { userRemoved: true })
   }
 
-  const residuals = await residualScan(db, target)
+  await sweepHostLinkedModerationJobs(db, ticket, target, subjectId)
+
+  const residuals = await residualScan(db, target, {
+    subjectId,
+    processedTargets: ticket.processedTargets
+  })
   await writeLedger(db, {
     ticketId: ticket._id,
     action: LEDGER_ACTION.VERIFY,
@@ -566,6 +706,8 @@ async function processTicket(deps, ticket, budgetState) {
     leaseToken: '',
     leaseExpiresAt: new Date(0),
     openid: '',
+    processedTargets: ticket.processedTargets,
+    summary: ticket.summary,
     execution: Object.assign({
       executedAt: new Date(nowMs(now)),
       retained: [
@@ -630,5 +772,6 @@ module.exports = {
   processTicket,
   residualScan,
   findBlockers,
-  pageBy
+  pageBy,
+  collectSubjectHostIds
 }

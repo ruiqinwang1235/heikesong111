@@ -6,7 +6,9 @@ const { runDeletionPhase, residualScan } = require('../cloudfunctions/_shared/de
 const {
   DELETION_MATRIX,
   SCAN_PLAN,
+  HOST_LINKED_SCAN_PLAN,
   residualScanPlan,
+  hostLinkedScanPlan,
   declaredIdentityFields,
   MATRIX_VERSION
 } = require('../cloudfunctions/_shared/deletionMatrix')
@@ -131,6 +133,26 @@ describe('处置矩阵终审覆盖当前集合', () => {
       'audit_ledger.subjectId'
     ]))
   })
+
+  test('HOST_LINKED_SCAN_PLAN 覆盖订单/商品/师傅宿主且测试会执行该契约', () => {
+    const plan = hostLinkedScanPlan()
+    expect(plan).toEqual(HOST_LINKED_SCAN_PLAN)
+    expect(plan).toHaveLength(1)
+    expect(plan[0]).toMatchObject({
+      key: 'moderation_jobs.host_linked',
+      collection: 'moderation_jobs',
+      field: 'targetId',
+      residualField: 'fileID',
+      queryContract: 'page-hosts-by-owner-then-jobs-by-targetId'
+    })
+    expect(plan[0].viaHosts.map(item => item.collection + '.' + item.ownerField).sort()).toEqual([
+      'listings.sellerOpenid',
+      'masters._id',
+      'masters.openid',
+      'orders.masterOpenid',
+      'orders.userOpenid'
+    ].sort())
+  })
 })
 
 describe('超过 1000 条稳定游标续跑', () => {
@@ -168,7 +190,10 @@ describe('超过 1000 条稳定游标续跑', () => {
     expect(fx.reviews[0].userOpenid).toBe(prepared.subjectId)
     expect(fx.reviews[0].content).toBe('很好')
 
-    const left = await residualScan(db, TARGET)
+    const left = await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: fx.deletion_requests[0].processedTargets
+    })
     expect(left).toEqual([])
     expect(fx.orders.some(o => o.userOpenid === TARGET)).toBe(false)
     expect(fx.deletion_requests[0].openid || '').toBe('')
@@ -324,8 +349,167 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     expect(fx.outbox_events[0]).toMatchObject({ status: 'blocked_moderation', targetId: 'order-host-1' })
     expect(fx.moderation_callback_inbox[0].status).toBe('queued')
     expect(fx.moderation_worker_state[0]._id).toBe('default')
-    const left = await residualScan(db, TARGET)
+    const left = await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: fx.deletion_requests[0].processedTargets
+    })
     expect(left).toEqual([])
+  })
+
+  test('残留核验能扫到宿主订单/商品/师傅任务上含主体的 fileID,而不是只看 targetId===OPENID', async () => {
+    const fx = baseFx({
+      users: [],
+      deletion_requests: [],
+      orders: [{ _id: 'ord-self', userOpenid: TARGET, status: 'completed', photos: [] }],
+      listings: [{ _id: 'lst-self', sellerOpenid: TARGET, photos: [] }],
+      masters: [{ _id: 'master-doc-1', openid: TARGET }],
+      moderation_jobs: [{
+        _id: 'job-ord-self',
+        targetType: 'order',
+        targetId: 'ord-self',
+        fileID: 'cloud://env/orders/' + TARGET + '/req-1/a.jpg',
+        status: 'pass'
+      }, {
+        _id: 'job-lst-self',
+        targetType: 'listing',
+        targetId: 'lst-self',
+        fileID: 'cloud://env/listings/' + TARGET + '/req-2/b.jpg',
+        status: 'pass'
+      }, {
+        _id: 'job-mst-self',
+        targetType: 'master_qualification',
+        targetId: 'master-doc-1',
+        fileID: 'cloud://env/masters/' + TARGET + '/qual.jpg',
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const left = await residualScan(db, TARGET)
+    // 预执行夹具:直接身份残留必须仍在,不能为了绿测把 residualScan 收窄掉。
+    expect(left).toEqual(expect.arrayContaining([
+      expect.objectContaining({ collection: 'orders', field: 'userOpenid', count: 1 }),
+      expect.objectContaining({ collection: 'listings', field: 'sellerOpenid', count: 1 }),
+      expect.objectContaining({ collection: 'masters', field: 'openid', count: 1 }),
+      expect.objectContaining({
+        collection: 'moderation_jobs',
+        field: 'fileID',
+        via: 'host_linked',
+        count: 3
+      })
+    ]))
+    expect(left.filter(item => item.via === 'host_linked')).toEqual([
+      expect.objectContaining({
+        collection: 'moderation_jobs',
+        field: 'fileID',
+        via: 'host_linked',
+        count: 3
+      })
+    ])
+    expect(left.some(item => item.collection === 'moderation_jobs' && item.field === 'targetId')).toBe(false)
+  })
+
+  test('宿主订单/商品审核任务解绑 fileID,无关订单任务不动,T0-05 cleanup 不删文件', async () => {
+    const orderFile = 'cloud://env/orders/' + TARGET + '/req-1/ok.jpg'
+    const reservedJobFile = 'cloud://env/orders/' + TARGET + '/req-1/risky.jpg'
+    const listingFile = 'cloud://env/listings/' + TARGET + '/req-2/ok.jpg'
+    const unrelatedFile = 'cloud://env/orders/other-user/req-9/ok.jpg'
+    const fx = baseFx({
+      orders: [
+        {
+          _id: 'ord-self',
+          userOpenid: TARGET,
+          status: 'completed',
+          photos: [orderFile, reservedJobFile]
+        },
+        {
+          _id: 'ord-other',
+          userOpenid: 'other-user',
+          status: 'completed',
+          photos: [unrelatedFile]
+        }
+      ],
+      listings: [{
+        _id: 'lst-self',
+        sellerOpenid: TARGET,
+        photos: [listingFile]
+      }],
+      masters: [{
+        _id: 'master-doc-1',
+        openid: TARGET,
+        qualPhotos: [],
+        avatarPhoto: ''
+      }],
+      moderation_jobs: [{
+        _id: 'job-ord-self',
+        targetType: 'order',
+        targetId: 'ord-self',
+        fileID: orderFile,
+        status: 'pass'
+      }, {
+        _id: 'job-ord-risk',
+        targetType: 'order',
+        targetId: 'ord-self',
+        fileID: reservedJobFile,
+        status: 'risky',
+        cleanupPending: true
+      }, {
+        _id: 'job-lst-self',
+        targetType: 'listing',
+        targetId: 'lst-self',
+        fileID: listingFile,
+        status: 'pass'
+      }, {
+        _id: 'job-ord-other',
+        targetType: 'order',
+        targetId: 'ord-other',
+        fileID: unrelatedFile,
+        status: 'queued'
+      }, {
+        _id: 'job-master-host',
+        targetType: 'master_qualification',
+        targetId: 'master-doc-1',
+        fileID: 'cloud://env/masters/' + TARGET + '/qual.jpg',
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    const { deleted } = await runPhase(fx)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.find(row => row._id === 'job-ord-self')).toMatchObject({
+      targetId: 'ord-self',
+      fileID: ''
+    })
+    expect(fx.moderation_jobs.find(row => row._id === 'job-lst-self')).toMatchObject({
+      targetId: 'lst-self',
+      fileID: ''
+    })
+    expect(fx.moderation_jobs.find(row => row._id === 'job-ord-other')).toMatchObject({
+      targetId: 'ord-other',
+      fileID: unrelatedFile,
+      status: 'queued'
+    })
+    expect(fx.moderation_jobs.find(row => row._id === 'job-ord-risk')).toMatchObject({
+      targetId: 'ord-self',
+      fileID: reservedJobFile,
+      cleanupPending: true
+    })
+    expect(fx.moderation_jobs.find(row => row._id === 'job-master-host')).toMatchObject({
+      targetId: 'master-doc-1',
+      fileID: ''
+    })
+    expect(deleted).toContain(orderFile)
+    expect(deleted).toContain(listingFile)
+    expect(deleted).not.toContain(reservedJobFile)
+    expect(deleted).not.toContain(unrelatedFile)
+    expect(deleted).not.toContain('cloud://env/masters/' + TARGET + '/qual.jpg')
+    const left = await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: fx.deletion_requests[0].processedTargets
+    })
+    expect(left).toEqual([])
+    expect(fx.audit_ledger.every(row => !JSON.stringify(row).includes(TARGET))).toBe(true)
   })
 
   test('cleanupPending 文件留给 T0-05 清理阶段,删除阶段不重复 deleteFile', async () => {
