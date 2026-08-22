@@ -34,6 +34,8 @@ const RECHECK_MS = 5 * 60 * 1000
 const FRESH_WINDOW_MS = 5 * 60 * 1000
 const DISCOVERY_SLA_MS = FRESH_WINDOW_MS
 const SEED_PAGES_PER_RUN = 5
+const CLOUD_TIMEOUT_MS = 60 * 1000
+const RUN_DEADLINE_MS = 50 * 1000
 const DISCOVERY_BUDGET = Object.freeze({
   seedPagesPerRun: SEED_PAGES_PER_RUN,
   batchSize: BATCH_SIZE,
@@ -785,7 +787,8 @@ function runGuard(result) {
 
 function remainingBudget(result, workBudget) {
   if (!runGuard(result)) return 0
-  return Math.max(0, workBudget - (Number(result.claimed) || 0))
+  const used = (Number(result.claimed) || 0) + (Number(result.triagedUnclaimed) || 0)
+  return Math.max(0, workBudget - used)
 }
 
 async function persistProgress(db, result, nowMs, extras) {
@@ -911,43 +914,35 @@ async function persistLegacyHeldAlarm(db, result, nowMs) {
   }).catch(() => {})
 }
 
-async function triageOpenWithoutHold(db, result, nowMs, limit) {
-  const page = (await db.collection('complaints')
-    .where({ status: 'open' })
-    .orderBy('_id', 'asc')
-    .limit(limit)
-    .get()).data
-  for (const row of page) {
-    if (!row || !row.orderId) continue
-    const order = await getOptionalDoc(db.collection('orders'), row.orderId)
-    if (order && order.disputeHold === true) continue
-    const queued = await enqueueCheck(db, db, {
-      orderId: row.orderId,
-      complaintId: row._id,
-      reason: 'over_capacity_open',
-      dueAt: new Date(nowMs),
-      nowMs
-    })
-    if (!queued || !queued.checkId) continue
-    const check = await getOptionalDoc(db.collection('invariant_checks'), queued.checkId)
+async function markCheckManual(db, checkId, evidence) {
+  await db.collection('invariant_checks').doc(checkId).update({
+    data: {
+      status: CHECK_STATUS.MANUAL,
+      lastOutcome: OUTCOME.MANUAL,
+      lastCheckedAt: db.serverDate(),
+      lastError: evidence.rule || 'budget_unclaimed',
+      evidence,
+      leaseOwner: '',
+      updatedAt: db.serverDate()
+    }
+  })
+}
+
+async function triageUnclaimedSeeded(db, result, nowMs, workBudget) {
+  const ids = result.freshCheckIds || []
+  for (const checkId of ids) {
+    if (remainingBudget(result, workBudget) <= 0) break
+    const check = await getOptionalDoc(db.collection('invariant_checks'), checkId)
     if (!check || check.status !== CHECK_STATUS.QUEUED) continue
-    await db.collection('invariant_checks').doc(queued.checkId).update({
-      data: {
-        status: CHECK_STATUS.MANUAL,
-        lastOutcome: OUTCOME.MANUAL,
-        lastCheckedAt: db.serverDate(),
-        lastError: 'over_capacity_unclaimed',
-        evidence: {
-          rule: 'over_capacity_open',
-          orderId: row.orderId,
-          complaintId: row._id,
-          openBacklog: result.openBacklog
-        },
-        leaseOwner: '',
-        updatedAt: db.serverDate()
-      }
+    if (check.lastOutcome || check.lastCheckedAt || (Number(check.attempts) || 0) > 0) continue
+    await markCheckManual(db, checkId, {
+      rule: 'budget_unclaimed',
+      orderId: check.targetId,
+      openBacklog: result.openBacklog,
+      heldBacklog: result.heldBacklog
     })
     result.manualTriage++
+    result.triagedUnclaimed = (Number(result.triagedUnclaimed) || 0) + 1
   }
 }
 
@@ -985,6 +980,7 @@ async function runWorker(opts) {
     timeBudgetMs,
     startedAt: nowMs,
     opsUsed: 0,
+    triagedUnclaimed: 0,
     timedOut: false,
     slaClaimed: false,
     discoveryBudget: {
@@ -1057,8 +1053,8 @@ async function runWorker(opts) {
       await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result, workBudget)
       await claimAndProcessDue(db, owner, nowMs, workBudget, log, result)
     }
-    if (result.failClosed) {
-      await triageOpenWithoutHold(db, result, nowMs, Math.max(workBudget, 20))
+    if (runGuard(result)) {
+      await triageUnclaimedSeeded(db, result, nowMs, workBudget)
     }
     result.cursorFrozen = false
     result.openCursor = openCursor
@@ -1074,7 +1070,7 @@ async function runWorker(opts) {
 module.exports = {
   KIND, CHECK_STATUS, EVENT_KIND, OUTCOME,
   BATCH_SIZE, LEASE_MS, RECHECK_MS, FRESH_WINDOW_MS, DISCOVERY_SLA_MS, SEED_PAGES_PER_RUN,
-  DISCOVERY_BUDGET, MAX_ATTEMPTS, APPLIED_OUTCOMES,
+  CLOUD_TIMEOUT_MS, RUN_DEADLINE_MS, DISCOVERY_BUDGET, MAX_ATTEMPTS, APPLIED_OUTCOMES,
   FAR_FUTURE, TRIGGER, QUERY_CONTRACTS,
   makeCheckId, makeEventId, enqueueCheck, enqueueComplaintInvariant, writeEvent,
   expiredLeaseFilter, isAppliedSuccess, runWorker, decideHold, holdWrite, alignOrderHold

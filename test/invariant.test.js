@@ -644,14 +644,17 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(fx.invariant_worker_state[0].capacityAlarm).toBe(true)
     expect(fx.invariant_worker_state[0].failClosed).toBe(true)
     expect(result.claimed).toBeGreaterThan(0)
-    expect(result.claimed).toBeLessThanOrEqual(result.discoveryBudget.workBudget)
-    const unresolved = orders.filter(o => o.disputeHold !== true)
-    unresolved.forEach(o => {
-      const check = (fx.invariant_checks || []).find(c => c.targetId === o._id)
-      expect(check).toBeTruthy()
-      expect(check.status === 'manual_triage' || check.lastOutcome === 'set_hold').toBe(true)
+    const accounted = result.claimed + (result.triagedUnclaimed || 0)
+    expect(accounted).toBeGreaterThan(0)
+    expect(accounted).toBeLessThanOrEqual(result.discoveryBudget.workBudget)
+    const business = (fx.invariant_checks || []).filter(c => c.targetType === 'order')
+    business.forEach(c => {
+      const repaired = c.lastOutcome === 'set_hold' || c.status === 'settled'
+      const triaged = c.status === 'manual_triage'
+      const queued = c.status === 'queued'
+      expect(repaired || triaged || queued).toBe(true)
     })
-    expect(unresolved.length + orders.filter(o => o.disputeHold === true).length).toBe(12)
+    expect(orders.filter(o => o.disputeHold === true).length).toBe(result.repairedSet)
   })
 
   test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {
@@ -764,6 +767,37 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(result.claimed).toBeLessThanOrEqual(result.discoveryBudget.workBudget)
     expect(fx.invariant_worker_state[0].heldCursor).toBe('L007')
     expect(fx.orders.filter(o => o.disputeHold === false).length).toBe(result.claimed)
+  })
+
+  test('>maxBacklog 阈值:510 遗留 hold 本轮预算内修或逐条转人工,不 dead-lock', async () => {
+    const orders = []
+    for (let i = 0; i < 510; i++) {
+      orders.push({ _id: 'H' + String(i).padStart(4, '0'), status: 'accepted', disputeHold: true })
+    }
+    const fx = { orders, complaints: [] }
+    const { result } = await runShared(fx)
+    expect(result.discoveryBudget.maxBacklogForAlarm).toBe(500)
+    expect(result.heldBacklog).toBe(510)
+    expect(result.legacyHeldBacklog).toBe(510)
+    expect(result.overCapacity).toBe(true)
+    expect(result.failClosed).toBe(true)
+    expect(result.claimed).toBeGreaterThan(0)
+    const accounted = result.claimed + (result.triagedUnclaimed || 0)
+    expect(accounted).toBeLessThanOrEqual(result.discoveryBudget.workBudget)
+    expect(accounted).toBeGreaterThan(0)
+    expect(result.cursorFrozen).toBe(false)
+    expect(fx.invariant_worker_state[0].heldCursor).toBeTruthy()
+    const cleared = orders.filter(o => o.disputeHold === false)
+    expect(cleared.length).toBe(result.repairedClear)
+    const business = (fx.invariant_checks || []).filter(c => c.targetType === 'order')
+    business.forEach(c => {
+      const repaired = c.lastOutcome === 'clear_hold' || c.status === 'settled'
+      const triaged = c.status === 'manual_triage'
+      const queued = c.status === 'queued'
+      expect(repaired || triaged || queued).toBe(true)
+    })
+    expect(cleared.length + business.filter(c => c.status === 'manual_triage').length)
+      .toBeLessThanOrEqual(result.discoveryBudget.workBudget)
   })
 
   test('D3: due 已满时 retry 仍分到配额', async () => {

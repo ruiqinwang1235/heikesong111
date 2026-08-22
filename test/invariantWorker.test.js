@@ -60,6 +60,8 @@ describe('触发器与查询契约', () => {
       freshWindowMs: 5 * 60 * 1000
     })
     expect(invariant.FRESH_WINDOW_MS).toBe(5 * 60 * 1000)
+    expect(invariant.RUN_DEADLINE_MS).toBe(50 * 1000)
+    expect(invariant.CLOUD_TIMEOUT_MS).toBe(60 * 1000)
     expect(invariant.DISCOVERY_BUDGET.slaClaimed).toBe(false)
     expect(invariant.QUERY_CONTRACTS.dueChecks).toMatchObject({
       collection: 'invariant_checks', equality: { status: 'queued' }, range: 'nextCheckAt',
@@ -154,6 +156,7 @@ describe('覆盖全部订单状态的发现与修复', () => {
     expect(res.ok).toBe(true)
     expect(res.slaClaimed).toBe(false)
     expect(res.freshWindowMs).toBe(5 * 60 * 1000)
+    expect(res.result.timeBudgetMs).toBe(50 * 1000)
     expect(fx.orders[0].disputeHold).toBe(true)
     expect(fx.invariant_checks[0]).toMatchObject({
       lastOutcome: 'set_hold', status: 'queued'
