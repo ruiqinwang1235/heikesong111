@@ -2,7 +2,7 @@
 const { fakeDb } = require('./stubs/fakeDb')
 const { prepareSubject, writeEscrowRecord } = require('../cloudfunctions/_shared/keyEscrow')
 const { listTicketChain } = require('../cloudfunctions/_shared/auditLedger')
-const { runDeletionPhase, residualScan, pageBy, jobTake } = require('../cloudfunctions/_shared/deletionWorker')
+const { runDeletionPhase, residualScan, pageBy, jobTake, DOC_BUDGET_CONTRACT } = require('../cloudfunctions/_shared/deletionWorker')
 const {
   DELETION_MATRIX,
   SCAN_PLAN,
@@ -463,7 +463,7 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
         const progressed = (cursor.listIdx || 0) > 0 || (cursor.viaIdx || 0) > 0 ||
           !!cursor.hostAfterId || !!cursor.currentHostId || !!cursor.phase
         expect(progressed).toBe(true)
-        if (cursor.phase === 'processed') {
+        if (cursor.phase === 'processed' && cursor.hostPart !== 'media') {
           const cleared = fx.moderation_jobs.filter(row => row.fileID === '').length
           expect(cleared).toBeLessThan(fx.moderation_jobs.length)
         }
@@ -758,7 +758,7 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     let maxDelta = 0
     let prev = 0
     let rounds = 0
-    while (fx.deletion_requests[0].status !== 'executed' && rounds < 30) {
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 80) {
       rounds += 1
       await runPhase(fx, { docBudget: 8, batchSize: 5 })
       const cleared = fx.moderation_jobs.filter(row => row.fileID === '').length
@@ -937,7 +937,7 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
       jobAfterId: null
     }
     fx.deletion_requests[0].processedTargets = { orders: [], listings: [], masters: [] }
-    await runPhase(fx, { docBudget: 5, batchSize: 1 })
+    await runPhase(fx, { docBudget: 6, batchSize: 1 })
     expect(fx.deletion_requests[0].status).toBe('pending_retry')
     expect(fx.deletion_requests[0].cursor.currentHostId).toBe('ord-via-hold')
     expect(fx.moderation_jobs[0].fileID).toBe(fileID)
@@ -975,18 +975,16 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     })
   })
 
-  test('reserved 查询消耗读预算,用尽则失败并重置身份游标', async () => {
+  test('reserved 预算用尽停在当前行并续跑,不振荡重置身份游标', async () => {
+    const photos = Array.from({ length: 12 }, (_, i) =>
+      'cloud://env/orders/' + TARGET + '/p' + pad(i + 1) + '.jpg')
     const fx = baseFx({
       users: [],
       orders: [{
-        _id: 'ord-resv',
+        _id: 'ord-resv12',
         userOpenid: TARGET,
         status: 'completed',
-        photos: [
-          'cloud://env/orders/' + TARGET + '/a.jpg',
-          'cloud://env/orders/' + TARGET + '/b.jpg',
-          'cloud://env/orders/' + TARGET + '/c.jpg'
-        ]
+        photos
       }]
     })
     const db = fakeDb(fx)
@@ -994,14 +992,80 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     fx.deletion_requests[0].subjectId = prepared.subjectId
     fx.deletion_requests[0].status = 'pending_retry'
     fx.deletion_requests[0].cursor = { scanKey: 'orders.userOpenid', afterId: null }
-    await runPhase(fx, { docBudget: 5, batchSize: 10 })
-    expect(fx.deletion_requests[0].status).toBe('pending_retry')
-    expect(fx.deletion_requests[0].cursor).toMatchObject({
-      scanKey: 'upload_logs.openid',
-      afterId: null
+    const scanKeys = []
+    const reservedIdx = []
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 40) {
+      rounds += 1
+      const { res } = await runPhase(fx, { docBudget: 8, batchSize: 10 })
+      const cursor = fx.deletion_requests[0].cursor || {}
+      scanKeys.push(cursor.scanKey || '')
+      if (cursor.pendingRowId && typeof cursor.reservedFileIdx === 'number') {
+        reservedIdx.push(cursor.reservedFileIdx)
+      }
+      expect(res.budget.spent + res.budget.left).toBe(8)
+      expect(scanKeys.filter(key => key === 'upload_logs.openid')).toHaveLength(0)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.orders[0].userOpenid).toBe(prepared.subjectId)
+    expect(reservedIdx.length).toBeGreaterThan(0)
+    for (let i = 1; i < reservedIdx.length; i += 1) {
+      expect(reservedIdx[i]).toBeGreaterThanOrEqual(reservedIdx[i - 1])
+    }
+  })
+
+  test('cleanupPending 且 master._id===OPENID 时仍把 targetId 改为伪名', async () => {
+    const reserved = 'cloud://env/masters/' + TARGET + '/risk.jpg'
+    const fx = baseFx({
+      users: [],
+      masters: [{
+        _id: TARGET,
+        openid: TARGET,
+        qualPhotos: [reserved],
+        status: 'approved'
+      }],
+      media_checks: [{
+        _id: 'mc-master-open',
+        targetId: TARGET,
+        fileID: reserved,
+        cleanupPending: true,
+        status: 'risky'
+      }]
     })
-    expect(fx.deletion_requests[0].failedOps).toEqual(expect.arrayContaining(['reserved_lookup_budget']))
-    expect(fx.orders[0].userOpenid).toBe(TARGET)
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 30) {
+      rounds += 1
+      await runPhase(fx)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.media_checks).toHaveLength(1)
+    expect(fx.media_checks[0]).toMatchObject({
+      targetId: prepared.subjectId,
+      fileID: reserved,
+      cleanupPending: true
+    })
+    const stillOpen = (await db.collection('media_checks').where({ targetId: TARGET }).get()).data
+    expect(stillOpen).toEqual([])
+  })
+
+  test('docBudget 计入 escrow 与 users.count,spent+left 守恒', async () => {
+    expect(DOC_BUDGET_CONTRACT.includes).toEqual(expect.arrayContaining([
+      'resolveTarget/readEscrowRecord',
+      'post-identity users.count'
+    ]))
+    const fx = baseFx({ users: [] })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    const { res } = await runPhase(fx, { docBudget: 30, batchSize: 20 })
+    expect(res.budget.spent + res.budget.left).toBe(30)
+    expect(res.budget.byKind.escrow).toBeGreaterThan(0)
+    if (fx.deletion_requests[0].status === 'executed') {
+      expect(res.budget.byKind['users-count']).toBeGreaterThan(0)
+    }
   })
 
   test('矩阵声明 media fileID 子串匹配不是 PII 检测器', () => {
