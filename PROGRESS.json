@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-22T18:52:06.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "7404270",
+  "head": "08cf700",
   "current": { "id": "C2b", "summary": "5 分钟生产 P95 仍 blocked；C2a 超容量不再停 claim" },
   "next": "独立审查 C2a；C2b/U3 待预发布",
   "blockers": [
