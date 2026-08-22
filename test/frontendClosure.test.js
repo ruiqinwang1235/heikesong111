@@ -6,6 +6,7 @@ const {
 } = require('../miniprogram/utils/util')
 
 const ROOT = path.join(__dirname, '..')
+const FUTURE_DATE = formatDate(addDays(new Date(), 1))
 
 function deferred() {
   let resolve
@@ -286,7 +287,7 @@ describe('提交页隐藏期间状态收敛与商品上传复用', () => {
     page.data.form = {
       category: 'repair', desc: '空调不制冷需要上门检查', address: '某小区', addressDetail: '',
       location: { latitude: 23, longitude: 113 }, cityName: '广州市',
-      date: '2026-08-21', slot: '上午 (8-12点)', slotKey: 'morning',
+      date: FUTURE_DATE, slot: '上午 (8-12点)', slotKey: 'morning',
       phone: '13800138000', contactName: ''
     }
     const submitting = page.submit()
@@ -436,7 +437,7 @@ describe('提交页隐藏期间状态收敛与商品上传复用', () => {
     page.onLoad()
     page.data.form = {
       category: 'repair', desc: '空调不制冷需要上门检查', address: '某小区', addressDetail: '',
-      location: { latitude: 23, longitude: 113 }, cityName: '广州市', date: '2026-08-21',
+      location: { latitude: 23, longitude: 113 }, cityName: '广州市', date: FUTURE_DATE,
       slot: '上午 (8-12点)', slotKey: 'morning', phone: '13800138000', contactName: ''
     }
     page.data.photos = ['a.jpg', 'b.jpg', 'c.jpg']
@@ -475,7 +476,7 @@ describe('提交页隐藏期间状态收敛与商品上传复用', () => {
     page.onLoad()
     page.data.form = {
       category: 'repair', desc: '空调不制冷需要上门检查', address: '某小区', addressDetail: '',
-      location: { latitude: 23, longitude: 113 }, cityName: '广州市', date: '2026-08-21',
+      location: { latitude: 23, longitude: 113 }, cityName: '广州市', date: FUTURE_DATE,
       slot: '上午 (8-12点)', slotKey: 'morning', phone: '13800138000', contactName: ''
     }
     page.data.photos = ['a.jpg', 'b.jpg', 'c.jpg']
