@@ -5,14 +5,14 @@
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
   "state": "in_progress",
-  "updatedAt": "2026-08-22T18:12:03.000Z",
+  "updatedAt": "2026-08-22T18:18:23.000Z",
   "branch": "codex/t006-deletion-privacy",
   "head": "8deac2a",
   "current": {
     "id": "C5",
-    "summary": "H1-H3/M1-M3/M5 blockers repaired; offline gates green"
+    "summary": "pageBy fail-closed; via/reserved/identity residual budgeted"
   },
-  "next": "review session; do not claim passed while platform/PII/cloud remain unverified",
+  "next": "review session; do not claim passed (PII detector/cloud storage/ACL unverified)",
   "blockers": [],
   "acceptance": [
     {
@@ -116,8 +116,8 @@
       "kind": "check",
       "text": "重复点击、双 worker、批次中断、文件部分失败最终收敛",
       "status": "done",
-      "evidence": "test/deletionWorker.test.js file-fail reset cursor; pageBy(_id) cross-tenant; 1005 media_checks; jobTake; removedBy",
-      "note": "offline only. H1 resets identity cursor after file/residual failure. media residual excludes cleanupPending."
+      "evidence": "test/deletionWorker.test.js pageBy permission throw; via budget=0 holds jobs; reserved budget; media targetId",
+      "note": "offline only. not passed: PII detector/cloud storage/ACL unverified"
     }
   ],
   "unverified": [
@@ -155,13 +155,18 @@
       "id": "U7",
       "text": "standalone residualScan(db,target) without budgetState still streams all hosts",
       "reason": "test/offline API; processTicket uses residualHostLinkedWalk + docBudget"
+    },
+    {
+      "id": "U8",
+      "text": "fileID path substring is not a PII detector; cloud storage delete and ACL unverified",
+      "reason": "residual only matches targetId equality or openid substring in fileID; no detector, no real cloud"
     }
   ],
   "tests": {
     "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache ; node scripts/preflight.js --check",
-    "passed": 770,
+    "passed": 775,
     "failed": 0,
-    "ranAt": "2026-08-22T18:12:03.000Z",
+    "ranAt": "2026-08-22T18:18:23.000Z",
     "suites": 45,
     "eslint": 0,
     "syncShared": "ok",

@@ -55,12 +55,25 @@ function jobTake(options, plan, budgetState) {
   return Math.max(1, Math.min(batch, jobPage, left))
 }
 
+function isDocumentNotFound(err) {
+  if (!err) return false
+  const msg = String(err.message || err.errMsg || '').toLowerCase()
+  return msg.indexOf('not found') >= 0 ||
+    msg.indexOf('not exist') >= 0 ||
+    msg.indexOf('does not exist') >= 0
+}
+
 async function pageBy(db, collection, field, value, afterId, limit) {
   // ownerField=_id 是主键点查。不能先写等值再被 _id>afterId 覆盖,否则会扫到跨租户文档。
   if (field === '_id') {
     if (afterId) return { rows: [], next: null }
-    const doc = (await db.collection(collection).doc(String(value)).get().catch(() => ({ data: null }))).data
-    return { rows: doc ? [doc] : [], next: null }
+    try {
+      const doc = (await db.collection(collection).doc(String(value)).get()).data
+      return { rows: doc ? [doc] : [], next: null }
+    } catch (err) {
+      if (isDocumentNotFound(err)) return { rows: [], next: null }
+      throw err
+    }
   }
   const filter = {}
   filter[field] = value
@@ -135,12 +148,16 @@ async function fileIsCleanupPending(db, fileID) {
   return jobs.length > 0
 }
 
-async function reservedFilesFor(db, files) {
+async function reservedFilesFor(db, files, budgetState) {
   const reserved = new Set()
-  for (const file of (files || []).filter(Boolean)) {
+  const list = (files || []).filter(Boolean)
+  for (const file of list) {
+    if (budgetState && budgetState.left <= 0) return { reserved, exhausted: true }
     if (await fileIsCleanupPending(db, file)) reserved.add(file)
+    // 每个 fileID 计 1 读预算,底层最多 2 次等值查询(media_checks / moderation_jobs)。
+    if (budgetState) budgetState.left -= 1
   }
-  return reserved
+  return { reserved, exhausted: false }
 }
 
 const PROCESSED_HOST_KINDS = ['orders', 'listings', 'masters']
@@ -257,7 +274,7 @@ async function drainHostJobs(db, cursor, subjectId, subjectOpenid, summary, budg
   return 'continue'
 }
 
-async function drainHostMedia(db, cursor, summary, budgetState, options, plan) {
+async function drainHostMedia(db, cursor, subjectId, subjectOpenid, summary, budgetState, options, plan) {
   if (!cursor.currentHostId) return 'no-host'
   while (budgetState.left > 0) {
     const take = jobTake(options, plan, budgetState)
@@ -268,8 +285,19 @@ async function drainHostMedia(db, cursor, summary, budgetState, options, plan) {
       return 'host-done'
     }
     for (const row of page.rows) {
-      if (t05OwnsCleanup(row) || !row.fileID) continue
-      await db.collection('media_checks').doc(row._id).update({ data: { fileID: '' } })
+      if (t05OwnsCleanup(row)) continue
+      const data = {}
+      let changed = false
+      if (row.targetId && String(row.targetId) === String(subjectOpenid)) {
+        data.targetId = subjectId
+        changed = true
+      }
+      if (row.fileID) {
+        data.fileID = ''
+        changed = true
+      }
+      if (!changed) continue
+      await db.collection('media_checks').doc(row._id).update({ data })
       if (summary) summary.mediaChecksUnlinked++
     }
     budgetState.left -= page.rows.length
@@ -292,7 +320,9 @@ async function drainHostLinked(db, cursor, subjectId, subjectOpenid, summary, bu
     cursor.hostPart = 'media'
     cursor.mediaAfterId = null
   }
-  const mediaResult = await drainHostMedia(db, cursor, summary, budgetState, options, plan)
+  const mediaResult = await drainHostMedia(
+    db, cursor, subjectId, subjectOpenid, summary, budgetState, options, plan
+  )
   if (mediaResult === 'continue') return mediaResult
   cursor.hostPart = 'jobs'
   cursor.currentHostId = null
@@ -341,7 +371,9 @@ async function countHostResidualMedia(db, cursor, subjectOpenid, budgetState, op
     }
     page.rows.forEach(row => {
       if (t05OwnsCleanup(row)) return
-      if (fileIdBearsSubject(row.fileID, subjectOpenid)) cursor.residualMediaCount += 1
+      const targetHit = row.targetId && String(row.targetId) === String(subjectOpenid)
+      // fileID 只做路径子串匹配:不含 OPENID 的云路径会漏报,他人路径碰巧包含该串会误报。
+      if (targetHit || fileIdBearsSubject(row.fileID, subjectOpenid)) cursor.residualMediaCount += 1
     })
     budgetState.left -= page.rows.length
     if (page.next) {
@@ -415,6 +447,7 @@ async function nextViaHost(db, cursor, target, subjectId, plan, ticket, budgetSt
   const viaHosts = plan.viaHosts || []
   let hops = 0
   while (hops < 8) {
+    if (budgetState && budgetState.left <= 0) return { skipped: true }
     const via = viaHosts[cursor.viaIdx || 0]
     if (!via) return null
     const ownerValue = ownerValueForPass(cursor.ownerPass || 0, target, subjectId)
@@ -481,6 +514,7 @@ async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budg
         cursor.hostPart = 'jobs'
         cursor.jobAfterId = null
         cursor.mediaAfterId = null
+        if (budgetState.left <= 0) return { continued: true, cursor }
       } else if (cursor.phase === 'self') {
         cursor.phase = 'done'
         break
@@ -488,6 +522,8 @@ async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budg
         break
       }
     }
+
+    if (budgetState.left <= 0) return { continued: true, cursor }
 
     const result = await drainHostLinked(
       db, cursor, subjectId, target, ticket.summary, budgetState, options, plan
@@ -519,6 +555,14 @@ function startResidualCursor(plan, prev) {
 async function residualHostLinkedWalk(db, ticket, target, subjectId, budgetState, options) {
   const plan = HOST_LINKED_SCAN_PLAN[0]
   const incoming = ticket.cursor || {}
+  if (incoming.phase === 'residual-identity') {
+    return {
+      continued: false,
+      cursor: incoming,
+      count: incoming.residualCount || 0,
+      mediaCount: incoming.residualMediaCount || 0
+    }
+  }
   const cursor = isResidualPhase(incoming.phase)
     ? Object.assign(startResidualCursor(plan, incoming), incoming)
     : startResidualCursor(plan, incoming)
@@ -556,11 +600,28 @@ async function residualHostLinkedWalk(db, ticket, target, subjectId, budgetState
         cursor.hostPart = 'jobs'
         cursor.jobAfterId = null
         cursor.mediaAfterId = null
+        if (budgetState.left <= 0) {
+          return {
+            continued: true,
+            cursor,
+            count: cursor.residualCount || 0,
+            mediaCount: cursor.residualMediaCount || 0
+          }
+        }
       } else if (cursor.phase === 'residual-self') {
         cursor.phase = 'residual-done'
         break
       } else {
         break
+      }
+    }
+
+    if (budgetState.left <= 0) {
+      return {
+        continued: true,
+        cursor,
+        count: cursor.residualCount || 0,
+        mediaCount: cursor.residualMediaCount || 0
       }
     }
 
@@ -715,7 +776,7 @@ async function hasRelatedOpenComplaint(db, target) {
 }
 
 async function applyAction(deps, ticket, target, subjectId, step, rows, failedFiles) {
-  const { db, deleteFilesStrict, deletedFiles, reservedFiles } = deps
+  const { db, deleteFilesStrict, deletedFiles, reservedFiles, budgetState } = deps
   const summary = ticket.summary || {
     ordersAnonymized: 0,
     masterOrdersAnonymized: 0,
@@ -738,15 +799,23 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
 
   for (const row of rows) {
     if (step.action === 'delete_uploads') {
-      const reserved = await reservedFilesFor(db, row.fileIDs)
-      reserved.forEach(file => reservedFiles.add(file))
+      const looked = await reservedFilesFor(db, row.fileIDs, budgetState)
+      looked.reserved.forEach(file => reservedFiles.add(file))
+      if (looked.exhausted) {
+        failedFiles.push({ tag: 'reserved_lookup_budget', count: 1 })
+        continue
+      }
       if (row.status === 'pending' && !(await tryDeleteFiles(deleteFilesStrict, row.fileIDs, failedFiles, 'upload_logs', deletedFiles, reservedFiles))) continue
       await db.collection('upload_logs').doc(row._id).remove()
       summary.uploadLogsRemoved++
       if (row.fileIDs && row.fileIDs.length && row.status === 'pending') summary.filesDeleted += row.fileIDs.length
     } else if (step.action === 'delete_listings') {
-      const reserved = await reservedFilesFor(db, row.photos)
-      reserved.forEach(file => reservedFiles.add(file))
+      const looked = await reservedFilesFor(db, row.photos, budgetState)
+      looked.reserved.forEach(file => reservedFiles.add(file))
+      if (looked.exhausted) {
+        failedFiles.push({ tag: 'reserved_lookup_budget', count: 1 })
+        continue
+      }
       if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'listing photos', deletedFiles, reservedFiles))) continue
       await db.collection('listings').doc(row._id).remove()
       // cleanupPending 记录属于 T0-05 媒体清理阶段,保留到阶段 4 再删文件并清标记。
@@ -758,8 +827,12 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       await db.collection(step.collection).doc(row._id).remove()
       if (step.collection === 'contact_logs') summary.contactLogsRemoved++
     } else if (step.action === 'anonymize_order_user') {
-      const reserved = await reservedFilesFor(db, row.photos)
-      reserved.forEach(file => reservedFiles.add(file))
+      const looked = await reservedFilesFor(db, row.photos, budgetState)
+      looked.reserved.forEach(file => reservedFiles.add(file))
+      if (looked.exhausted) {
+        failedFiles.push({ tag: 'reserved_lookup_budget', count: 1 })
+        continue
+      }
       if (!(await tryDeleteFiles(deleteFilesStrict, row.photos, failedFiles, 'order photos', deletedFiles, reservedFiles))) continue
       const data = Object.assign({
         userOpenid: subjectId,
@@ -807,8 +880,12 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
       const masterFiles = [].concat(row.qualPhotos || [], row.orphanQualPhotos || [], row.avatarPhoto ? [row.avatarPhoto] : [])
       await db.collection('media_checks').where({ targetId: row._id, status: 'pending' })
         .update({ data: { status: 'superseded' } })
-      const reserved = await reservedFilesFor(db, masterFiles)
-      reserved.forEach(file => reservedFiles.add(file))
+      const looked = await reservedFilesFor(db, masterFiles, budgetState)
+      looked.reserved.forEach(file => reservedFiles.add(file))
+      if (looked.exhausted) {
+        failedFiles.push({ tag: 'reserved_lookup_budget', count: 1 })
+        continue
+      }
       if (!(await tryDeleteFiles(deleteFilesStrict, masterFiles, failedFiles, 'masterPhotos', deletedFiles, reservedFiles))) continue
       await db.collection('masters').doc(row._id).remove()
       summary.masterRemoved = true
@@ -844,21 +921,32 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
   return handled
 }
 
-async function residualIdentityScan(db, target) {
-  const residuals = []
-  for (const check of residualScanPlan()) {
+async function residualIdentityScan(db, target, budgetState, cursor) {
+  const plan = residualScanPlan()
+  let idx = cursor && typeof cursor.identityCheckIdx === 'number' ? cursor.identityCheckIdx : 0
+  const residuals = (cursor && Array.isArray(cursor.identityResiduals))
+    ? cursor.identityResiduals.slice()
+    : []
+  while (idx < plan.length) {
+    if (budgetState && budgetState.left <= 0) {
+      return { continued: true, residuals, identityCheckIdx: idx }
+    }
+    const check = plan[idx]
     const filter = {}
     filter[check.field] = target
     const total = (await db.collection(check.collection).where(filter).count()).total
     if (total > 0) residuals.push({ collection: check.collection, field: check.field, count: total })
+    if (budgetState) budgetState.left -= 1
+    idx += 1
   }
-  return residuals
+  return { continued: false, residuals, identityCheckIdx: idx }
 }
 
 // 独立核验 API。processTicket 里 host-linked 走 budgeted residualHostLinkedWalk,
 // 这里的 host-linked 仅给测试/离线调用,同样流式分页,不先收集全部 hostId。
 async function residualScan(db, target, options) {
-  const residuals = await residualIdentityScan(db, target)
+  const walked = await residualIdentityScan(db, target, options && options.budgetState, options && options.cursor)
+  const residuals = walked.residuals || []
   const hostLinked = await residualHostLinkedJobs(db, target, options || {})
   return residuals.concat(hostLinked)
 }
@@ -990,7 +1078,7 @@ async function processTicket(deps, ticket, budgetState) {
     }
 
     const handled = await applyAction(
-      { db, deleteFilesStrict, deletedFiles, reservedFiles },
+      { db, deleteFilesStrict, deletedFiles, reservedFiles, budgetState },
       ticket, target, subjectId, step, page.rows, failedFiles
     )
     budgetState.left -= page.rows.length
@@ -1098,7 +1186,38 @@ async function processTicket(deps, ticket, budgetState) {
     return { status: DELETION_STATUS.PENDING_RETRY, continued: true, batches, residualWalk: true }
   }
 
-  const residuals = await residualIdentityScan(db, target)
+  const identityCursor = Object.assign({}, residualWalk.cursor || {}, {
+    phase: 'residual-identity',
+    scanKey: HOST_LINKED_SCAN_PLAN[0] ? HOST_LINKED_SCAN_PLAN[0].key : 'moderation_jobs.host_linked',
+    residualCount: residualWalk.count || 0,
+    residualMediaCount: residualWalk.mediaCount || 0
+  })
+  const identityWalk = await residualIdentityScan(
+    db,
+    target,
+    budgetState,
+    ticket.cursor && ticket.cursor.phase === 'residual-identity'
+      ? ticket.cursor
+      : { identityCheckIdx: 0, identityResiduals: [] }
+  )
+  if (identityWalk.continued) {
+    await updateTicket(db, ticket._id, {
+      status: DELETION_STATUS.PENDING_RETRY,
+      cursor: Object.assign({}, identityCursor, {
+        identityCheckIdx: identityWalk.identityCheckIdx,
+        identityResiduals: identityWalk.residuals
+      }),
+      progress: ticket.progress,
+      summary: ticket.summary,
+      processedTargets: ticket.processedTargets,
+      leaseToken: '',
+      leaseExpiresAt: new Date(0),
+      lastRunAt: db.serverDate()
+    })
+    return { status: DELETION_STATUS.PENDING_RETRY, continued: true, batches, residualIdentity: true }
+  }
+
+  const residuals = identityWalk.residuals || []
   if (residualWalk.count) {
     residuals.push({
       collection: 'moderation_jobs',

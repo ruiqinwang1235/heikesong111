@@ -233,7 +233,7 @@ const DELETION_MATRIX = [
     legalHold: false,
     retention: 'technical_legacy_media_trace',
     handledViaHost: 'listing/order/master host records; cleanupPending files belong to cron media-cleanup phase, not deletion file deletes',
-    notes: '按宿主 targetId 分页置空非 cleanupPending 的 fileID;残留核验同样排除 cleanupPending。不按主体身份字段扫描。'
+    notes: '按宿主 targetId 分页置空非 cleanupPending 的 fileID;targetId===OPENID 改为伪名。残留核验覆盖 processed/via/self 与直接 targetId。fileID 只做路径子串匹配,不是 PII 检测器:不含 OPENID 的路径会漏报。cleanupPending 排除。'
   },
   {
     collection: 'upload_logs',

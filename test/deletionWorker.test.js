@@ -893,4 +893,116 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     expect(plan).not.toContain('config.adminOpenids')
     expect(fx.config[0].adminOpenids).toEqual(['admin-1'])
   })
+
+  test('pageBy(_id) 只把文档不存在当空页,权限/云错误向上抛', async () => {
+    const fx = baseFx({ masters: [{ _id: TARGET, openid: TARGET }] })
+    const db = fakeDb(fx)
+    const missing = await pageBy(db, 'masters', '_id', 'no-such-master', null, 1)
+    expect(missing.rows).toEqual([])
+    global.__failGet = (name) => name === 'masters'
+    await expect(pageBy(db, 'masters', '_id', TARGET, null, 1)).rejects.toThrow('db read failed')
+    delete global.__failGet
+  })
+
+  test('via 命中宿主后预算为 0 时不再读 jobs', async () => {
+    const fileID = 'cloud://env/orders/' + TARGET + '/held.jpg'
+    const fx = baseFx({
+      users: [],
+      orders: [{ _id: 'ord-via-hold', userOpenid: TARGET, status: 'completed', photos: [] }],
+      moderation_jobs: [{
+        _id: 'job-via-hold',
+        targetType: 'order',
+        targetId: 'ord-via-hold',
+        fileID,
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = {
+      scanKey: 'moderation_jobs.host_linked',
+      phase: 'via',
+      kindIdx: 0,
+      listIdx: 0,
+      viaIdx: 0,
+      ownerPass: 0,
+      hostAfterId: null,
+      currentHostId: null,
+      jobAfterId: null
+    }
+    fx.deletion_requests[0].processedTargets = { orders: [], listings: [], masters: [] }
+    await runPhase(fx, { docBudget: 1, batchSize: 1 })
+    expect(fx.deletion_requests[0].status).toBe('pending_retry')
+    expect(fx.deletion_requests[0].cursor.currentHostId).toBe('ord-via-hold')
+    expect(fx.moderation_jobs[0].fileID).toBe(fileID)
+  })
+
+  test('media_checks.targetId===OPENID 计入残留并改为伪名', async () => {
+    const fx = baseFx({
+      users: [],
+      media_checks: [{
+        _id: 'mc-direct',
+        targetId: TARGET,
+        fileID: 'cloud://env/media/no-subject-token.jpg',
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    const before = await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: { orders: [], listings: [], masters: [] }
+    })
+    expect(before).toEqual(expect.arrayContaining([
+      expect.objectContaining({ collection: 'media_checks', field: 'fileID', via: 'host_linked', count: 1 })
+    ]))
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.media_checks[0]).toMatchObject({
+      targetId: prepared.subjectId,
+      fileID: ''
+    })
+  })
+
+  test('reserved 查询消耗读预算,用尽则失败并重置身份游标', async () => {
+    const fx = baseFx({
+      users: [],
+      orders: [{
+        _id: 'ord-resv',
+        userOpenid: TARGET,
+        status: 'completed',
+        photos: [
+          'cloud://env/orders/' + TARGET + '/a.jpg',
+          'cloud://env/orders/' + TARGET + '/b.jpg',
+          'cloud://env/orders/' + TARGET + '/c.jpg'
+        ]
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = { scanKey: 'orders.userOpenid', afterId: null }
+    await runPhase(fx, { docBudget: 1, batchSize: 10 })
+    expect(fx.deletion_requests[0].status).toBe('pending_retry')
+    expect(fx.deletion_requests[0].cursor).toMatchObject({
+      scanKey: 'upload_logs.openid',
+      afterId: null
+    })
+    expect(fx.deletion_requests[0].failedOps).toEqual(expect.arrayContaining(['reserved_lookup_budget']))
+    expect(fx.orders[0].userOpenid).toBe(TARGET)
+  })
+
+  test('矩阵声明 media fileID 子串匹配不是 PII 检测器', () => {
+    const row = DELETION_MATRIX.find(item => item.collection === 'media_checks')
+    expect(row.notes).toMatch(/子串/)
+    expect(row.notes).toMatch(/不是 PII 检测器/)
+  })
 })
