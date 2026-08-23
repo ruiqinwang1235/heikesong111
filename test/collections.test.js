@@ -7,9 +7,22 @@ const path = require('path')
 
 const ROOT = path.join(__dirname, '..', 'cloudfunctions')
 const { AUTO_COLLECTIONS } = require('../cloudfunctions/_shared/collections')
+const { DELETION_MATRIX, matrixCollections } = require('../cloudfunctions/_shared/deletionMatrix')
 
 // config 需手动创建并填 adminOpenids/模板ID,自动建空集合会掩盖漏配,故排除在自动清单外
 const MANUAL_COLLECTIONS = ['config']
+
+test('删除矩阵与自动集合双向完整一致,仅保留 config 手工集合例外', () => {
+  const expected = [...new Set([...AUTO_COLLECTIONS, ...MANUAL_COLLECTIONS])].sort()
+  const actual = matrixCollections().slice().sort()
+  expect(actual).toEqual(expected)
+  expect(AUTO_COLLECTIONS.filter(name => !actual.includes(name))).toEqual([])
+  expect(actual.filter(name => !AUTO_COLLECTIONS.includes(name))).toEqual(MANUAL_COLLECTIONS)
+
+  const platformLogs = DELETION_MATRIX.find(row => row.collection === 'wx_cloud_logs')
+  expect(platformLogs).toMatchObject({ databaseCollection: false })
+  expect(actual).not.toContain('wx_cloud_logs')
+})
 
 test('login 与 admin 都消费共享清单,无本地硬编码集合数组', () => {
   for (const fn of ['login', 'admin']) {

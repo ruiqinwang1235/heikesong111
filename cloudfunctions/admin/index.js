@@ -6,6 +6,7 @@ const db = cloud.database()
 const _ = db.command
 
 const { STATUS, normalizeCity, LISTING_STATUS } = require('./biz')
+const { MATRIX_VERSION } = require('./deletionMatrix')
 const moderation = require('./moderation')
 // 集合清单唯一源 _shared/collections.js,与 login.ensureCollections 共用
 const { AUTO_COLLECTIONS } = require('./collections')
@@ -782,12 +783,16 @@ const actions = {
     const retained = [
       'member_logs:账务凭证保留,已清姓名',
       'reviews/已关闭complaints:内容保留作服务与纠纷凭证,主体标识已解除关联',
-      'media_checks:仅 traceId 技术元数据保留,fileID 路径含 openid 已置空,文件本体已删除'
+      'media_checks:仅 traceId 技术元数据保留,fileID 路径含 openid 已置空,文件本体已删除',
+      'invariant_checks/invariant_events:无直接用户 PII,状态机与追加审计原样保留',
+      'invariant_worker_state:全局恢复单例原样保留'
     ]
     await db.collection('deletion_requests').doc(requestId).update({
       data: {
         status: 'executed', failedFiles: [], failedOps: [], lastBlockers: [],
-        execution: Object.assign({ operator: openid, executedAt: new Date(), retained }, summary)
+        execution: Object.assign({
+          operator: openid, executedAt: new Date(), retained
+        }, summary, { policyVersion: MATRIX_VERSION })
       }
     })
     log.info('deletion executed', { requestId, filesDeleted: summary.filesDeleted, ordersAnonymized: summary.ordersAnonymized })

@@ -33,7 +33,9 @@
 
 ## 3. 集合 × 身份字段 × 原始 PII × 云文件 × 保留期
 
-权威数据在 [`cloudfunctions/_shared/deletionMatrix.js`](../cloudfunctions/_shared/deletionMatrix.js)（`MATRIX_VERSION = 3`）。`residualScan` 扫描 `scanIdentityFields`，并按 `HOST_LINKED_SCAN_PLAN` 核验主体宿主记录上的 `moderation_jobs.fileID` 与非 cleanupPending 的 `media_checks.fileID`(含 targetId===OPENID，cleanupPending 也要改伪名)。`fileID` 路径子串不是 PII 检测器。宿主扫描是「属主字段分页 → targetId 等值分页」，禁止全表扫 `moderation_jobs`。
+权威数据在 [`cloudfunctions/_shared/deletionMatrix.js`](../cloudfunctions/_shared/deletionMatrix.js)（`MATRIX_VERSION = 4`，执行结果写入 `deletion_requests.execution.policyVersion`）。`residualScan` 扫描 `scanIdentityFields`，并按 `HOST_LINKED_SCAN_PLAN` 核验主体宿主记录上的 `moderation_jobs.fileID` 与非 cleanupPending 的 `media_checks.fileID`(含 targetId===OPENID，cleanupPending 也要改伪名)。`fileID` 路径子串不是 PII 检测器。宿主扫描是「属主字段分页 → targetId 等值分页」，禁止全表扫 `moderation_jobs`。
+
+`matrixCollections()` 只返回真实云数据库集合，并与 `AUTO_COLLECTIONS` 双向一致；唯一额外项是必须手工创建的 `config`。`wx_cloud_logs` 仍保留在策略表中披露平台例外，但标记为非数据库策略目标，不进入集合清单。
 
 `docBudget` 单轮读预算（见 `DOC_BUDGET_CONTRACT`）包含：`resolveTarget`/`readEscrowRecord`、阻断门、身份/via/host/residual 的每次 `pageBy` 或点查计 1、每个 reserved fileID、`users.count`。工单游标只存 `pendingRowId`/`reservedFileIdx`/`reservedIndexes` 与 `*IsSubject` 布尔标记，禁止写入 fileID 或原始 OPENID。主体文档用 `pendingRowIsSubject`/`currentHostIsSubject`/`jobAfterIsSubject`/`mediaAfterIsSubject` 恢复，不用哨兵字符串。零预算不读 escrow。early persist 仅用 ticket.openid 消毒；没有 legacy target 则剥离全部可恢复 ID。不含租约、账本、mutation。
 
@@ -57,6 +59,9 @@
 | `moderation_worker_state` | — | 否 | — | — | 系统游标 | 否 | 单例,不按用户删 |
 | `outbox_events` | — | 否 | `cancelReason` | — | 通知 outbox | 否 | 经订单宿主;只有 `masterIdHash` |
 | `moderation_reviews` | `operator`, `targetId` | 是 | `reason` | — | 审核决定审计 | 是 | 伪名主体;reason 未匿名化 |
+| `invariant_checks` | 无主体字段；`targetId`/`complaintId` 为业务根键 | 否 | 无直接 PII；`lastError`/`enqueueReason`/`evidence.rule` 为机器诊断或原因码 | — | 不变量状态机证据（未新增保留天数） | 否 | 原样保留 check/root、状态、租约、重试、时间与机器证据 |
+| `invariant_events` | 无主体字段；`checkId`/`orderId`/`complaintId` 为审计关联键 | 否 | 无直接 PII；`action`/`outcome`/`evidence.rule` 为机器码 | — | 追加式不变量审计（未新增保留天数） | 否 | 原样保留类型、结果、原因码、attempt 序号、时间与幂等证据 |
+| `invariant_worker_state` | 无主体字段；`openCursor`/`heldCursor` 为业务根键 | 否 | schema 禁止原始用户 PII | — | 全局系统恢复状态（未新增保留天数） | 否 | `_id=default` 原样保留；禁止删、重置或伪名化 cursor/counter/恢复点 |
 | `audit_ledger` | `subjectId`/`actorId` | 否(已是伪名) | 禁止 | — | 追加 3 年 | 否 | 服务端追加 |
 | `key_escrow` | `_id`(subjectId) | 否 | 密封密文 | — | 占位密封 | 否 | 不宣称生产托管 |
 | `config` | `adminOpenids` | 否(执行前阻断) | — | — | 交接闸 | 否 | 管理员必须先撤权 |
@@ -69,6 +74,9 @@
 - `outbox_events` 以订单 `_id` + `targetVersion` 为键,`targetRefs.masterIdHash` 已是哈希,没有原始 OPENID。订单匿名化后 outbox 行保留作通知证据,删除 worker 不得把它当任务队列出队。
 - `moderation_callback_inbox` 只存 `traceId` / payload digest / signature digest,通过 job 关联宿主,没有主体字段。
 - `moderation_worker_state` 是 `_id=default` 的系统游标单例。
+- `invariant_checks` 的真实写入 schema 只有确定性 check ID、订单/投诉根键、状态/租约/重试/时间、机器原因和结构化证据；没有 OPENID、联系方式、地址、位置、fileID 或用户自由文本。订单匿名化与已关闭投诉主体伪名化后，原 `orders._id` / `complaints._id` 仍是 worker 恢复与审计所需的真实根键，因此删除阶段不改写 check。
+- `invariant_events` 通过确定性 `checkId` 和订单/投诉根键保留追加式审计。`kind` / `action` / `outcome` / `attempt` / `evidence.rule` 是机器类型、结果、原因码和序号，不是用户自由文本；真实 schema 没有直接用户 PII，因此删除阶段不更新或删除事件。
+- `invariant_worker_state` 是全局 `_id=default` 恢复单例，不属于任何用户。其 cursor、告警、计数和恢复点必须整行原样保留；schema 测试禁止将 raw OPENID、手机号、姓名、地址、位置、文件或用户内容写入该集合。
 - `moderation_jobs` 的 order/listing `targetId` 是宿主记录 ID;只有师傅资质/头像任务的 `targetId` 可能等于 OPENID。直接身份扫描仍按 `targetId === OPENID`。宿主关联任务必须先按 `orders.userOpenid` / `orders.masterOpenid` / `listings.sellerOpenid` / `masters._id|openid` 分页收集宿主 ID(并合并工单 `processedTargets`,因为商品会硬删),再按 `moderation_jobs.targetId` 等值分页。微信云开发要求这些 `where(等值)+orderBy(_id)` 使用组合索引,已写入 `HOST_LINKED_REQUIRED_INDEXES` / 预检 manifest / README;`masters._id` 等值走内置主键。`fileID` 可能含 `/orders/<OPENID>/` 或 `/listings/<OPENID>/`;删除阶段置空非 `cleanupPending` 的 `fileID`,主体型 `targetId` 改为伪名。`cleanupPending=true` 的 `fileID` 归 T0-05,本阶段不删云文件。
 - 残留核验必须证明:属于被删主体的宿主记录上,不再残留含该主体的 `moderation_jobs.fileID`(T0-05 `cleanupPending` 例外)。这不是 `targetId === OPENID` 能单独覆盖的。
 

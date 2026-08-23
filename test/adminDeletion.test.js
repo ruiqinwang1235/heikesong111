@@ -1,5 +1,6 @@
 // 账号删除执行闭环:成功 / 有未结纠纷阻断 / 部分失败重试 / 重复执行 / 关单前置
 const { fakeDb } = require('./stubs/fakeDb')
+const { MATRIX_VERSION } = require('../cloudfunctions/_shared/deletionMatrix')
 
 async function callAdmin(fx, event, openid = 'admin-1') {
   jest.resetModules()
@@ -60,7 +61,9 @@ describe('成功执行:用户角色全量删除/匿名化', () => {
     // 工单 executed + 不可变摘要
     const req = fx.deletion_requests[0]
     expect(req.status).toBe('executed')
-    expect(req.execution).toMatchObject({ operator: 'admin-1', ordersAnonymized: 1, userRemoved: true })
+    expect(req.execution).toMatchObject({
+      policyVersion: MATRIX_VERSION, operator: 'admin-1', ordersAnonymized: 1, userRemoved: true
+    })
     expect(req.execution.retained.length).toBeGreaterThan(0)
   })
 

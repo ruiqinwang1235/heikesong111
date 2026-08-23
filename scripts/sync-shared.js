@@ -20,8 +20,8 @@ const MAP = {
   'collections.js': ['login', 'admin'],
   'moderation.js': ['admin', 'applyMaster', 'getListings', 'getOrders', 'grabOrder',
                      'mediaCheckCallback', 'publishListing', 'publishOrder', 'moderationWorker'],
-  // 删除/去标识化:申请入口与 cron 删除阶段共用矩阵、账本、密钥托管与 worker
-  'deletionMatrix.js': ['requestDeletion', 'cronTimeout'],
+  // 删除/去标识化:申请入口、旧 admin 执行摘要与 cron 删除阶段共用矩阵版本
+  'deletionMatrix.js': ['requestDeletion', 'cronTimeout', 'admin'],
   'keyEscrow.js': ['requestDeletion', 'cronTimeout'],
   'auditLedger.js': ['requestDeletion', 'cronTimeout'],
   'deletionWorker.js': ['cronTimeout'],

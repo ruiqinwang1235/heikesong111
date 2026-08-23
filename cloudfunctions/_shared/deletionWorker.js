@@ -7,6 +7,7 @@
 // 有界查询解绑,禁止全表扫描。
 
 const {
+  MATRIX_VERSION,
   DELETION_STATUS,
   ACTIVE_DELETION_STATUSES,
   LEDGER_ACTION,
@@ -1856,10 +1857,13 @@ async function processTicket(deps, ticket, budgetState) {
         'moderation_reviews:decision_audit_subject_pseudonymized',
         'moderation_callback_inbox/outbox_events:no_subject_identity_handled_via_host',
         'moderation_worker_state:system_cursor_not_subject_scoped',
+        'invariant_checks:state_machine_and_root_evidence_retained_unchanged_no_direct_pii',
+        'invariant_events:append_only_audit_retained_unchanged_no_direct_pii',
+        'invariant_worker_state:global_recovery_singleton_retained_unchanged',
         'audit_ledger:append_only_pseudonymous',
         'key_escrow:sealed_subject_placeholder_hosting'
       ]
-    }, ticket.summary)
+    }, ticket.summary, { policyVersion: MATRIX_VERSION })
   })
   return { status: DELETION_STATUS.EXECUTED, batches }
 }

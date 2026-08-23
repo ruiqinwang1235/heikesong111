@@ -1,7 +1,8 @@
 // T0-06 处置矩阵终审 + 删除/账本枚举目录(受版本控制)
 // 本版在 T0-05 / T0-08 schema 冻结后补齐 moderation_jobs、
 // moderation_callback_inbox、moderation_worker_state、outbox_events、
-// moderation_reviews。新增业务 schema 必须只使用伪名主体,禁止原始
+// moderation_reviews,以及 T0-04 invariant_checks/invariant_events/
+// invariant_worker_state。新增业务 schema 必须只使用伪名主体,禁止原始
 // OPENID/联系方式/地址/自由文本进入 audit_ledger;依法保留的自由文本
 // 必须单独登记残余再识别风险。
 //
@@ -9,7 +10,7 @@
 // 数据控制者仍可把 subjectId 关联回主体。keyEscrow hosting 仍是
 // application-placeholder,不得宣称生产密钥托管已就绪。
 
-const MATRIX_VERSION = 3
+const MATRIX_VERSION = 4
 
 const DELETION_STATUS = {
   OPEN: 'open',
@@ -381,6 +382,69 @@ const DELETION_MATRIX = [
     notes: '管理员复核记录。operator 可能是管理员 OPENID;targetId 在师傅目标上可能等于 OPENID。reason 自由文本保留,未匿名化。'
   },
   {
+    collection: 'invariant_checks',
+    identityFields: [],
+    scanIdentityFields: [],
+    rootFields: ['_id', 'targetId', 'complaintId'],
+    preserveFields: [
+      '_id', 'kind', 'targetType', 'targetId', 'complaintId', 'status',
+      'nextCheckAt', 'nextRetryAt', 'leaseUntil', 'leaseOwner', 'attempts',
+      'lastCheckedAt', 'lastError', 'lastOutcome', 'evidence', 'enqueueReason',
+      'createdAt', 'updatedAt'
+    ],
+    rawPiiFields: [],
+    freeTextFields: [],
+    locationFields: [],
+    fileFields: [],
+    cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
+    disposition: DISPOSITION.RETAIN_TECHNICAL,
+    legalHold: false,
+    retention: 'invariant_state_machine_evidence',
+    handledViaHost: 'targetId is orders._id; complaintId is complaints._id; neither is a raw subject identifier',
+    notes: '真实 schema 无 OPENID/联系方式/地址/位置/文件/用户自由文本。保留确定性 check ID、根键、状态、租约、重试、时间、机器原因与证据,删除阶段不改写。'
+  },
+  {
+    collection: 'invariant_events',
+    identityFields: [],
+    scanIdentityFields: [],
+    rootFields: ['checkId', 'orderId', 'complaintId'],
+    preserveFields: [
+      '_id', 'checkId', 'kind', 'action', 'attempt', 'orderId', 'complaintId',
+      'outcome', 'evidence', 'createdAt'
+    ],
+    rawPiiFields: [],
+    freeTextFields: [],
+    locationFields: [],
+    fileFields: [],
+    cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
+    disposition: DISPOSITION.SERVER_APPEND_ONLY,
+    legalHold: false,
+    retention: 'append_only_invariant_audit',
+    handledViaHost: 'checkId -> invariant_checks; orderId/complaintId are retained business root keys',
+    notes: '真实 schema 无直接身份或用户 PII。保留确定性事件 ID、根/check 关联、类型、动作原因码、结果、attempt 序号、时间与幂等证据;只追加且删除阶段不改写。'
+  },
+  {
+    collection: 'invariant_worker_state',
+    identityFields: [],
+    scanIdentityFields: [],
+    rootFields: ['openCursor', 'heldCursor'],
+    preserveFields: [
+      '_id', 'openCursor', 'heldCursor', 'capacityAlarm', 'capacityAlarmAt',
+      'legacyHeldAlarm', 'legacyHeldBacklog', 'failClosed', 'timedOut',
+      'timeBudgetMs', 'opsUsed', 'openBacklog', 'heldBacklog', 'updatedAt'
+    ],
+    rawPiiFields: [],
+    freeTextFields: [],
+    locationFields: [],
+    fileFields: [],
+    cloudLogs: DISPOSITION.PLATFORM_NOT_RECOVERABLE,
+    disposition: DISPOSITION.RETAIN_SYSTEM,
+    legalHold: false,
+    retention: 'system_cursor',
+    handledViaHost: 'global singleton _id=default; cursors are complaint/order root keys, not subject identity',
+    notes: '全局不变量 worker 恢复单例,真实 schema 禁止原始用户 PII。删除阶段必须原样保留,不得删除、重置或伪名化 cursor/counter/恢复点。'
+  },
+  {
     collection: 'audit_ledger',
     identityFields: ['subjectId', 'actorId'],
     scanIdentityFields: [],
@@ -427,6 +491,7 @@ const DELETION_MATRIX = [
   },
   {
     collection: 'wx_cloud_logs',
+    databaseCollection: false,
     identityFields: [],
     scanIdentityFields: [],
     rawPiiFields: [],
@@ -519,7 +584,9 @@ function hostLinkedScanPlan() {
 }
 
 function matrixCollections() {
-  return [...new Set(DELETION_MATRIX.map(row => row.collection))]
+  return [...new Set(DELETION_MATRIX
+    .filter(row => row.databaseCollection !== false)
+    .map(row => row.collection))]
 }
 
 function findMatrixRows(collection) {

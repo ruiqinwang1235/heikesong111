@@ -23,9 +23,11 @@ const {
   HOST_LINKED_REQUIRED_INDEXES,
   residualScanPlan,
   hostLinkedScanPlan,
+  findMatrixRows,
   declaredIdentityFields,
   MATRIX_VERSION
 } = require('../cloudfunctions/_shared/deletionMatrix')
+const invariant = require('../cloudfunctions/_shared/invariant')
 const { REQUIRED_INDEXES } = require('../scripts/preflight')
 
 const KEY = 't006-deletion-pseudonym-key-32bytes!'
@@ -69,6 +71,12 @@ function baseFx(over = {}) {
     moderation_worker_state: [{ _id: 'default', jobCursor: null, callbackCursor: null }],
     outbox_events: [],
     moderation_reviews: [],
+    invariant_checks: [],
+    invariant_events: [],
+    invariant_worker_state: [{
+      _id: 'default', openCursor: null, heldCursor: null,
+      opsUsed: 0, updatedAt: new Date('2026-08-21T00:00:00Z')
+    }],
     audit_ledger: [],
     key_escrow: []
   }, over)
@@ -157,7 +165,7 @@ afterAll(() => {
 
 describe('处置矩阵终审覆盖当前集合', () => {
   test('矩阵覆盖身份/原始PII/位置/文件/保留期/法律保留,且含 T0-05/T0-08 集合', () => {
-    expect(MATRIX_VERSION).toBeGreaterThanOrEqual(2)
+    expect(MATRIX_VERSION).toBe(4)
     for (const row of DELETION_MATRIX) {
       expect(row.collection).toBeTruthy()
       expect(Array.isArray(row.identityFields)).toBe(true)
@@ -177,9 +185,46 @@ describe('处置矩阵终审覆盖当前集合', () => {
       'media_checks', 'deletion_requests', 'cron_logs', 'upload_logs',
       'listings', 'contact_logs', 'audit_ledger', 'key_escrow', 'config', 'wx_cloud_logs',
       'moderation_jobs', 'moderation_callback_inbox', 'moderation_worker_state',
-      'outbox_events', 'moderation_reviews'
+      'outbox_events', 'moderation_reviews',
+      'invariant_checks', 'invariant_events', 'invariant_worker_state'
     ]))
     expect(SCAN_PLAN.length).toBeGreaterThan(8)
+  })
+
+  test('invariant 三集合按真实 schema 分类:根键与机器证据保留,无直接身份/PII', () => {
+    const checks = findMatrixRows('invariant_checks')[0]
+    const events = findMatrixRows('invariant_events')[0]
+    const state = findMatrixRows('invariant_worker_state')[0]
+
+    expect(checks).toMatchObject({
+      identityFields: [], scanIdentityFields: [], rawPiiFields: [],
+      rootFields: ['_id', 'targetId', 'complaintId'],
+      disposition: 'retain_technical', retention: 'invariant_state_machine_evidence'
+    })
+    expect(checks.preserveFields).toEqual(expect.arrayContaining([
+      '_id', 'targetId', 'complaintId', 'status', 'nextCheckAt', 'nextRetryAt',
+      'leaseUntil', 'leaseOwner', 'attempts', 'lastCheckedAt', 'lastOutcome',
+      'evidence', 'enqueueReason', 'createdAt', 'updatedAt'
+    ]))
+
+    expect(events).toMatchObject({
+      identityFields: [], scanIdentityFields: [], rawPiiFields: [],
+      rootFields: ['checkId', 'orderId', 'complaintId'],
+      disposition: 'server_append_only', retention: 'append_only_invariant_audit'
+    })
+    expect(events.preserveFields).toEqual(expect.arrayContaining([
+      '_id', 'checkId', 'kind', 'action', 'attempt', 'orderId', 'complaintId',
+      'outcome', 'evidence', 'createdAt'
+    ]))
+
+    expect(state).toMatchObject({
+      identityFields: [], scanIdentityFields: [], rawPiiFields: [],
+      rootFields: ['openCursor', 'heldCursor'],
+      disposition: 'retain_system', retention: 'system_cursor'
+    })
+    expect(state.preserveFields).toEqual(expect.arrayContaining([
+      '_id', 'openCursor', 'heldCursor', 'legacyHeldBacklog', 'opsUsed', 'updatedAt'
+    ]))
   })
 
   test('residualScan 覆盖矩阵声明的全部可扫描身份字段', () => {
@@ -237,6 +282,332 @@ describe('处置矩阵终审覆盖当前集合', () => {
       const key = index.collection + '|' + index.fields.map(field => field[0] + ':' + field[1]).join(',')
       expect(declared).toContain(key)
     }
+  })
+})
+
+describe('T0-04 invariant 集合删除策略', () => {
+  test('真实 writer schema 只产生批准字段,不会复制订单上的 raw 用户 PII', async () => {
+    const rawOpenid = 'raw-user-schema-forbidden'
+    const rawPhone = '13800138000'
+    const fx = {
+      orders: [{
+        _id: 'order-schema-probe',
+        status: 'completed',
+        disputeHold: true,
+        disputeHoldUpdatedAt: new Date(),
+        userOpenid: rawOpenid,
+        userPhone: rawPhone,
+        userName: 'schema-probe-name',
+        addressDetail: 'schema-probe-address'
+      }],
+      complaints: [],
+      invariant_checks: [],
+      invariant_events: [],
+      invariant_worker_state: []
+    }
+    await invariant.runWorker({
+      db: fakeDb(fx), log: { info() {}, warn() {}, error() {} },
+      owner: 'invariantWorker', batchSize: 2, seedPages: 1
+    })
+
+    const allowed = {
+      invariant_checks: new Set(findMatrixRows('invariant_checks')[0].preserveFields),
+      invariant_events: new Set(findMatrixRows('invariant_events')[0].preserveFields),
+      invariant_worker_state: new Set(findMatrixRows('invariant_worker_state')[0].preserveFields)
+    }
+    for (const [collection, fields] of Object.entries(allowed)) {
+      expect(fx[collection].length).toBeGreaterThan(0)
+      for (const row of fx[collection]) {
+        expect(Object.keys(row).filter(field => !fields.has(field))).toEqual([])
+      }
+    }
+    const serialized = JSON.stringify({
+      checks: fx.invariant_checks,
+      events: fx.invariant_events,
+      state: fx.invariant_worker_state
+    })
+    expect(serialized).not.toContain(rawOpenid)
+    expect(serialized).not.toContain(rawPhone)
+    expect(serialized).not.toContain('schema-probe-name')
+    expect(serialized).not.toContain('schema-probe-address')
+  })
+
+  test('目标 checks/events 与机器审计字段原样保留,非目标及 worker_state deep-equal', async () => {
+    const targetOrderId = 'order-invariant-target'
+    const targetComplaintId = 'complaint-invariant-target'
+    const targetCheckId = 'check-invariant-target'
+    const otherOrderId = 'order-invariant-other'
+    const otherCheckId = 'check-invariant-other'
+    const createdAt = new Date('2026-08-20T10:00:00Z')
+    const fx = baseFx({
+      orders: [{
+        _id: targetOrderId,
+        userOpenid: TARGET,
+        masterOpenid: 'master-other',
+        status: 'completed',
+        userPhone: '13800138000',
+        userName: '目标用户',
+        address: '目标地址',
+        addressDetail: '目标门牌',
+        location: { type: 'Point', coordinates: [120.3, 36.06] },
+        desc: '目标故障描述',
+        photos: []
+      }, {
+        _id: otherOrderId,
+        userOpenid: 'user-other',
+        masterOpenid: 'master-other',
+        status: 'completed',
+        userPhone: '13900000000',
+        photos: []
+      }],
+      complaints: [{
+        _id: targetComplaintId,
+        orderId: targetOrderId,
+        fromOpenid: TARGET,
+        status: 'closed',
+        content: '依法保留的目标投诉文本'
+      }, {
+        _id: 'complaint-invariant-other',
+        orderId: otherOrderId,
+        fromOpenid: 'user-other',
+        status: 'closed',
+        content: '其他用户投诉文本'
+      }],
+      invariant_checks: [{
+        _id: targetCheckId,
+        kind: 'dispute_hold',
+        targetType: 'order',
+        targetId: targetOrderId,
+        complaintId: targetComplaintId,
+        status: 'queued',
+        nextCheckAt: new Date('2026-08-25T00:00:00Z'),
+        nextRetryAt: invariant.FAR_FUTURE,
+        leaseUntil: new Date(0),
+        leaseOwner: '',
+        attempts: 2,
+        lastCheckedAt: createdAt,
+        lastError: 'check_or_repair_failed',
+        lastOutcome: 'failed',
+        evidence: {
+          orderId: targetOrderId,
+          orderStatus: 'completed',
+          openComplaintCount: 0,
+          holdBefore: false,
+          holdAfter: false,
+          outcome: 'failed',
+          rule: 'check_or_repair_failed',
+          attempts: 2
+        },
+        enqueueReason: 'complaint_closed',
+        createdAt,
+        updatedAt: createdAt
+      }, {
+        _id: otherCheckId,
+        kind: 'dispute_hold',
+        targetType: 'order',
+        targetId: otherOrderId,
+        complaintId: 'complaint-invariant-other',
+        status: 'settled',
+        nextCheckAt: new Date(0),
+        nextRetryAt: invariant.FAR_FUTURE,
+        leaseUntil: new Date(0),
+        leaseOwner: '',
+        attempts: 0,
+        lastCheckedAt: createdAt,
+        lastError: '',
+        lastOutcome: 'ok',
+        evidence: { orderId: otherOrderId, outcome: 'ok', rule: 'consistent', attempts: 0 },
+        enqueueReason: 'seed_held_order',
+        createdAt,
+        updatedAt: createdAt
+      }],
+      invariant_events: [{
+        _id: 'event-invariant-target-1',
+        checkId: targetCheckId,
+        kind: 'check',
+        action: 'check_or_repair_failed',
+        attempt: 2,
+        orderId: targetOrderId,
+        complaintId: targetComplaintId,
+        outcome: 'failed',
+        evidence: { orderId: targetOrderId, outcome: 'failed', rule: 'check_or_repair_failed', attempts: 2 },
+        createdAt
+      }, {
+        _id: 'event-invariant-other-1',
+        checkId: otherCheckId,
+        kind: 'check',
+        action: 'no_open_complaint_no_hold',
+        attempt: 0,
+        orderId: otherOrderId,
+        complaintId: 'complaint-invariant-other',
+        outcome: 'ok',
+        evidence: { orderId: otherOrderId, outcome: 'ok', rule: 'consistent', attempts: 0 },
+        createdAt
+      }],
+      invariant_worker_state: [{
+        _id: 'default',
+        openCursor: targetComplaintId,
+        heldCursor: targetOrderId,
+        capacityAlarm: false,
+        capacityAlarmAt: null,
+        legacyHeldAlarm: false,
+        legacyHeldBacklog: 0,
+        failClosed: false,
+        timedOut: true,
+        timeBudgetMs: 50000,
+        opsUsed: 7,
+        openBacklog: 3,
+        heldBacklog: 4,
+        updatedAt: createdAt
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].summary = { policyVersion: 0 }
+
+    const checksBefore = structuredClone(fx.invariant_checks)
+    const eventsBefore = structuredClone(fx.invariant_events)
+    const stateBefore = structuredClone(fx.invariant_worker_state)
+    const targetCheckIds = checksBefore
+      .filter(row => row.targetId === targetOrderId || row.complaintId === targetComplaintId)
+      .map(row => row._id)
+    const targetEventsBefore = eventsBefore.filter(row =>
+      targetCheckIds.includes(row.checkId) || row.orderId === targetOrderId || row.complaintId === targetComplaintId)
+    const otherChecksBefore = checksBefore.filter(row => !targetCheckIds.includes(row._id))
+    const otherEventsBefore = eventsBefore.filter(row => !targetEventsBefore.some(target => target._id === row._id))
+
+    await runPhase(fx, { docBudget: 500, batchSize: 50 })
+
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.deletion_requests[0].execution.policyVersion).toBe(MATRIX_VERSION)
+    expect(fx.deletion_requests[0].execution.retained).toEqual(expect.arrayContaining([
+      'invariant_checks:state_machine_and_root_evidence_retained_unchanged_no_direct_pii',
+      'invariant_events:append_only_audit_retained_unchanged_no_direct_pii',
+      'invariant_worker_state:global_recovery_singleton_retained_unchanged'
+    ]))
+    expect(fx.invariant_checks.filter(row => targetCheckIds.includes(row._id))).toEqual(
+      checksBefore.filter(row => targetCheckIds.includes(row._id))
+    )
+    expect(fx.invariant_events.filter(row => targetEventsBefore.some(target => target._id === row._id))).toEqual(
+      targetEventsBefore
+    )
+    expect(fx.invariant_checks.filter(row => !targetCheckIds.includes(row._id))).toEqual(otherChecksBefore)
+    expect(fx.invariant_events.filter(row => !targetEventsBefore.some(target => target._id === row._id))).toEqual(
+      otherEventsBefore
+    )
+    expect(fx.invariant_checks).toEqual(checksBefore)
+    expect(fx.invariant_events).toEqual(eventsBefore)
+    expect(fx.invariant_worker_state).toEqual(stateBefore)
+
+    const forbiddenPiiFields = /^(openid|userOpenid|masterOpenid|fromOpenid|phone|userPhone|masterPhone|name|userName|masterName|address|addressDetail|location|fileID|content|handleNote|operator)$/i
+    for (const collection of [fx.invariant_checks, fx.invariant_events, fx.invariant_worker_state]) {
+      for (const row of collection) {
+        expect(Object.keys(row).filter(field => forbiddenPiiFields.test(field))).toEqual([])
+      }
+    }
+    const serialized = JSON.stringify({
+      checks: fx.invariant_checks,
+      events: fx.invariant_events,
+      state: fx.invariant_worker_state
+    })
+    expect(serialized).not.toContain(TARGET)
+    expect(serialized).not.toContain('13800138000')
+    expect(serialized).not.toContain('目标用户')
+    expect(serialized).not.toContain('目标地址')
+    for (const collection of ['invariant_checks', 'invariant_events', 'invariant_worker_state']) {
+      for (const field of ['openid', 'userOpenid', 'masterOpenid', 'fromOpenid', 'phone']) {
+        expect((await db.collection(collection).where({ [field]: TARGET }).count()).total).toBe(0)
+      }
+    }
+  })
+
+  test('删除后过期 lease 可恢复,同一 check 不丢且确定性事件不重放', async () => {
+    const orderId = 'order-invariant-recover'
+    const checkId = invariant.makeCheckId(orderId)
+    const seedEventId = invariant.makeEventId({
+      checkId, kind: 'seed', action: 'seed_held_order', attempt: 0
+    })
+    const fx = baseFx({
+      orders: [{
+        _id: orderId,
+        userOpenid: TARGET,
+        masterOpenid: 'master-other',
+        status: 'completed',
+        disputeHold: true,
+        disputeHoldUpdatedAt: new Date(),
+        photos: []
+      }],
+      invariant_checks: [{
+        _id: checkId,
+        kind: 'dispute_hold',
+        targetType: 'order',
+        targetId: orderId,
+        complaintId: '',
+        status: 'leased',
+        nextCheckAt: new Date(0),
+        nextRetryAt: invariant.FAR_FUTURE,
+        leaseUntil: new Date(0),
+        leaseOwner: 'dead-worker',
+        attempts: 0,
+        lastCheckedAt: null,
+        lastError: '',
+        lastOutcome: '',
+        evidence: null,
+        enqueueReason: 'seed_held_order',
+        createdAt: new Date('2026-08-20T00:00:00Z'),
+        updatedAt: new Date('2026-08-20T00:00:00Z')
+      }],
+      invariant_events: [{
+        _id: seedEventId,
+        checkId,
+        kind: 'seed',
+        action: 'seed_held_order',
+        attempt: 0,
+        orderId,
+        complaintId: '',
+        outcome: 'ok',
+        evidence: null,
+        createdAt: new Date('2026-08-20T00:00:00Z')
+      }],
+      invariant_worker_state: [{
+        _id: 'default', openCursor: 'complaint-resume-root', heldCursor: orderId,
+        opsUsed: 9, updatedAt: new Date('2026-08-20T00:00:00Z')
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    const stateBeforeDeletion = structuredClone(fx.invariant_worker_state)
+
+    await runPhase(fx, { docBudget: 500, batchSize: 50 })
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.invariant_worker_state).toEqual(stateBeforeDeletion)
+    expect(fx.invariant_checks.filter(row => row._id === checkId)).toHaveLength(1)
+    expect(fx.invariant_events.filter(row => row._id === seedEventId)).toHaveLength(1)
+
+    const first = await invariant.runWorker({
+      db: fakeDb(fx), log: { info() {}, warn() {}, error() {} },
+      owner: 'invariantWorker', batchSize: 20, seedPages: 1
+    })
+    expect(first.leasesRecovered).toBe(1)
+    expect(fx.orders[0].disputeHold).toBe(false)
+    expect(fx.invariant_checks.filter(row => row._id === checkId)).toHaveLength(1)
+    expect(fx.invariant_checks[0]).toMatchObject({
+      targetId: orderId, status: 'settled', lastOutcome: 'clear_hold', leaseOwner: ''
+    })
+    const repairEventsAfterFirst = fx.invariant_events.filter(row =>
+      row.checkId === checkId && row.kind === 'repair' && row.outcome === 'clear_hold')
+    expect(repairEventsAfterFirst).toHaveLength(1)
+
+    await invariant.runWorker({
+      db: fakeDb(fx), log: { info() {}, warn() {}, error() {} },
+      owner: 'invariantWorker', batchSize: 20, seedPages: 1
+    })
+    expect(fx.invariant_checks.filter(row => row._id === checkId)).toHaveLength(1)
+    expect(fx.invariant_events.filter(row =>
+      row.checkId === checkId && row.kind === 'repair' && row.outcome === 'clear_hold')).toHaveLength(1)
+    expect(fx.invariant_events.filter(row => row._id === seedEventId)).toHaveLength(1)
   })
 })
 
@@ -855,13 +1226,44 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
 
   test('文件删除失败后重置身份游标,重试能 executed', async () => {
     const photo = 'cloud://env/orders/' + TARGET + '/fail.jpg'
+    const checkId = invariant.makeCheckId('ord-fail')
     const fx = baseFx({
       users: [],
-      orders: [{ _id: 'ord-fail', userOpenid: TARGET, status: 'completed', photos: [photo] }]
+      orders: [{ _id: 'ord-fail', userOpenid: TARGET, status: 'completed', photos: [photo] }],
+      invariant_checks: [{
+        _id: checkId,
+        kind: 'dispute_hold',
+        targetType: 'order',
+        targetId: 'ord-fail',
+        complaintId: '',
+        status: 'settled',
+        nextCheckAt: new Date(0),
+        nextRetryAt: invariant.FAR_FUTURE,
+        leaseUntil: new Date(0),
+        leaseOwner: '',
+        attempts: 0,
+        lastOutcome: 'ok'
+      }],
+      invariant_events: [{
+        _id: 'event-fail-retained',
+        checkId,
+        kind: 'check',
+        action: 'no_open_complaint_no_hold',
+        attempt: 0,
+        orderId: 'ord-fail',
+        complaintId: '',
+        outcome: 'ok',
+        createdAt: new Date('2026-08-20T00:00:00Z')
+      }]
     })
     const db = fakeDb(fx)
     const prepared = await seedSubject(db)
     fx.deletion_requests[0].subjectId = prepared.subjectId
+    const invariantBefore = structuredClone({
+      checks: fx.invariant_checks,
+      events: fx.invariant_events,
+      state: fx.invariant_worker_state
+    })
     let shouldFail = true
     const run = async () => {
       const deleted = []
@@ -884,7 +1286,13 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
       scanKey: 'upload_logs.openid',
       afterId: null
     })
+    expect(fx.deletion_requests[0].failedOps).toEqual(['order photos'])
     expect(fx.orders[0].userOpenid).toBe(TARGET)
+    expect({
+      checks: fx.invariant_checks,
+      events: fx.invariant_events,
+      state: fx.invariant_worker_state
+    }).toEqual(invariantBefore)
     shouldFail = false
     let rounds = 0
     while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
@@ -893,6 +1301,28 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     }
     expect(fx.deletion_requests[0].status).toBe('executed')
     expect(fx.orders[0].userOpenid).toBe(prepared.subjectId)
+    expect(fx.deletion_requests[0].execution.policyVersion).toBe(MATRIX_VERSION)
+    expect({
+      checks: fx.invariant_checks,
+      events: fx.invariant_events,
+      state: fx.invariant_worker_state
+    }).toEqual(invariantBefore)
+
+    const executedSnapshot = structuredClone({
+      order: fx.orders[0],
+      ticket: fx.deletion_requests[0],
+      invariant: invariantBefore
+    })
+    await run()
+    expect({
+      order: fx.orders[0],
+      ticket: fx.deletion_requests[0],
+      invariant: {
+        checks: fx.invariant_checks,
+        events: fx.invariant_events,
+        state: fx.invariant_worker_state
+      }
+    }).toEqual(executedSnapshot)
   })
 
   test('超过 1000 条 media_checks 按宿主分页清空,cleanupPending 不计残留', async () => {
