@@ -6,7 +6,7 @@
   "state": "in_progress",
   "updatedAt": "2026-08-23T11:11:25.000Z",
   "branch": "codex/t004-invariant-worker",
-  "head": "af48a71",
+  "head": "04706ee",
   "model": "xai-oauth / grok-4.6",
   "current": { "id": "C2b", "summary": "D5-leftover-atomic 离线已修；C2/C2b 仍 blocked" },
   "next": "独立审查 leftover 同事务 claim+TRIAGE；C2/C2b 待预发布 P95",

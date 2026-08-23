@@ -1,7 +1,7 @@
 # T0-04 STATUS
 
 - model: `xai-oauth / grok-4.6`
-- state: `in_progress`（C2/C2b blocked；af48a71/4a51150 不再可验收；不声称 passed/merge）
+- state: `in_progress`（C2/C2b blocked @ 04706ee；af48a71/4a51150 不再可验收；不声称 passed/merge）
 - current: D5-leftover-atomic 离线已修；C2b blocked
 - next: 独立审查 leftover 同事务 claim+TRIAGE
 - blockers: C2b 缺预发布 5 分钟 P95
