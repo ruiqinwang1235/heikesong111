@@ -471,18 +471,58 @@ async function ensureOutboxEvent(db, order) {
   }
 }
 
+function isOrderNotifiable(order) {
+  return !!(order && order.status === 'published')
+}
+
 async function releaseOrderOutbox(db, order) {
-  if (!isPublicApproved(order, TARGET_TYPE.ORDER)) return { released: false, reason: 'target_not_approved' }
-  const eventId = makeOutboxEventId({ eventType: 'order.new_notification', targetId: order._id, targetVersion: order.moderationVersion })
+  if (!order || !isPublicApproved(order, TARGET_TYPE.ORDER)) {
+    return { released: false, reason: 'target_not_approved' }
+  }
+  if (!isOrderNotifiable(order)) {
+    return { released: false, reason: 'order_not_releasable' }
+  }
+  let current
+  try {
+    current = await getTarget(db, TARGET_TYPE.ORDER, order._id)
+  } catch (e) {
+    return { released: false, reason: 'order_reread_failed' }
+  }
+  if (!current || !isPublicApproved(current, TARGET_TYPE.ORDER)) {
+    return { released: false, reason: 'target_not_approved' }
+  }
+  if (!isOrderNotifiable(current)) {
+    return { released: false, reason: 'order_not_releasable' }
+  }
+  const targetVersion = getTargetVersion(current, TARGET_TYPE.ORDER)
+  if (!targetVersion || targetVersion !== getTargetVersion(order, TARGET_TYPE.ORDER)) {
+    return { released: false, reason: 'target_version_changed' }
+  }
+  const eventId = makeOutboxEventId({
+    eventType: 'order.new_notification',
+    targetId: current._id,
+    targetVersion
+  })
   const release = await db.collection('outbox_events').where({
     _id: eventId,
-    targetVersion: order.moderationVersion,
-    status: db.command.in(['blocked_moderation', 'voided'])
-  }).update({ data: { status: 'released', releasedAt: db.serverDate(), cancelReason: '', updatedAt: db.serverDate() } })
+    targetId: current._id,
+    targetVersion,
+    status: 'blocked_moderation'
+  }).update({
+    data: {
+      status: 'released',
+      releasedAt: db.serverDate(),
+      cancelReason: '',
+      updatedAt: db.serverDate()
+    }
+  })
   if (release.stats && release.stats.updated === 1) return { released: true, eventId, duplicate: false }
   const event = await getById(db, 'outbox_events', eventId)
-  if (event && event.status === 'released') return { released: true, eventId, duplicate: true }
-  return { released: false, eventId, reason: 'release_not_persisted' }
+  if (event && event.status === 'released' && event.targetVersion === targetVersion) {
+    return { released: true, eventId, duplicate: true }
+  }
+  if (event && event.status === 'voided') return { released: false, eventId, reason: 'voided' }
+  return { released: false, eventId, reason: event ? event.status : 'release_not_persisted' }
 }
 
 async function cancelOrderOutbox(db, order, reason) {
@@ -1432,6 +1472,30 @@ async function migrateLegacyMediaChecks(db, cloud, options = {}) {
   return result
 }
 
+function isLeaseExpired(lease, nowMs) {
+  if (!lease) return true
+  const expires = asDate(lease.expiresAt)
+  if (!expires) return true
+  return expires.getTime() < nowMs
+}
+
+// 回收条件必须钉死“读到的那份 lease token”(status + owner + expiresAt)。
+// 只用 status 会让陈旧 worker 把已经换了新 lease 的文档覆盖掉。
+function expiredLeaseWhere(base, lease, field) {
+  const filter = Object.assign({}, base)
+  if (!lease) {
+    filter[field] = null
+    return filter
+  }
+  filter[field + '.owner'] = lease.owner
+  filter[field + '.expiresAt'] = lease.expiresAt
+  return filter
+}
+
+function updateHit(result) {
+  return !!(result && result.stats && result.stats.updated === 1)
+}
+
 async function recoverExpiredLeases(db, nowMs, log, options = {}) {
   const limit = Math.max(1, Math.min(100, Number(options.limit) || 100))
   const deadline = options.deadline || (nowMs + Math.max(1, Number(options.timeBudgetMs) || 5000))
@@ -1449,12 +1513,23 @@ async function recoverExpiredLeases(db, nowMs, log, options = {}) {
   for (const job of jobPage.data) {
     if (Date.now() >= deadline) break
     jobScanned++
-    const expires = job.lease && asDate(job.lease.expiresAt)
-    if (!expires || expires.getTime() >= nowMs) continue
-    result.jobs++
-    await markUnknown(db, job, new Error('submission lease expired; external outcome unknown')).catch(e => {
+    if (!isLeaseExpired(job.lease, nowMs)) continue
+    try {
+      const update = await db.collection('moderation_jobs').where(
+        expiredLeaseWhere({ _id: job._id, status: JOB_STATUS.SUBMITTING }, job.lease, 'lease')
+      ).update({
+        data: {
+          status: JOB_STATUS.UNKNOWN,
+          lastError: 'submission lease expired; external outcome unknown',
+          nextRetryAt: null,
+          lease: null,
+          updatedAt: db.serverDate()
+        }
+      })
+      if (updateHit(update)) result.jobs++
+    } catch (e) {
       if (log) log.error('moderation lease recovery failed', { jobId: job._id }, e)
-    })
+    }
   }
   result.jobCursor = jobScanned === jobPage.data.length ? jobPage.next : (jobScanned ? jobPage.data[jobScanned - 1]._id : result.jobCursor)
 
@@ -1464,15 +1539,13 @@ async function recoverExpiredLeases(db, nowMs, log, options = {}) {
   for (const capture of callbackPage.data) {
     if (Date.now() >= deadline) break
     callbackScanned++
-    const expires = capture.lease && asDate(capture.lease.expiresAt)
-    if (expires && expires.getTime() >= nowMs) continue
+    if (!isLeaseExpired(capture.lease, nowMs)) continue
     const attempts = Number(capture.attempts) || 0
     const status = attempts >= MAX_ATTEMPTS ? 'dead_letter' : 'queued'
     try {
-      await db.collection('moderation_callback_inbox').where({
-        _id: capture._id,
-        status: 'processing'
-      }).update({
+      const update = await db.collection('moderation_callback_inbox').where(
+        expiredLeaseWhere({ _id: capture._id, status: 'processing' }, capture.lease, 'lease')
+      ).update({
         data: {
           status,
           lastError: status === 'dead_letter' ? 'callback processing lease expired' : 'callback processing lease expired; retrying',
@@ -1481,9 +1554,13 @@ async function recoverExpiredLeases(db, nowMs, log, options = {}) {
           updatedAt: db.serverDate()
         }
       })
-    } catch (e) {}
-    if (status === 'dead_letter') result.deadLettered++
-    else result.callbacks++
+      if (updateHit(update)) {
+        if (status === 'dead_letter') result.deadLettered++
+        else result.callbacks++
+      }
+    } catch (e) {
+      if (log) log.error('moderation callback lease recovery failed', { captureId: capture._id }, e)
+    }
   }
   result.callbackCursor = callbackScanned === callbackPage.data.length ? callbackPage.next : (callbackScanned ? callbackPage.data[callbackScanned - 1]._id : result.callbackCursor)
   if (Date.now() >= deadline) return result
@@ -1495,22 +1572,29 @@ async function recoverExpiredLeases(db, nowMs, log, options = {}) {
   for (const job of cleanupPage.data) {
     if (Date.now() >= deadline) break
     cleanupScanned++
-    const expires = job.cleanupLease && asDate(job.cleanupLease.expiresAt)
-    if (expires && expires.getTime() >= nowMs) continue
-    await db.collection('moderation_jobs').where({
-      _id: job._id,
-      cleanupPending: true,
-      cleanupState: 'submitted'
-    }).update({ data: {
-      cleanupState: 'unknown',
-      cleanupLease: null,
-      cleanupNextRetryAt: null,
-      manualReviewRequired: true,
-      cleanupLastError: 'cleanup lease expired; external outcome unknown',
-      updatedAt: db.serverDate()
-    } }).catch(() => {})
-    result.cleanups++
-    result.deadLettered++
+    if (!isLeaseExpired(job.cleanupLease, nowMs)) continue
+    try {
+      const update = await db.collection('moderation_jobs').where(
+        expiredLeaseWhere({
+          _id: job._id,
+          cleanupPending: true,
+          cleanupState: 'submitted'
+        }, job.cleanupLease, 'cleanupLease')
+      ).update({ data: {
+        cleanupState: 'unknown',
+        cleanupLease: null,
+        cleanupNextRetryAt: null,
+        manualReviewRequired: true,
+        cleanupLastError: 'cleanup lease expired; external outcome unknown',
+        updatedAt: db.serverDate()
+      } })
+      if (updateHit(update)) {
+        result.cleanups++
+        result.deadLettered++
+      }
+    } catch (e) {
+      if (log) log.error('moderation cleanup lease recovery failed', { jobId: job._id }, e)
+    }
   }
   result.cleanupCursor = cleanupScanned === cleanupPage.data.length ? cleanupPage.next : (cleanupScanned ? cleanupPage.data[cleanupScanned - 1]._id : result.cleanupCursor)
   return result

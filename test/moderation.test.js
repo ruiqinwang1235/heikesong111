@@ -434,6 +434,288 @@ describe('死信复核与人工决定', () => {
   })
 })
 
+function wrapDbBeforeUpdate(db, onUpdate) {
+  const orig = db.collection.bind(db)
+  db.collection = (name) => {
+    const col = orig(name)
+    const origWhere = col.where.bind(col)
+    col.where = (filter) => {
+      const query = origWhere(filter)
+      const origUpdate = query.update.bind(query)
+      query.update = async (payload) => {
+        onUpdate(name, filter, payload)
+        return origUpdate(payload)
+      }
+      return query
+    }
+    return col
+  }
+  return db
+}
+
+function outboxIdFor(orderId, version = 1) {
+  return moderation.makeOutboxEventId({
+    eventType: 'order.new_notification', targetId: orderId, targetVersion: version
+  })
+}
+
+describe('过期租约回收 fail-closed', () => {
+  test('过期 submit lease 按读到的 owner+expiresAt 回收,计数只在命中时增加', async () => {
+    const nowMs = Date.now()
+    const expired = new Date(nowMs - 1000)
+    const fx = {
+      moderation_jobs: [{
+        _id: 'job-expired', status: 'submitting',
+        lease: { owner: 'old-worker', expiresAt: expired }
+      }, {
+        _id: 'job-live', status: 'submitting',
+        lease: { owner: 'live-worker', expiresAt: new Date(nowMs + 60000) }
+      }],
+      moderation_callback_inbox: [],
+      moderation_worker_state: []
+    }
+    const recovered = await moderation.recoverExpiredLeases(fakeDb(fx), nowMs, silentLog(), {
+      deadline: nowMs + 10000
+    })
+    expect(recovered.jobs).toBe(1)
+    expect(fx.moderation_jobs[0].status).toBe('unknown')
+    expect(fx.moderation_jobs[0].lease).toBe(null)
+    expect(fx.moderation_jobs[1].status).toBe('submitting')
+    expect(fx.moderation_jobs[1].lease.owner).toBe('live-worker')
+  })
+
+  test('陈旧 submit 读之后新 lease 已建立则回收 0 命中,不能覆盖新 owner', async () => {
+    const nowMs = Date.now()
+    const expired = new Date(nowMs - 5000)
+    const fresh = new Date(nowMs + 120000)
+    const fx = {
+      moderation_jobs: [{
+        _id: 'job-race', status: 'submitting',
+        lease: { owner: 'old-worker', expiresAt: expired }
+      }],
+      moderation_callback_inbox: []
+    }
+    const db = wrapDbBeforeUpdate(fakeDb(fx), (name, filter) => {
+      if (name === 'moderation_jobs' && filter.status === 'submitting' && filter['lease.owner'] === 'old-worker') {
+        fx.moderation_jobs[0].lease = { owner: 'new-worker', expiresAt: fresh }
+      }
+    })
+    const recovered = await moderation.recoverExpiredLeases(db, nowMs, silentLog(), { deadline: nowMs + 10000 })
+    expect(recovered.jobs).toBe(0)
+    expect(fx.moderation_jobs[0].status).toBe('submitting')
+    expect(fx.moderation_jobs[0].lease.owner).toBe('new-worker')
+    expect(fx.moderation_jobs[0].lease.expiresAt.getTime()).toBe(fresh.getTime())
+  })
+
+  test('陈旧 callback 读之后新 lease 已建立则不能把 processing 打回 queued', async () => {
+    const nowMs = Date.now()
+    const expired = new Date(nowMs - 5000)
+    const fresh = new Date(nowMs + 120000)
+    const fx = {
+      moderation_jobs: [],
+      moderation_callback_inbox: [{
+        _id: 'cap-race', status: 'processing', attempts: 1,
+        lease: { owner: 'old-worker', expiresAt: expired }
+      }]
+    }
+    const db = wrapDbBeforeUpdate(fakeDb(fx), (name, filter) => {
+      if (name === 'moderation_callback_inbox' && filter.status === 'processing' && filter['lease.owner'] === 'old-worker') {
+        fx.moderation_callback_inbox[0].lease = { owner: 'new-worker', expiresAt: fresh }
+      }
+    })
+    const recovered = await moderation.recoverExpiredLeases(db, nowMs, silentLog(), { deadline: nowMs + 10000 })
+    expect(recovered.callbacks).toBe(0)
+    expect(recovered.deadLettered).toBe(0)
+    expect(fx.moderation_callback_inbox[0].status).toBe('processing')
+    expect(fx.moderation_callback_inbox[0].lease.owner).toBe('new-worker')
+  })
+
+  test('过期 callback lease 命中后才计入 recovered/dead_letter', async () => {
+    const nowMs = Date.now()
+    const expired = new Date(nowMs - 1000)
+    const fx = {
+      moderation_jobs: [],
+      moderation_callback_inbox: [{
+        _id: 'cap-expired', status: 'processing', attempts: 5,
+        lease: { owner: 'old-worker', expiresAt: expired }
+      }, {
+        _id: 'cap-retry', status: 'processing', attempts: 1,
+        lease: { owner: 'old-worker', expiresAt: expired }
+      }]
+    }
+    const recovered = await moderation.recoverExpiredLeases(fakeDb(fx), nowMs, silentLog(), {
+      deadline: nowMs + 10000
+    })
+    expect(recovered.deadLettered).toBe(1)
+    expect(recovered.callbacks).toBe(1)
+    expect(fx.moderation_callback_inbox[0].status).toBe('dead_letter')
+    expect(fx.moderation_callback_inbox[1].status).toBe('queued')
+    expect(fx.moderation_callback_inbox[1].lease).toBe(null)
+  })
+
+  test('陈旧 cleanup 读之后新 cleanupLease 已建立则不能标 unknown', async () => {
+    const nowMs = Date.now()
+    const expired = new Date(nowMs - 5000)
+    const fresh = new Date(nowMs + 120000)
+    const fx = {
+      moderation_jobs: [{
+        _id: 'cleanup-race', status: 'risky', cleanupPending: true, cleanupState: 'submitted',
+        cleanupLease: { owner: 'old-cleanup', expiresAt: expired }
+      }],
+      moderation_callback_inbox: []
+    }
+    const db = wrapDbBeforeUpdate(fakeDb(fx), (name, filter) => {
+      if (name === 'moderation_jobs' && filter.cleanupState === 'submitted' && filter['cleanupLease.owner'] === 'old-cleanup') {
+        fx.moderation_jobs[0].cleanupLease = { owner: 'new-cleanup', expiresAt: fresh }
+      }
+    })
+    const recovered = await moderation.recoverExpiredLeases(db, nowMs, silentLog(), { deadline: nowMs + 10000 })
+    expect(recovered.cleanups).toBe(0)
+    expect(recovered.deadLettered).toBe(0)
+    expect(fx.moderation_jobs[0].cleanupState).toBe('submitted')
+    expect(fx.moderation_jobs[0].cleanupLease.owner).toBe('new-cleanup')
+  })
+
+  test('过期 cleanup lease 命中才计入 cleanups/deadLettered', async () => {
+    const nowMs = Date.now()
+    const expired = new Date(nowMs - 1000)
+    const fx = {
+      moderation_jobs: [{
+        _id: 'cleanup-expired', status: 'risky', cleanupPending: true, cleanupState: 'submitted',
+        cleanupLease: { owner: 'cleanup-worker', expiresAt: expired }
+      }],
+      moderation_callback_inbox: []
+    }
+    const recovered = await moderation.recoverExpiredLeases(fakeDb(fx), nowMs, silentLog(), {
+      deadline: nowMs + 10000
+    })
+    expect(recovered.cleanups).toBe(1)
+    expect(recovered.deadLettered).toBe(1)
+    expect(fx.moderation_jobs[0].cleanupState).toBe('unknown')
+    expect(fx.moderation_jobs[0].cleanupLease).toBe(null)
+    expect(fx.moderation_jobs[0].manualReviewRequired).toBe(true)
+  })
+})
+
+describe('outbox 释放 fail-closed', () => {
+  test('voided/撤单事件不能重新释放', async () => {
+    const eventId = outboxIdFor('o-void')
+    const order = {
+      _id: 'o-void', status: STATUS.PUBLISHED,
+      moderationState: 'approved', moderationVersion: 1, moderationApprovedVersion: 1
+    }
+    const fx = {
+      orders: [order],
+      outbox_events: [{
+        _id: eventId, eventId, targetId: 'o-void', targetVersion: 1, status: 'voided',
+        cancelReason: 'order withdrawn'
+      }]
+    }
+    const released = await moderation.releaseOrderOutbox(fakeDb(fx), order)
+    expect(released.released).toBe(false)
+    expect(released.reason).toBe('voided')
+    expect(fx.outbox_events[0].status).toBe('voided')
+  })
+
+  test('订单已取消时即使 outbox 仍 blocked 也不能释放', async () => {
+    const eventId = outboxIdFor('o-cancel')
+    const order = {
+      _id: 'o-cancel', status: STATUS.CANCELLED,
+      moderationState: 'approved', moderationVersion: 1, moderationApprovedVersion: 1
+    }
+    const fx = {
+      orders: [order],
+      outbox_events: [{
+        _id: eventId, eventId, targetId: 'o-cancel', targetVersion: 1, status: 'blocked_moderation'
+      }]
+    }
+    const released = await moderation.releaseOrderOutbox(fakeDb(fx), order)
+    expect(released.released).toBe(false)
+    expect(released.reason).toBe('order_not_releasable')
+    expect(fx.outbox_events[0].status).toBe('blocked_moderation')
+  })
+
+  test('仅 published + blocked_moderation 才释放;已 released 幂等', async () => {
+    const eventId = outboxIdFor('o-ok')
+    const order = {
+      _id: 'o-ok', status: STATUS.PUBLISHED,
+      moderationState: 'approved', moderationVersion: 1, moderationApprovedVersion: 1
+    }
+    const fx = {
+      orders: [order],
+      outbox_events: [{
+        _id: eventId, eventId, targetId: 'o-ok', targetVersion: 1, status: 'blocked_moderation'
+      }]
+    }
+    const db = fakeDb(fx)
+    const first = await moderation.releaseOrderOutbox(db, order)
+    expect(first.released).toBe(true)
+    expect(first.duplicate).toBe(false)
+    expect(fx.outbox_events[0].status).toBe('released')
+    const second = await moderation.releaseOrderOutbox(db, order)
+    expect(second.released).toBe(true)
+    expect(second.duplicate).toBe(true)
+    expect(fx.outbox_events[0].status).toBe('released')
+  })
+
+  test('cancel 后 recompute 不能把 voided 事件重新释放', async () => {
+    const textId = moderation.makeModerationJobId({
+      targetType: 'order', targetId: 'o-x', targetVersion: 1, assetKey: 'text', slot: 'body'
+    })
+    const eventId = outboxIdFor('o-x')
+    const fx = {
+      orders: [{
+        _id: 'o-x', status: STATUS.CANCELLED, desc: '不制冷',
+        moderationState: 'pending', moderationVersion: 1, moderationApprovedVersion: null,
+        moderationJobIds: [textId]
+      }],
+      moderation_jobs: [
+        { _id: textId, status: 'pass', targetType: 'order', targetId: 'o-x', targetVersion: 1 }
+      ],
+      outbox_events: [{
+        _id: eventId, eventId, targetId: 'o-x', targetVersion: 1, status: 'voided',
+        cancelReason: 'order withdrawn'
+      }]
+    }
+    const recomputed = await moderation.recomputeTarget(fakeDb(fx), 'order', 'o-x', 1, silentLog())
+    expect(fx.outbox_events[0].status).toBe('voided')
+    expect(moderation.isPublicApproved(fx.orders[0], 'order')).toBe(false)
+    expect(recomputed.error).toBe('outbox_release_failed')
+    expect(fx.orders[0].moderationState).not.toBe('approved')
+  })
+
+  test('recompute 批准与撤单交错:voided 后不得释放且回滚可见性', async () => {
+    const textId = moderation.makeModerationJobId({
+      targetType: 'order', targetId: 'o-race', targetVersion: 1, assetKey: 'text', slot: 'body'
+    })
+    const eventId = outboxIdFor('o-race')
+    const fx = {
+      orders: [{
+        _id: 'o-race', status: STATUS.PUBLISHED, desc: '外机不转',
+        moderationState: 'pending', moderationVersion: 1, moderationApprovedVersion: null,
+        moderationJobIds: [textId]
+      }],
+      moderation_jobs: [
+        { _id: textId, status: 'pass', targetType: 'order', targetId: 'o-race', targetVersion: 1 }
+      ],
+      outbox_events: [{
+        _id: eventId, eventId, targetId: 'o-race', targetVersion: 1, status: 'blocked_moderation'
+      }]
+    }
+    const db = wrapDbBeforeUpdate(fakeDb(fx), (name, filter, payload) => {
+      if (name === 'outbox_events' && payload && payload.data && payload.data.status === 'released') {
+        fx.orders[0].status = STATUS.CANCELLED
+        fx.outbox_events[0].status = 'voided'
+        fx.outbox_events[0].cancelReason = 'order withdrawn'
+      }
+    })
+    const recomputed = await moderation.recomputeTarget(db, 'order', 'o-race', 1, silentLog())
+    expect(fx.outbox_events[0].status).toBe('voided')
+    expect(moderation.isPublicApproved(fx.orders[0], 'order')).toBe(false)
+    expect(recomputed.error).toBe('outbox_release_failed')
+  })
+})
+
 describe('listing 末图违规自动下架', () => {
   test('最后一张 risky 摘光后在售商品下架', async () => {
     const fileID = 'cloud://env.x/listings/m1/only.jpg'
