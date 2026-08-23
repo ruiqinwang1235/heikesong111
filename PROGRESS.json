@@ -5,9 +5,9 @@
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
   "state": "in_progress",
-  "updatedAt": "2026-08-23T11:00:48.428Z",
+  "updatedAt": "2026-08-23T11:01:03.091Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "2bdc91d",
+  "head": "df51899",
   "current": {
     "id": "C5",
     "summary": "typed *IsSubject cursor; no raw OPENID/fileID on recoverable state"
