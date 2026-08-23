@@ -5,9 +5,9 @@
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
   "state": "passed",
-  "updatedAt": "2026-08-23T11:14:01.366Z",
+  "updatedAt": "2026-08-23T11:14:11.668Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "78b1d08",
+  "head": "e1ae4f5",
   "current": {
     "id": "C5",
     "summary": "typed afterIds + exact-value persist scan; zero-budget no escrow read"
