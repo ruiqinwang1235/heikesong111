@@ -469,6 +469,35 @@ function outboxIdFor(orderId, version = 1) {
   })
 }
 
+function passingOrderFixture(orderId, options = {}) {
+  const jobId = moderation.makeModerationJobId({
+    targetType: 'order', targetId: orderId, targetVersion: 1, assetKey: 'text', slot: 'body'
+  })
+  const eventId = outboxIdFor(orderId)
+  return {
+    orders: [{
+      _id: orderId,
+      status: options.status || STATUS.PUBLISHED,
+      moderationState: options.moderationState || 'pending',
+      moderationVersion: 1,
+      moderationApprovedVersion: options.moderationApprovedVersion === undefined
+        ? null : options.moderationApprovedVersion,
+      moderationJobIds: [jobId]
+    }],
+    moderation_jobs: [{
+      _id: jobId, status: 'pass', targetType: 'order', targetId: orderId, targetVersion: 1
+    }],
+    outbox_events: [{
+      _id: eventId,
+      eventId,
+      targetType: 'order',
+      targetId: orderId,
+      targetVersion: 1,
+      status: options.eventStatus || 'blocked_moderation'
+    }]
+  }
+}
+
 describe('过期租约回收 fail-closed', () => {
   test('过期 submit lease 按读到的 owner+expiresAt 回收,计数只在命中时增加', async () => {
     const nowMs = Date.now()
@@ -608,6 +637,120 @@ describe('过期租约回收 fail-closed', () => {
 })
 
 describe('outbox 释放 fail-closed', () => {
+  afterEach(() => {
+    delete global.__failCommit
+    delete global.__failCommitAfterApply
+  })
+
+  test('正常 recompute 在单一事务中同时批准 order 并释放 outbox', async () => {
+    const fx = passingOrderFixture('o-atomic')
+    let beforeRelease
+    const db = wrapDbBeforeUpdate(fakeDb(fx), (name, filter, payload) => {
+      if (name === 'outbox_events' && payload && payload.data && payload.data.status === 'released') {
+        beforeRelease = {
+          order: fx.orders[0].moderationState,
+          outbox: fx.outbox_events[0].status
+        }
+      }
+    })
+
+    const result = await moderation.recomputeTarget(db, 'order', 'o-atomic', 1, silentLog())
+
+    expect(beforeRelease).toEqual({ order: 'pending', outbox: 'blocked_moderation' })
+    expect(result.state).toBe('approved')
+    expect(result.outboxReleased).toBe(true)
+    expect(fx.orders[0].moderationState).toBe('approved')
+    expect(fx.orders[0].moderationApprovedVersion).toBe(1)
+    expect(fx.outbox_events[0].status).toBe('released')
+  })
+
+  test('commit-before-apply 持续失败保持 pending/blocked，解除故障后可重试收敛', async () => {
+    const fx = passingOrderFixture('o-before-apply')
+    const db = fakeDb(fx)
+    global.__failCommit = () => true
+
+    const failed = await moderation.recomputeTarget(db, 'order', 'o-before-apply', 1, silentLog())
+
+    expect(failed.error).toBe('outbox_release_failed')
+    expect(failed.retryable).toBe(true)
+    expect(fx.orders[0].moderationState).toBe('pending')
+    expect(fx.orders[0].moderationApprovedVersion).toBe(null)
+    expect(fx.outbox_events[0].status).toBe('blocked_moderation')
+
+    delete global.__failCommit
+    const retried = await moderation.recomputeTarget(db, 'order', 'o-before-apply', 1, silentLog())
+    expect(retried.state).toBe('approved')
+    expect(fx.orders[0].moderationState).toBe('approved')
+    expect(fx.outbox_events[0].status).toBe('released')
+  })
+
+  test('commit-after-apply 响应丢失时回读持久态，不将 order 补偿回 pending', async () => {
+    const fx = passingOrderFixture('o-after-apply')
+    const db = fakeDb(fx)
+    global.__failCommitAfterApply = true
+
+    const result = await moderation.recomputeTarget(db, 'order', 'o-after-apply', 1, silentLog())
+
+    expect(result.state).toBe('approved')
+    expect(result.outboxReleased).toBe(true)
+    expect(result.commitResponseUnknown).toBe(true)
+    expect(fx.orders[0].moderationState).toBe('approved')
+    expect(fx.orders[0].moderationApprovedVersion).toBe(1)
+    expect(fx.outbox_events[0].status).toBe('released')
+  })
+
+  test('历史 pending/released 分裂态可重试原子收敛，重复 recompute 幂等', async () => {
+    const fx = passingOrderFixture('o-split', { eventStatus: 'released' })
+    const db = fakeDb(fx)
+
+    const converged = await moderation.recomputeTarget(db, 'order', 'o-split', 1, silentLog())
+    const repeated = await moderation.recomputeTarget(db, 'order', 'o-split', 1, silentLog())
+
+    expect(converged.state).toBe('approved')
+    expect(converged.converged).toBe(true)
+    expect(repeated.state).toBe('approved')
+    expect(repeated.duplicate).toBe(true)
+    expect(fx.orders[0].moderationState).toBe('approved')
+    expect(fx.outbox_events).toHaveLength(1)
+    expect(fx.outbox_events[0].status).toBe('released')
+  })
+
+  test('jobs 在事务提交前变为 risky 时 TOCTOU 冲突不会释放', async () => {
+    const fx = passingOrderFixture('o-job-race')
+    const jobId = fx.moderation_jobs[0]._id
+    let flipped = false
+    const db = wrapDbBeforeUpdate(fakeDb(fx), async (name, filter, payload) => {
+      if (!flipped && name === 'orders' && payload && payload.data &&
+          payload.data.moderationState === 'approved') {
+        flipped = true
+        await db.collection('moderation_jobs').where({ _id: jobId }).update({
+          data: { status: 'risky' }
+        })
+      }
+    })
+
+    const result = await moderation.recomputeTarget(db, 'order', 'o-job-race', 1, silentLog())
+
+    expect(result.error).toBe('outbox_release_failed')
+    expect(fx.orders[0].moderationState).toBe('pending')
+    expect(fx.orders[0].moderationApprovedVersion).toBe(null)
+    expect(fx.outbox_events[0].status).toBe('blocked_moderation')
+  })
+
+  test('误引用其他目标的 pass job 不能批准或释放', async () => {
+    const fx = passingOrderFixture('o-misbound-job')
+    fx.moderation_jobs[0].targetId = 'another-order'
+
+    const result = await moderation.recomputeTarget(
+      fakeDb(fx), 'order', 'o-misbound-job', 1, silentLog()
+    )
+
+    expect(result.error).toBe('outbox_release_failed')
+    expect(fx.orders[0].moderationState).toBe('pending')
+    expect(fx.orders[0].moderationApprovedVersion).toBe(null)
+    expect(fx.outbox_events[0].status).toBe('blocked_moderation')
+  })
+
   test('voided/撤单事件不能重新释放', async () => {
     const eventId = outboxIdFor('o-void')
     const order = {
@@ -627,7 +770,7 @@ describe('outbox 释放 fail-closed', () => {
     expect(fx.outbox_events[0].status).toBe('voided')
   })
 
-  test('订单已取消时即使 outbox 仍 blocked 也不能释放', async () => {
+  test('订单已取消时即使 outbox 仍 blocked 也只能收敛为 voided', async () => {
     const eventId = outboxIdFor('o-cancel')
     const order = {
       _id: 'o-cancel', status: STATUS.CANCELLED,
@@ -642,7 +785,7 @@ describe('outbox 释放 fail-closed', () => {
     const released = await moderation.releaseOrderOutbox(fakeDb(fx), order)
     expect(released.released).toBe(false)
     expect(released.reason).toBe('order_not_releasable')
-    expect(fx.outbox_events[0].status).toBe('blocked_moderation')
+    expect(fx.outbox_events[0].status).toBe('voided')
   })
 
   test('仅 published + blocked_moderation 才释放;已 released 幂等', async () => {
@@ -729,7 +872,7 @@ describe('outbox 释放 fail-closed', () => {
     expect(recomputed.error).toBe('outbox_release_failed')
   })
 
-  test('事务提交前只取消订单且 outbox 仍 blocked 时不得释放', async () => {
+  test('事务提交前只取消订单时重读后只收敛 voided，不得释放', async () => {
     const eventId = outboxIdFor('o-toc')
     const order = {
       _id: 'o-toc', status: STATUS.PUBLISHED,
@@ -750,7 +893,7 @@ describe('outbox 释放 fail-closed', () => {
     })
     const released = await moderation.releaseOrderOutbox(db, order)
     expect(released.released).toBe(false)
-    expect(fx.outbox_events[0].status).toBe('blocked_moderation')
+    expect(fx.outbox_events[0].status).toBe('voided')
     expect(fx.outbox_events[0].status).not.toBe('released')
     expect(fx.orders[0].status).toBe(STATUS.CANCELLED)
   })

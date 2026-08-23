@@ -38,6 +38,7 @@ const MAX_ATTEMPTS = 5
 const LEASE_MS = 2 * 60 * 1000
 const CALLBACK_RETRY_MS = 60 * 1000
 const JOB_RETRY_BASE_MS = 30 * 1000
+const OUTBOX_RELEASE_ATTEMPTS = 2
 
 function stable(value) {
   if (Array.isArray(value)) return value.map(stable)
@@ -495,95 +496,230 @@ function txDate(tx, db) {
   return db.serverDate()
 }
 
-async function releaseOrderOutbox(db, order) {
-  if (!order || !isPublicApproved(order, TARGET_TYPE.ORDER)) {
-    return { released: false, reason: 'target_not_approved' }
+async function orderStateFromJobs(db, order) {
+  const ids = Array.isArray(order && order.moderationJobIds) ? order.moderationJobIds : []
+  const targetVersion = getTargetVersion(order, TARGET_TYPE.ORDER)
+  const jobs = []
+  for (const id of ids) {
+    const job = await getById(db, 'moderation_jobs', id)
+    if (job && job.targetType === TARGET_TYPE.ORDER && job.targetId === order._id &&
+        job.targetVersion === targetVersion) jobs.push(job)
   }
-  if (!isOrderNotifiable(order)) {
-    return { released: false, reason: 'order_not_releasable' }
-  }
-  let tx
-  try {
-    tx = await startOutboxTransaction(db)
-  } catch (e) {
-    return { released: false, reason: 'transaction_unavailable' }
-  }
-  if (!tx) return { released: false, reason: 'transaction_unavailable' }
-  try {
-    const current = await getTarget(tx, TARGET_TYPE.ORDER, order._id)
-    if (!current || !isPublicApproved(current, TARGET_TYPE.ORDER)) {
-      await rollbackQuietly(tx)
-      return { released: false, reason: 'target_not_approved' }
-    }
-    if (!isOrderNotifiable(current)) {
-      await rollbackQuietly(tx)
-      return { released: false, reason: 'order_not_releasable' }
-    }
-    const targetVersion = getTargetVersion(current, TARGET_TYPE.ORDER)
-    if (!targetVersion || targetVersion !== getTargetVersion(order, TARGET_TYPE.ORDER)) {
-      await rollbackQuietly(tx)
-      return { released: false, reason: 'target_version_changed' }
-    }
-    const eventId = makeOutboxEventId({
-      eventType: 'order.new_notification',
-      targetId: current._id,
-      targetVersion
-    })
-    // 同一事务必须先读 order 与 outbox，再条件更新。只 tx 改 outbox、
-    // 用普通 db 读 order 不能构成可证明原子边界。
-    const event = await getById(tx, 'outbox_events', eventId)
-    if (!event) {
-      await rollbackQuietly(tx)
-      return { released: false, eventId, reason: 'release_not_persisted' }
-    }
-    if (event.status === 'released' && event.targetVersion === targetVersion) {
-      await rollbackQuietly(tx)
-      return { released: true, eventId, duplicate: true }
-    }
-    if (event.status === 'voided') {
-      await rollbackQuietly(tx)
-      return { released: false, eventId, reason: 'voided' }
-    }
-    if (event.status !== 'blocked_moderation' || event.targetVersion !== targetVersion || event.targetId !== current._id) {
-      await rollbackQuietly(tx)
-      return { released: false, eventId, reason: event.status }
-    }
-    const fence = await tx.collection('orders').where({
-      _id: current._id,
-      status: 'published',
-      moderationState: MODERATION_STATE.APPROVED,
-      moderationVersion: targetVersion,
-      moderationApprovedVersion: targetVersion
-    }).update({
-      data: { moderationOutboxReleaseAt: txDate(tx, db) }
-    })
-    if (!fence.stats || fence.stats.updated !== 1) {
-      await rollbackQuietly(tx)
-      return { released: false, eventId, reason: 'order_not_releasable' }
-    }
-    const release = await tx.collection('outbox_events').where({
-      _id: eventId,
-      targetId: current._id,
-      targetVersion,
-      status: 'blocked_moderation'
-    }).update({
-      data: {
-        status: 'released',
-        releasedAt: txDate(tx, db),
-        cancelReason: '',
-        updatedAt: txDate(tx, db)
+  return stateFromJobs(jobs, ids)
+}
+
+async function readPersistedOrderRelease(db, orderId, targetVersion) {
+  const eventId = makeOutboxEventId({
+    eventType: 'order.new_notification', targetId: orderId, targetVersion
+  })
+  const current = await getTarget(db, TARGET_TYPE.ORDER, orderId)
+  const event = await getById(db, 'outbox_events', eventId)
+  return { current, event, eventId }
+}
+
+function persistedOrderReleaseComplete(snapshot, targetVersion) {
+  const current = snapshot && snapshot.current
+  const event = snapshot && snapshot.event
+  return !!(current && event &&
+    isOrderNotifiable(current) &&
+    isCurrentTargetVersion(current, TARGET_TYPE.ORDER, targetVersion) &&
+    isPublicApproved(current, TARGET_TYPE.ORDER) &&
+    event.status === 'released' &&
+    event.targetId === current._id &&
+    event.targetVersion === targetVersion)
+}
+
+function persistedReleaseTerminalReason(snapshot, targetVersion) {
+  if (!snapshot) return ''
+  const current = snapshot && snapshot.current
+  const event = snapshot && snapshot.event
+  if (!current) return 'target_missing'
+  if (!isCurrentTargetVersion(current, TARGET_TYPE.ORDER, targetVersion)) return 'target_version_changed'
+  if (!event) return 'release_not_persisted'
+  if (event.targetId !== current._id || event.targetVersion !== targetVersion) return 'release_target_mismatch'
+  if (event.status === 'voided') return isOrderNotifiable(current) ? 'voided' : 'order_not_releasable'
+  if (!['blocked_moderation', 'released'].includes(event.status)) return event.status || 'release_invalid_state'
+  return ''
+}
+
+// approveTarget=true 仅由 recomputeTarget 在已观测全部 jobs=pass 时使用。
+// 这里仍会在事务快照内重读 jobs，并把 order approved 与 outbox
+// released 作为一个提交单元；提交响应未知时只回读根持久态并重试，
+// 绝不用另一次非事务写把 order “补偿”回 pending。
+async function releaseOrderOutbox(db, order, options = {}) {
+  if (!order || !order._id) return { released: false, reason: 'target_missing' }
+  const targetVersion = getTargetVersion(order, TARGET_TYPE.ORDER)
+  if (!targetVersion) return { released: false, reason: 'target_version_changed' }
+  const approveTarget = options.approveTarget === true
+  const eventId = makeOutboxEventId({
+    eventType: 'order.new_notification', targetId: order._id, targetVersion
+  })
+  let commitResponseUnknown = false
+  let lastSnapshot = null
+
+  for (let attempt = 1; attempt <= OUTBOX_RELEASE_ATTEMPTS; attempt++) {
+    let tx
+    try {
+      tx = await startOutboxTransaction(db)
+      if (!tx) {
+        return { released: false, eventId, reason: 'transaction_unavailable', retryable: true }
       }
-    })
-    if (!release.stats || release.stats.updated !== 1) {
+      const decline = async (reason, extra = {}) => {
+        await rollbackQuietly(tx)
+        return Object.assign({ released: false, eventId, reason }, extra)
+      }
+      const current = await getTarget(tx, TARGET_TYPE.ORDER, order._id)
+      if (!current) return decline('target_missing')
+      if (!isCurrentTargetVersion(current, TARGET_TYPE.ORDER, targetVersion)) {
+        return decline('target_version_changed', { target: current })
+      }
+      const event = await getById(tx, 'outbox_events', eventId)
+      if (!event) return decline('release_not_persisted', { target: current })
+      if (event.targetId !== current._id || event.targetVersion !== targetVersion) {
+        return decline('release_target_mismatch', { target: current })
+      }
+
+      // 撤单与释放使用同一事务快照；若事务外在途中撤单，提交冲突
+      // 会转入下方持久态回读，下一次尝试只会 void，不会 release。
+      if (!isOrderNotifiable(current)) {
+        if (event.status === 'voided') {
+          return decline('order_not_releasable', { target: current, duplicate: true })
+        }
+        if (!['blocked_moderation', 'released'].includes(event.status)) {
+          return decline(event.status || 'release_invalid_state', { target: current })
+        }
+        const cancelledAt = txDate(tx, db)
+        const cancelled = await tx.collection('outbox_events').where({
+          _id: eventId,
+          targetId: current._id,
+          targetVersion,
+          status: event.status
+        }).update({ data: {
+          status: 'voided',
+          cancelReason: 'order_not_releasable',
+          cancelledAt,
+          updatedAt: cancelledAt
+        } })
+        if (!cancelled.stats || cancelled.stats.updated !== 1) {
+          return decline('release_conflict', { target: current, retryable: true })
+        }
+        await tx.commit()
+        return {
+          released: false, eventId, reason: 'order_not_releasable', target: current,
+          changed: true, voided: true, commitResponseUnknown
+        }
+      }
+
+      if (event.status === 'voided') return decline('voided', { target: current })
+      if (!['blocked_moderation', 'released'].includes(event.status)) {
+        return decline(event.status || 'release_invalid_state', { target: current })
+      }
+
+      let desired = isPublicApproved(current, TARGET_TYPE.ORDER)
+        ? MODERATION_STATE.APPROVED : MODERATION_STATE.PENDING
+      if (approveTarget) desired = await orderStateFromJobs(tx, current)
+      if (desired !== MODERATION_STATE.APPROVED) {
+        return decline('jobs_not_approved', { target: current, observedState: desired })
+      }
+      if (!approveTarget && !isPublicApproved(current, TARGET_TYPE.ORDER)) {
+        return decline('target_not_approved', { target: current })
+      }
+
+      if (event.status === 'released' && isPublicApproved(current, TARGET_TYPE.ORDER)) {
+        await rollbackQuietly(tx)
+        return {
+          released: true, eventId, duplicate: true, changed: false,
+          target: current, commitResponseUnknown
+        }
+      }
+
+      const releasedAt = txDate(tx, db)
+      const approvalData = {
+        moderationState: MODERATION_STATE.APPROVED,
+        moderationApprovedVersion: targetVersion,
+        moderationReason: '',
+        moderationUpdatedAt: releasedAt,
+        moderationOutboxReleaseAt: releasedAt
+      }
+      const approval = await tx.collection('orders').where({
+        _id: current._id,
+        status: 'published',
+        moderationVersion: targetVersion
+      }).update({ data: approvalData })
+      if (!approval.stats || approval.stats.updated !== 1) {
+        return decline('order_not_releasable', { target: current, retryable: true })
+      }
+
+      if (event.status === 'blocked_moderation') {
+        const release = await tx.collection('outbox_events').where({
+          _id: eventId,
+          targetId: current._id,
+          targetVersion,
+          status: 'blocked_moderation'
+        }).update({ data: {
+          status: 'released',
+          releasedAt,
+          cancelReason: '',
+          updatedAt: releasedAt
+        } })
+        if (!release.stats || release.stats.updated !== 1) {
+          return decline('release_not_persisted', { target: current, retryable: true })
+        }
+      }
+
+      await tx.commit()
+      return {
+        released: true,
+        eventId,
+        duplicate: event.status === 'released',
+        changed: true,
+        converged: event.status === 'released',
+        target: Object.assign({}, current, approvalData),
+        commitResponseUnknown
+      }
+    } catch (e) {
+      commitResponseUnknown = true
       await rollbackQuietly(tx)
-      return { released: false, eventId, reason: 'release_not_persisted' }
+      try {
+        lastSnapshot = await readPersistedOrderRelease(db, order._id, targetVersion)
+      } catch (readError) {
+        lastSnapshot = null
+      }
+
+      if (persistedOrderReleaseComplete(lastSnapshot, targetVersion)) {
+        if (attempt < OUTBOX_RELEASE_ATTEMPTS) continue
+        return {
+          released: true, eventId, duplicate: true, changed: false,
+          target: lastSnapshot.current, commitResponseUnknown: true
+        }
+      }
+      const terminalReason = persistedReleaseTerminalReason(lastSnapshot, targetVersion)
+      if (terminalReason) {
+        if (terminalReason === 'order_not_releasable' && lastSnapshot.event &&
+            lastSnapshot.event.status !== 'voided' && attempt < OUTBOX_RELEASE_ATTEMPTS) continue
+        return {
+          released: false,
+          eventId,
+          reason: terminalReason,
+          target: lastSnapshot && lastSnapshot.current,
+          retryable: terminalReason === 'order_not_releasable' &&
+            !!(lastSnapshot && lastSnapshot.event && lastSnapshot.event.status !== 'voided'),
+          commitResponseUnknown: true
+        }
+      }
+      if (attempt < OUTBOX_RELEASE_ATTEMPTS) continue
+      return {
+        released: false,
+        eventId,
+        reason: lastSnapshot ? 'release_conflict' : 'release_outcome_unknown',
+        target: lastSnapshot && lastSnapshot.current,
+        retryable: true,
+        commitResponseUnknown: true
+      }
     }
-    await tx.commit()
-    return { released: true, eventId, duplicate: false }
-  } catch (e) {
-    await rollbackQuietly(tx)
-    return { released: false, reason: 'release_conflict' }
   }
+
+  return { released: false, eventId, reason: 'release_outcome_unknown', retryable: true }
 }
 
 async function cancelOrderOutbox(db, order, reason) {
@@ -654,6 +790,45 @@ async function recomputeTarget(db, targetType, targetId, targetVersion, log) {
       if (log) log.error('moderation outbox create failed', { orderId: targetId }, e)
       return { state: MODERATION_STATE.PENDING, target, changed: false, error: 'outbox_create_failed' }
     }
+    let release
+    try {
+      release = await releaseOrderOutbox(db, target, { approveTarget: true })
+    } catch (e) {
+      if (log) log.error('moderation outbox release failed', { orderId: targetId }, e)
+      return {
+        state: MODERATION_STATE.PENDING,
+        target,
+        changed: false,
+        error: 'outbox_release_unknown',
+        retryable: true
+      }
+    }
+    const persistedTarget = release.target || target
+    if (!release.released) {
+      const persistedState = isCurrentTargetVersion(persistedTarget, TARGET_TYPE.ORDER, targetVersion) &&
+        typeof persistedTarget.moderationState === 'string'
+        ? persistedTarget.moderationState : MODERATION_STATE.PENDING
+      return {
+        state: persistedState,
+        target: persistedTarget,
+        changed: !!release.changed,
+        error: release.reason === 'release_outcome_unknown'
+          ? 'outbox_release_unknown' : 'outbox_release_failed',
+        releaseReason: release.reason,
+        retryable: !!release.retryable,
+        commitResponseUnknown: !!release.commitResponseUnknown,
+        outboxReleased: false
+      }
+    }
+    return {
+      state: MODERATION_STATE.APPROVED,
+      target: persistedTarget,
+      changed: !!release.changed,
+      outboxReleased: true,
+      duplicate: !!release.duplicate,
+      converged: !!release.converged,
+      commitResponseUnknown: !!release.commitResponseUnknown
+    }
   }
   const collection = targetCollection(targetType)
   const versionField = fields.version
@@ -672,9 +847,8 @@ async function recomputeTarget(db, targetType, targetId, targetVersion, log) {
   }
   const update = await db.collection(collection).where({ _id: targetId, [versionField]: targetVersion }).update({ data })
   if (desired === MODERATION_STATE.APPROVED && update.stats && update.stats.updated === 1) {
-    let updated
     try {
-      updated = await getTarget(db, targetType, targetId)
+      await getTarget(db, targetType, targetId)
     } catch (e) {
       await db.collection(collection).where({
         _id: targetId,
@@ -687,20 +861,6 @@ async function recomputeTarget(db, targetType, targetId, targetVersion, log) {
         moderationUpdatedAt: db.serverDate()
       } }).catch(() => {})
       throw e
-    }
-    if (targetType === TARGET_TYPE.ORDER) {
-      let release
-      try { release = await releaseOrderOutbox(db, updated) } catch (e) {
-        if (log) log.error('moderation outbox release failed', { orderId: targetId }, e)
-        await db.collection(collection).where({ _id: targetId, [versionField]: targetVersion, [stateField]: MODERATION_STATE.APPROVED })
-          .update({ data: { [stateField]: MODERATION_STATE.PENDING, [approvedVersionField]: null, moderationReason: 'outbox_release_failed', moderationUpdatedAt: db.serverDate() } })
-        return { state: MODERATION_STATE.PENDING, target: await getTarget(db, targetType, targetId), changed: true, error: 'outbox_release_failed' }
-      }
-      if (!release.released) {
-        await db.collection(collection).where({ _id: targetId, [versionField]: targetVersion, [stateField]: MODERATION_STATE.APPROVED })
-          .update({ data: { [stateField]: MODERATION_STATE.PENDING, [approvedVersionField]: null, moderationReason: release.reason || 'outbox_release_failed', moderationUpdatedAt: db.serverDate() } })
-        return { state: MODERATION_STATE.PENDING, target: await getTarget(db, targetType, targetId), changed: true, error: 'outbox_release_failed' }
-      }
     }
   }
   return { state: desired, target: await getTarget(db, targetType, targetId), changed: !!(update.stats && update.stats.updated), outboxReleased: desired === MODERATION_STATE.APPROVED }
