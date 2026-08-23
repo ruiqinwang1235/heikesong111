@@ -9,7 +9,7 @@
 // 数据控制者仍可把 subjectId 关联回主体。keyEscrow hosting 仍是
 // application-placeholder,不得宣称生产密钥托管已就绪。
 
-const MATRIX_VERSION = 2
+const MATRIX_VERSION = 3
 
 const DELETION_STATUS = {
   OPEN: 'open',
@@ -157,8 +157,8 @@ const DELETION_MATRIX = [
   },
   {
     collection: 'listings',
-    identityFields: ['sellerOpenid'],
-    scanIdentityFields: ['sellerOpenid'],
+    identityFields: ['sellerOpenid', 'removedBy'],
+    scanIdentityFields: ['sellerOpenid', 'removedBy'],
     rawPiiFields: ['sellerDisplayName'],
     freeTextFields: ['title', 'desc', 'brand', 'sellerDisplayName'],
     locationFields: [],
@@ -168,7 +168,7 @@ const DELETION_MATRIX = [
     legalHold: false,
     retention: 'none_delete_doc',
     handledViaHost: null,
-    notes: '营销内容无对手方法定凭证价值,照片删净后硬删'
+    notes: '营销内容无对手方法定凭证价值,照片删净后硬删。removedBy 是管理员 OPENID,按身份扫描改为伪名;不删他人商品。'
   },
   {
     collection: 'reviews',
@@ -233,7 +233,7 @@ const DELETION_MATRIX = [
     legalHold: false,
     retention: 'technical_legacy_media_trace',
     handledViaHost: 'listing/order/master host records; cleanupPending files belong to cron media-cleanup phase, not deletion file deletes',
-    notes: '商品类随 listing 删除;订单/资质保留 traceId,fileID 含 openid 路径须置空。不按主体扫描。'
+    notes: '按宿主 targetId 分页置空非 cleanupPending 的 fileID;targetId===OPENID 一律改为伪名(含 cleanupPending,fileID 留给 T0-05)。残留核验覆盖 processed/via/self 与直接 targetId。fileID 只做路径子串匹配,不是 PII 检测器。'
   },
   {
     collection: 'upload_logs',
@@ -423,7 +423,7 @@ const DELETION_MATRIX = [
     legalHold: false,
     retention: 'admin_handover_gate',
     handledViaHost: 'array membership is a pre-execution blocker, not a post-executed residual field',
-    notes: '管理员删号前必须从 adminOpenids 移除或完成交接,否则阻断'
+    notes: '管理员删号前必须从 adminOpenids 移除或完成交接,否则阻断。config.adminOpenids 是执行前门,不是 executed 后残留扫描字段。'
   },
   {
     collection: 'wx_cloud_logs',
@@ -445,6 +445,7 @@ const DELETION_MATRIX = [
 const SCAN_PLAN = [
   { key: 'upload_logs.openid', collection: 'upload_logs', field: 'openid', action: 'delete_uploads' },
   { key: 'listings.sellerOpenid', collection: 'listings', field: 'sellerOpenid', action: 'delete_listings' },
+  { key: 'listings.removedBy', collection: 'listings', field: 'removedBy', action: 'unlink_listing_removed_by' },
   { key: 'contact_logs.viewerOpenid', collection: 'contact_logs', field: 'viewerOpenid', action: 'delete_docs' },
   { key: 'orders.userOpenid', collection: 'orders', field: 'userOpenid', action: 'anonymize_order_user' },
   { key: 'orders.masterOpenid', collection: 'orders', field: 'masterOpenid', action: 'anonymize_order_master' },
@@ -467,10 +468,28 @@ const SCAN_PLAN = [
 // 宿主关联扫描:moderation_jobs.targetId 是订单/商品/师傅文档 ID,不等于被删 OPENID。
 // 查询契约(有界、走索引,禁止全表扫 moderation_jobs):
 //   1. 按宿主集合的属主字段等值分页(orders.userOpenid/masterOpenid、
-//      listings.sellerOpenid、masters._id/openid),每页 100 条;
-//   2. 合并工单 processedTargets 中已处理的宿主 _id(商品硬删后只能靠这份名单);
-//   3. 再按 moderation_jobs.targetId == hostId 等值分页,每页 50 条。
+//      listings.sellerOpenid、masters._id/openid),每轮最多取 1 条宿主;
+//   2. 先走工单 processedTargets(商品硬删后只能靠这份名单),再走属主分页,
+//      最后把主体自身当 hostId;processed+via 可能重复扫到同一宿主,解绑幂等;
+//   3. 再按 moderation_jobs.targetId == hostId 等值分页,每页 min(jobPageSize, 剩余预算)。
+// sweep 与 residual 都持久化 host/job 双游标,单轮读/写不超过 docBudget。
+// 空宿主与无变更 jobs 也按读条数扣预算。masters._id 只做主键点查,禁止 afterId 覆盖。
+// processed+via 可能重复扫到同一宿主:via 跳过 processedTargets 中的 id,解绑/计数幂等。
 // cleanupPending=true 的 fileID 归 T0-05 媒体清理,残留核验不计为删除阶段失败。
+//
+// 微信云开发:等值 where + 不同字段 orderBy / _id 范围游标必须有组合索引,
+// 否则控制台会报 index not found(-502005)。已有 userOpenid+publishedAt、
+// sellerOpenid+createdAt、targetType+targetId+status 不能覆盖 orderBy('_id')。
+// masters._id 等值是主键点查,走内置 _id 索引,不另建复合索引。
+const HOST_LINKED_REQUIRED_INDEXES = [
+  { collection: 'orders', fields: [['userOpenid', 'asc'], ['_id', 'asc']] },
+  { collection: 'orders', fields: [['masterOpenid', 'asc'], ['_id', 'asc']] },
+  { collection: 'listings', fields: [['sellerOpenid', 'asc'], ['_id', 'asc']] },
+  { collection: 'masters', fields: [['openid', 'asc'], ['_id', 'asc']] },
+  { collection: 'moderation_jobs', fields: [['targetId', 'asc'], ['_id', 'asc']] },
+  { collection: 'media_checks', fields: [['targetId', 'asc'], ['_id', 'asc']] }
+]
+
 const HOST_LINKED_SCAN_PLAN = [
   {
     key: 'moderation_jobs.host_linked',
@@ -481,6 +500,10 @@ const HOST_LINKED_SCAN_PLAN = [
     queryContract: 'page-hosts-by-owner-then-jobs-by-targetId',
     hostPageSize: 100,
     jobPageSize: 50,
+    requiredIndexes: HOST_LINKED_REQUIRED_INDEXES,
+    primaryKeyQueries: [
+      { collection: 'masters', ownerField: '_id', index: 'builtin-_id' }
+    ],
     viaHosts: [
       { collection: 'orders', ownerField: 'userOpenid', hostIdField: '_id' },
       { collection: 'orders', ownerField: 'masterOpenid', hostIdField: '_id' },
@@ -548,6 +571,7 @@ module.exports = {
   ORDER_USER_CLEAR_FIELDS,
   DELETION_MATRIX,
   SCAN_PLAN,
+  HOST_LINKED_REQUIRED_INDEXES,
   HOST_LINKED_SCAN_PLAN,
   matrixCollections,
   findMatrixRows,

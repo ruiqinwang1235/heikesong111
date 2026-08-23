@@ -2,16 +2,31 @@
 const { fakeDb } = require('./stubs/fakeDb')
 const { prepareSubject, writeEscrowRecord } = require('../cloudfunctions/_shared/keyEscrow')
 const { listTicketChain } = require('../cloudfunctions/_shared/auditLedger')
-const { runDeletionPhase, residualScan } = require('../cloudfunctions/_shared/deletionWorker')
+const {
+  runDeletionPhase,
+  residualScan,
+  findBlockers,
+  pageBy,
+  jobTake,
+  chargeRead,
+  DOC_BUDGET_CONTRACT,
+  collectSubjectHostIds,
+  writeCursorId,
+  readCursorId,
+  clearCursorId,
+  CURSOR_ID_FLAGS
+} = require('../cloudfunctions/_shared/deletionWorker')
 const {
   DELETION_MATRIX,
   SCAN_PLAN,
   HOST_LINKED_SCAN_PLAN,
+  HOST_LINKED_REQUIRED_INDEXES,
   residualScanPlan,
   hostLinkedScanPlan,
   declaredIdentityFields,
   MATRIX_VERSION
 } = require('../cloudfunctions/_shared/deletionMatrix')
+const { REQUIRED_INDEXES } = require('../scripts/preflight')
 
 const KEY = 't006-deletion-pseudonym-key-32bytes!'
 const TARGET = 'user-del-1000'
@@ -57,6 +72,62 @@ function baseFx(over = {}) {
     audit_ledger: [],
     key_escrow: []
   }, over)
+}
+
+function residualsOf(result) {
+  return result && Array.isArray(result.residuals) ? result.residuals : result
+}
+
+function cursorHasRawFilePii(cursor) {
+  if (!cursor) return false
+  if (cursor.pendingFiles || cursor.reservedFiles) return true
+  return JSON.stringify(cursor).indexOf('cloud://') >= 0
+}
+
+function collectExactStrings(value, out) {
+  if (value == null) return
+  if (typeof value === 'string') {
+    out.push(value)
+    return
+  }
+  if (Array.isArray(value)) {
+    value.forEach(item => collectExactStrings(item, out))
+    return
+  }
+  if (typeof value === 'object') {
+    Object.keys(value).forEach(key => collectExactStrings(value[key], out))
+  }
+}
+
+function exactStringHits(value, forbidden) {
+  const strings = []
+  collectExactStrings(value, strings)
+  return strings.filter(item => forbidden.indexOf(item) >= 0)
+}
+
+function forbiddenPiiValues(rawOpenid, sourceFileIds) {
+  const forbidden = []
+  if (rawOpenid != null && rawOpenid !== '') forbidden.push(String(rawOpenid))
+  ;(sourceFileIds || []).forEach(id => {
+    if (id != null && id !== '') forbidden.push(String(id))
+  })
+  return forbidden
+}
+
+function recoverableHasRawPii(ticket, rawOpenid, sourceFileIds) {
+  if (!ticket) return false
+  if (ticket.cursor && (ticket.cursor.pendingFiles || ticket.cursor.reservedFiles)) return true
+  const forbidden = forbiddenPiiValues(rawOpenid, sourceFileIds)
+  return exactStringHits(ticket.cursor, forbidden).length > 0 ||
+    exactStringHits(ticket.processedTargets, forbidden).length > 0
+}
+
+function assertPersistedTicketClean(ticket, rawOpenid, sourceFileIds) {
+  const forbidden = forbiddenPiiValues(rawOpenid, sourceFileIds)
+  expect(recoverableHasRawPii(ticket, rawOpenid, sourceFileIds)).toBe(false)
+  expect(exactStringHits(ticket && ticket.cursor, forbidden)).toEqual([])
+  expect(exactStringHits(ticket && ticket.processedTargets, forbidden)).toEqual([])
+  expect(exactStringHits(ticket && ticket.cursor && ticket.cursor.reservedIndexes, forbidden)).toEqual([])
 }
 
 async function runPhase(fx, options) {
@@ -124,7 +195,11 @@ describe('处置矩阵终审覆盖当前集合', () => {
       'moderation_reviews.targetId',
       'deletion_requests.operator',
       'deletion_requests.lastRunBy',
-      'deletion_requests.execution.operator'
+      'deletion_requests.execution.operator',
+      'listings.removedBy'
+    ]))
+    expect(plan).not.toEqual(expect.arrayContaining([
+      'config.adminOpenids'
     ]))
     expect(plan).not.toEqual(expect.arrayContaining([
       'outbox_events.targetId',
@@ -152,6 +227,16 @@ describe('处置矩阵终审覆盖当前集合', () => {
       'orders.masterOpenid',
       'orders.userOpenid'
     ].sort())
+    expect(plan[0].requiredIndexes).toEqual(HOST_LINKED_REQUIRED_INDEXES)
+    expect(plan[0].primaryKeyQueries).toEqual([
+      { collection: 'masters', ownerField: '_id', index: 'builtin-_id' }
+    ])
+    const declared = REQUIRED_INDEXES.map(item =>
+      item.collection + '|' + item.fields.map(field => field[0] + ':' + field[1]).join(','))
+    for (const index of HOST_LINKED_REQUIRED_INDEXES) {
+      const key = index.collection + '|' + index.fields.map(field => field[0] + ':' + field[1]).join(',')
+      expect(declared).toContain(key)
+    }
   })
 })
 
@@ -176,7 +261,7 @@ describe('超过 1000 条稳定游标续跑', () => {
     fx.reviews = [{ _id: 'o0001', userOpenid: TARGET, masterOpenid: 'm-other', stars: 5, content: '很好' }]
 
     let rounds = 0
-    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 40) {
       rounds += 1
       await runPhase(fx, { docBudget: 200, batchSize: 50 })
     }
@@ -190,10 +275,10 @@ describe('超过 1000 条稳定游标续跑', () => {
     expect(fx.reviews[0].userOpenid).toBe(prepared.subjectId)
     expect(fx.reviews[0].content).toBe('很好')
 
-    const left = await residualScan(db, TARGET, {
+    const left = residualsOf(await residualScan(db, TARGET, {
       subjectId: prepared.subjectId,
       processedTargets: fx.deletion_requests[0].processedTargets
-    })
+    }))
     expect(left).toEqual([])
     expect(fx.orders.some(o => o.userOpenid === TARGET)).toBe(false)
     expect(fx.deletion_requests[0].openid || '').toBe('')
@@ -213,7 +298,7 @@ describe('超过 1000 条稳定游标续跑', () => {
       status: 'completed',
       photos: []
     }))
-    const first = await runPhase(fx, { docBudget: 50, batchSize: 50 })
+    const first = await runPhase(fx, { docBudget: 20, batchSize: 50 })
     expect(first.res.counters.deletionExecuted).toBe(0)
     expect(fx.deletion_requests[0].status).toBe('pending_retry')
     expect(fx.deletion_requests[0].cursor.afterId).toBeTruthy()
@@ -222,7 +307,11 @@ describe('超过 1000 条稳定游标续跑', () => {
     expect(doneAfterFirst).toBeLessThan(120)
 
     await runPhase(fx, { docBudget: 50, batchSize: 50 })
-    await runPhase(fx, { docBudget: 200, batchSize: 50 })
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 200, batchSize: 50 })
+    }
     expect(fx.deletion_requests[0].status).toBe('executed')
     expect(fx.orders.filter(o => o.userOpenid === prepared.subjectId)).toHaveLength(120)
   })
@@ -349,10 +438,10 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     expect(fx.outbox_events[0]).toMatchObject({ status: 'blocked_moderation', targetId: 'order-host-1' })
     expect(fx.moderation_callback_inbox[0].status).toBe('queued')
     expect(fx.moderation_worker_state[0]._id).toBe('default')
-    const left = await residualScan(db, TARGET, {
+    const left = residualsOf(await residualScan(db, TARGET, {
       subjectId: prepared.subjectId,
       processedTargets: fx.deletion_requests[0].processedTargets
-    })
+    }))
     expect(left).toEqual([])
   })
 
@@ -384,7 +473,7 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
       }]
     })
     const db = fakeDb(fx)
-    const left = await residualScan(db, TARGET)
+    const left = residualsOf(await residualScan(db, TARGET))
     // 预执行夹具:直接身份残留必须仍在,不能为了绿测把 residualScan 收窄掉。
     expect(left).toEqual(expect.arrayContaining([
       expect.objectContaining({ collection: 'orders', field: 'userOpenid', count: 1 }),
@@ -406,6 +495,174 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
       })
     ])
     expect(left.some(item => item.collection === 'moderation_jobs' && item.field === 'targetId')).toBe(false)
+  })
+
+  test('owner 超过 batch 时 host 游标续跑,单轮不解完全部宿主', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.users = []
+    fx.orders = Array.from({ length: 40 }, (_, i) => ({
+      _id: 'h' + pad(i + 1),
+      userOpenid: TARGET,
+      status: 'completed',
+      photos: []
+    }))
+    fx.moderation_jobs = fx.orders.map(order => ({
+      _id: 'job-' + order._id,
+      targetType: 'order',
+      targetId: order._id,
+      fileID: 'cloud://env/orders/' + TARGET + '/r/' + order._id + '.jpg',
+      status: 'pass'
+    }))
+    let hostSweepSeen = 0
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 80) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 15, batchSize: 15 })
+      const cursor = fx.deletion_requests[0].cursor || {}
+      if (fx.deletion_requests[0].status === 'pending_retry' &&
+          cursor.scanKey === 'moderation_jobs.host_linked') {
+        hostSweepSeen += 1
+        const progressed = (cursor.listIdx || 0) > 0 || (cursor.viaIdx || 0) > 0 ||
+          !!cursor.hostAfterId || !!cursor.currentHostId || !!cursor.phase
+        expect(progressed).toBe(true)
+        if (cursor.phase === 'processed' && cursor.hostPart !== 'media') {
+          const cleared = fx.moderation_jobs.filter(row => row.fileID === '').length
+          expect(cleared).toBeLessThan(fx.moderation_jobs.length)
+        }
+      }
+    }
+    expect(rounds).toBeGreaterThan(3)
+    expect(hostSweepSeen).toBeGreaterThan(0)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.every(row => row.fileID === '')).toBe(true)
+    const left = residualsOf(await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: fx.deletion_requests[0].processedTargets
+    }))
+    expect(left).toEqual([])
+  })
+
+  test('单 host 超过 batch 的 jobs 用 jobAfterId 续跑,不一次扫完', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.users = []
+    fx.orders = [{
+      _id: 'ord-many-jobs',
+      userOpenid: TARGET,
+      status: 'completed',
+      photos: []
+    }]
+    fx.moderation_jobs = Array.from({ length: 40 }, (_, i) => ({
+      _id: 'job-many-' + pad(i + 1),
+      targetType: 'order',
+      targetId: 'ord-many-jobs',
+      fileID: 'cloud://env/orders/' + TARGET + '/many/' + pad(i + 1) + '.jpg',
+      status: 'pass'
+    }))
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].processedTargets = { orders: ['ord-many-jobs'], listings: [], masters: [] }
+    fx.deletion_requests[0].cursor = {
+      scanKey: HOST_LINKED_SCAN_PLAN[0].key,
+      phase: 'via',
+      viaIdx: 0,
+      ownerPass: 0,
+      hostAfterId: null,
+      currentHostId: null
+    }
+    await runPhase(fx, { docBudget: 7, batchSize: 15 })
+    const mid = fx.deletion_requests[0].cursor || {}
+    expect(fx.deletion_requests[0].status).toBe('pending_retry')
+    expect(mid.scanKey).toBe(HOST_LINKED_SCAN_PLAN[0].key)
+    const clearedMid = fx.moderation_jobs.filter(row => row.fileID === '').length
+    expect(clearedMid).toBeLessThan(40)
+    if (mid.currentHostId === 'ord-many-jobs' && mid.jobAfterId) {
+      expect(clearedMid).toBeGreaterThan(0)
+      expect(clearedMid).toBeLessThanOrEqual(15)
+    }
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 15, batchSize: 15 })
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.every(row => row.fileID === '')).toBe(true)
+  })
+
+  test('masters._id 点查不会把 afterId 覆盖成扫无关师傅', async () => {
+    const fx = baseFx({
+      users: [],
+      masters: [
+        { _id: TARGET, openid: TARGET, qualPhotos: [], avatarPhoto: '' },
+        { _id: 'zzz-unrelated-master', openid: 'other-master', qualPhotos: [], avatarPhoto: '' }
+      ],
+      moderation_jobs: [{
+        _id: 'job-self-master',
+        targetType: 'master_qualification',
+        targetId: TARGET,
+        fileID: 'cloud://env/masters/' + TARGET + '/qual.jpg',
+        status: 'pass'
+      }, {
+        _id: 'job-unrelated-master',
+        targetType: 'master_qualification',
+        targetId: 'zzz-unrelated-master',
+        fileID: 'cloud://env/masters/other-master/qual.jpg',
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 15, batchSize: 15 })
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.find(row => row._id === 'job-self-master')).toMatchObject({
+      targetId: prepared.subjectId,
+      fileID: ''
+    })
+    expect(fx.moderation_jobs.find(row => row._id === 'job-unrelated-master')).toMatchObject({
+      targetId: 'zzz-unrelated-master',
+      fileID: 'cloud://env/masters/other-master/qual.jpg'
+    })
+  })
+
+  test('host-linked residual 受 docBudget 约束并用 residual 游标续跑', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.users = []
+    fx.orders = Array.from({ length: 40 }, (_, i) => ({
+      _id: 'r' + pad(i + 1),
+      userOpenid: TARGET,
+      status: 'completed',
+      photos: []
+    }))
+    let residualSeen = 0
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 40) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 15, batchSize: 15 })
+      const cursor = fx.deletion_requests[0].cursor || {}
+      if (fx.deletion_requests[0].status === 'pending_retry' &&
+          String(cursor.phase || '').indexOf('residual') === 0) {
+        residualSeen += 1
+      }
+    }
+    expect(residualSeen).toBeGreaterThan(0)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    const left = residualsOf(await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: fx.deletion_requests[0].processedTargets
+    }))
+    expect(left).toEqual([])
   })
 
   test('宿主订单/商品审核任务解绑 fileID,无关订单任务不动,T0-05 cleanup 不删文件', async () => {
@@ -504,10 +761,10 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     expect(deleted).not.toContain(reservedJobFile)
     expect(deleted).not.toContain(unrelatedFile)
     expect(deleted).not.toContain('cloud://env/masters/' + TARGET + '/qual.jpg')
-    const left = await residualScan(db, TARGET, {
+    const left = residualsOf(await residualScan(db, TARGET, {
       subjectId: prepared.subjectId,
       processedTargets: fx.deletion_requests[0].processedTargets
-    })
+    }))
     expect(left).toEqual([])
     expect(fx.audit_ledger.every(row => !JSON.stringify(row).includes(TARGET))).toBe(true)
   })
@@ -539,5 +796,1621 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     expect(fx.listings).toHaveLength(0)
     expect(fx.media_checks).toHaveLength(1)
     expect(fx.media_checks[0]).toMatchObject({ fileID: reserved, cleanupPending: true })
+  })
+
+  test('jobTake 取 batchSize、jobPage 与剩余预算的最小值', () => {
+    expect(jobTake({ batchSize: 5 }, { jobPageSize: 50 }, { left: 80 })).toBe(5)
+    expect(jobTake({ batchSize: 50 }, { jobPageSize: 20 }, { left: 80 })).toBe(20)
+    expect(jobTake({ batchSize: 50 }, { jobPageSize: 50 }, { left: 3 })).toBe(3)
+  })
+
+  test('batchSize 小于 docBudget 时 job 页按 batchSize 截断', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.users = []
+    fx.orders = [{ _id: 'ord-batch', userOpenid: TARGET, status: 'completed', photos: [] }]
+    fx.moderation_jobs = Array.from({ length: 20 }, (_, i) => ({
+      _id: 'job-b-' + pad(i + 1),
+      targetType: 'order',
+      targetId: 'ord-batch',
+      fileID: 'cloud://env/orders/' + TARGET + '/b/' + pad(i + 1) + '.jpg',
+      status: 'pass'
+    }))
+    let maxDelta = 0
+    let prev = 0
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 80) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 8, batchSize: 5 })
+      const cleared = fx.moderation_jobs.filter(row => row.fileID === '').length
+      const cursor = fx.deletion_requests[0].cursor || {}
+      if (cursor.scanKey === 'moderation_jobs.host_linked' &&
+          String(cursor.phase || '').indexOf('residual') !== 0) {
+        maxDelta = Math.max(maxDelta, cleared - prev)
+      }
+      prev = cleared
+    }
+    expect(maxDelta).toBeGreaterThan(0)
+    expect(rounds).toBeGreaterThan(1)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.every(row => row.fileID === '')).toBe(true)
+  })
+
+  test('pageBy(_id) 不会被 afterId 覆盖成跨租户扫描', async () => {
+    const fx = baseFx({
+      masters: [
+        { _id: TARGET, openid: TARGET },
+        { _id: 'zzz-other', openid: 'other-master' }
+      ]
+    })
+    const db = fakeDb(fx)
+    const first = await pageBy(db, 'masters', '_id', TARGET, null, 10)
+    expect(first.rows.map(row => row._id)).toEqual([TARGET])
+    expect(first.next).toBe(null)
+    const second = await pageBy(db, 'masters', '_id', TARGET, TARGET, 10)
+    expect(second.rows).toEqual([])
+  })
+
+  test('文件删除失败后重置身份游标,重试能 executed', async () => {
+    const photo = 'cloud://env/orders/' + TARGET + '/fail.jpg'
+    const fx = baseFx({
+      users: [],
+      orders: [{ _id: 'ord-fail', userOpenid: TARGET, status: 'completed', photos: [photo] }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    let shouldFail = true
+    const run = async () => {
+      const deleted = []
+      const res = await runDeletionPhase({
+        db,
+        now: new Date('2026-08-22T00:00:00Z'),
+        deleteFilesStrict: async (files) => {
+          if (shouldFail && files && files.length) throw new Error('cloud delete failed')
+          ;(files || []).forEach(file => deleted.push(file))
+        },
+        log: { info() {}, warn() {}, error() {} },
+        options: { batchSize: 50, ticketLimit: 3, docBudget: 200, leaseMs: 60 * 1000 }
+      })
+      return { res, deleted }
+    }
+    const first = await run()
+    expect(first.res.counters.deletionRetry).toBe(1)
+    expect(fx.deletion_requests[0].status).toBe('pending_retry')
+    expect(fx.deletion_requests[0].cursor).toMatchObject({
+      scanKey: 'upload_logs.openid',
+      afterId: null
+    })
+    expect(fx.orders[0].userOpenid).toBe(TARGET)
+    shouldFail = false
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await run()
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.orders[0].userOpenid).toBe(prepared.subjectId)
+  })
+
+  test('超过 1000 条 media_checks 按宿主分页清空,cleanupPending 不计残留', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.users = []
+    fx.orders = [{ _id: 'ord-media', userOpenid: TARGET, status: 'completed', photos: [] }]
+    fx.media_checks = Array.from({ length: 1005 }, (_, i) => ({
+      _id: 'mc-' + pad(i + 1),
+      targetId: 'ord-media',
+      fileID: 'cloud://env/orders/' + TARGET + '/m/' + pad(i + 1) + '.jpg',
+      cleanupPending: i === 0,
+      status: i === 0 ? 'risky' : 'pass'
+    }))
+    const before = residualsOf(await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: { orders: ['ord-media'], listings: [], masters: [] }
+    }))
+    expect(before).toEqual(expect.arrayContaining([
+      expect.objectContaining({ collection: 'media_checks', field: 'fileID', via: 'host_linked', count: 1004 })
+    ]))
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 40) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 200, batchSize: 50 })
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.media_checks[0].fileID).toContain(TARGET)
+    expect(fx.media_checks.filter(row => !row.cleanupPending).every(row => row.fileID === '')).toBe(true)
+    const left = residualsOf(await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: fx.deletion_requests[0].processedTargets
+    }))
+    expect(left.filter(item => item.collection === 'media_checks')).toEqual([])
+  }, 30000)
+
+  test('他人商品上的 removedBy 改为伪名,config.adminOpenids 不作残留扫描', async () => {
+    const fx = baseFx({
+      users: [],
+      listings: [{
+        _id: 'lst-other',
+        sellerOpenid: 'other-seller',
+        removedBy: TARGET,
+        removedReason: '违规',
+        photos: []
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.listings[0]).toMatchObject({
+      sellerOpenid: 'other-seller',
+      removedBy: prepared.subjectId
+    })
+    const plan = residualScanPlan().map(item => item.collection + '.' + item.field)
+    expect(plan).not.toContain('config.adminOpenids')
+    expect(fx.config[0].adminOpenids).toEqual(['admin-1'])
+  })
+
+  test('pageBy(_id) 只把文档不存在当空页,权限/云错误向上抛', async () => {
+    const fx = baseFx({ masters: [{ _id: TARGET, openid: TARGET }] })
+    const db = fakeDb(fx)
+    const missing = await pageBy(db, 'masters', '_id', 'no-such-master', null, 1)
+    expect(missing.rows).toEqual([])
+    global.__failGet = (name) => name === 'masters'
+    await expect(pageBy(db, 'masters', '_id', TARGET, null, 1)).rejects.toThrow('db read failed')
+    delete global.__failGet
+  })
+
+  test('via 命中宿主后预算为 0 时不再读 jobs', async () => {
+    const fileID = 'cloud://env/orders/' + TARGET + '/held.jpg'
+    const fx = baseFx({
+      users: [],
+      orders: [{ _id: 'ord-via-hold', userOpenid: TARGET, status: 'completed', photos: [] }],
+      moderation_jobs: [{
+        _id: 'job-via-hold',
+        targetType: 'order',
+        targetId: 'ord-via-hold',
+        fileID,
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = {
+      scanKey: 'moderation_jobs.host_linked',
+      phase: 'via',
+      kindIdx: 0,
+      listIdx: 0,
+      viaIdx: 0,
+      ownerPass: 0,
+      hostAfterId: null,
+      currentHostId: null,
+      jobAfterId: null
+    }
+    fx.deletion_requests[0].processedTargets = { orders: [], listings: [], masters: [] }
+    await runPhase(fx, { docBudget: 6, batchSize: 1 })
+    expect(fx.deletion_requests[0].status).toBe('pending_retry')
+    expect(fx.deletion_requests[0].cursor.currentHostId).toBe('ord-via-hold')
+    expect(fx.deletion_requests[0].cursor.currentHostIsSubject).toBe(false)
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET)
+    expect(fx.moderation_jobs[0].fileID).toBe(fileID)
+  })
+
+  test('media_checks.targetId===OPENID 计入残留并改为伪名', async () => {
+    const fx = baseFx({
+      users: [],
+      media_checks: [{
+        _id: 'mc-direct',
+        targetId: TARGET,
+        fileID: 'cloud://env/media/no-subject-token.jpg',
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    const before = residualsOf(await residualScan(db, TARGET, {
+      subjectId: prepared.subjectId,
+      processedTargets: { orders: [], listings: [], masters: [] }
+    }))
+    expect(before).toEqual(expect.arrayContaining([
+      expect.objectContaining({ collection: 'media_checks', field: 'fileID', via: 'host_linked', count: 1 })
+    ]))
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.media_checks[0]).toMatchObject({
+      targetId: prepared.subjectId,
+      fileID: ''
+    })
+  })
+
+  test('reserved 预算用尽停在当前行并续跑,不振荡重置身份游标', async () => {
+    const photos = Array.from({ length: 12 }, (_, i) =>
+      'cloud://env/orders/' + TARGET + '/p' + pad(i + 1) + '.jpg')
+    const fx = baseFx({
+      users: [],
+      orders: [{
+        _id: 'ord-resv12',
+        userOpenid: TARGET,
+        status: 'completed',
+        photos
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = { scanKey: 'orders.userOpenid', afterId: null }
+    const scanKeys = []
+    const reservedIdx = []
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 40) {
+      rounds += 1
+      const { res } = await runPhase(fx, { docBudget: 8, batchSize: 10 })
+      const cursor = fx.deletion_requests[0].cursor || {}
+      scanKeys.push(cursor.scanKey || '')
+      if (cursor.pendingRowId && typeof cursor.reservedFileIdx === 'number') {
+        reservedIdx.push(cursor.reservedFileIdx)
+      }
+      expect(res.budget.spent + res.budget.left).toBe(8)
+      expect(scanKeys.filter(key => key === 'upload_logs.openid')).toHaveLength(0)
+      expect(cursorHasRawFilePii(cursor)).toBe(false)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.orders[0].userOpenid).toBe(prepared.subjectId)
+    expect(reservedIdx.length).toBeGreaterThan(0)
+    for (let i = 1; i < reservedIdx.length; i += 1) {
+      expect(reservedIdx[i]).toBeGreaterThanOrEqual(reservedIdx[i - 1])
+    }
+  })
+
+  test('多行各 1 张图在紧预算下 reserved 续跑能收敛,不卡在 idx=0', async () => {
+    const fx = baseFx({
+      users: [],
+      orders: Array.from({ length: 12 }, (_, i) => ({
+        _id: 'ord-m' + pad(i + 1),
+        userOpenid: TARGET,
+        status: 'completed',
+        photos: ['cloud://env/orders/' + TARGET + '/m' + pad(i + 1) + '.jpg']
+      }))
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = { scanKey: 'orders.userOpenid', afterId: null }
+    const pauses = []
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 50) {
+      rounds += 1
+      const { res } = await runPhase(fx, { docBudget: 10, batchSize: 20 })
+      const cursor = fx.deletion_requests[0].cursor || {}
+      if (cursor.pendingRowId) {
+        pauses.push(cursor.pendingRowId + ':' + (cursor.reservedFileIdx || 0))
+      }
+      expect(res.budget.spent + res.budget.left).toBe(10)
+      expect(cursor.scanKey).not.toBe('upload_logs.openid')
+      expect(cursorHasRawFilePii(cursor)).toBe(false)
+      expect(cursor.pendingFiles).toBeFalsy()
+      expect(cursor.reservedFiles).toBeFalsy()
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(cursorHasRawFilePii(fx.deletion_requests[0].cursor)).toBe(false)
+    expect(fx.orders.every(row => row.userOpenid === prepared.subjectId)).toBe(true)
+    for (let i = 1; i < pauses.length; i += 1) {
+      expect(pauses[i]).not.toBe(pauses[i - 1])
+    }
+  })
+
+  test('cleanupPending 且 master._id===OPENID 时仍把 targetId 改为伪名', async () => {
+    const reserved = 'cloud://env/masters/' + TARGET + '/risk.jpg'
+    const fx = baseFx({
+      users: [],
+      masters: [{
+        _id: TARGET,
+        openid: TARGET,
+        qualPhotos: [reserved],
+        status: 'approved'
+      }],
+      media_checks: [{
+        _id: 'mc-master-open',
+        targetId: TARGET,
+        fileID: reserved,
+        cleanupPending: true,
+        status: 'risky'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 30) {
+      rounds += 1
+      await runPhase(fx)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.media_checks).toHaveLength(1)
+    expect(fx.media_checks[0]).toMatchObject({
+      targetId: prepared.subjectId,
+      fileID: reserved,
+      cleanupPending: true
+    })
+    const stillOpen = (await db.collection('media_checks').where({ targetId: TARGET }).get()).data
+    expect(stillOpen).toEqual([])
+  })
+
+  test('docBudget 计入 escrow 与 users.count,spent+left 守恒', async () => {
+    expect(DOC_BUDGET_CONTRACT.includes).toEqual(expect.arrayContaining([
+      'resolveTarget/readEscrowRecord',
+      'post-identity users.count'
+    ]))
+    const fx = baseFx({ users: [] })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    const { res } = await runPhase(fx, { docBudget: 30, batchSize: 20 })
+    expect(res.budget.spent + res.budget.left).toBe(30)
+    expect(res.budget.byKind.escrow).toBeGreaterThan(0)
+    if (fx.deletion_requests[0].status === 'executed') {
+      expect(res.budget.byKind['users-count']).toBeGreaterThan(0)
+    }
+  })
+
+  test('矩阵声明 media fileID 子串匹配不是 PII 检测器', () => {
+    const row = DELETION_MATRIX.find(item => item.collection === 'media_checks')
+    expect(row.notes).toMatch(/子串/)
+    expect(row.notes).toMatch(/不是 PII 检测器/)
+  })
+
+  test('空页推进也写回 summary/processedTargets,预算用尽不丢宿主名单', async () => {
+    const fx = baseFx({
+      users: [],
+      orders: [{ _id: 'ord-keep', userOpenid: TARGET, status: 'completed', photos: [] }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = { scanKey: 'orders.userOpenid', afterId: null }
+    fx.deletion_requests[0].processedTargets = { orders: [], listings: [], masters: [] }
+    await runPhase(fx, { docBudget: 6, batchSize: 10 })
+    expect(fx.deletion_requests[0].status).toBe('pending_retry')
+    expect(fx.deletion_requests[0].processedTargets.orders).toContain('ord-keep')
+    expect(fx.deletion_requests[0].summary.ordersAnonymized).toBe(1)
+  })
+
+  test('residualScan 身份预算用尽时 continued,且不进入 host walk', async () => {
+    const fx = baseFx({
+      orders: [{ _id: 'ord-x', userOpenid: TARGET, status: 'completed', photos: [] }],
+      moderation_jobs: [{
+        _id: 'job-hidden',
+        targetId: 'ord-x',
+        fileID: 'cloud://env/orders/' + TARGET + '/hidden.jpg',
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const result = await residualScan(db, TARGET, {
+      budgetState: { left: 1 },
+      processedTargets: { orders: ['ord-x'], listings: [], masters: [] }
+    })
+    expect(result.continued).toBe(true)
+    expect(result.cursor.phase).toBe('residual-identity')
+    expect(result.residuals.some(item => item.via === 'host_linked')).toBe(false)
+  })
+
+  test('超过 1000 条属主订单时 blocker 相关投诉扫描受预算约束', async () => {
+    const fx = baseFx({
+      users: [],
+      orders: Array.from({ length: 1005 }, (_, i) => ({
+        _id: 'blk' + pad(i + 1),
+        userOpenid: TARGET,
+        status: 'completed',
+        photos: []
+      }))
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    const first = await runPhase(fx, { docBudget: 6, batchSize: 10 })
+    expect(first.res.counters.deletionExecuted).toBe(0)
+    expect(fx.deletion_requests[0].status).toBe('pending_retry')
+    expect(fx.deletion_requests[0].cursor.scanKey).toBe('blockers')
+    expect(fx.orders.filter(row => row.userOpenid === TARGET)).toHaveLength(1005)
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 40) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 200, batchSize: 50 })
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+  }, 30000)
+
+  test('config 读失败不是文档缺失时阻断删除,不把管理员名单当成空', async () => {
+    const fx = baseFx({ users: [] })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    global.__failGet = (name) => name === 'config'
+    try {
+      const { res } = await runPhase(fx)
+      expect(res.counters.deletionPhaseFailed).toBe(1)
+      expect(fx.deletion_requests[0].status).not.toBe('executed')
+    } finally {
+      delete global.__failGet
+    }
+  })
+})
+
+describe('可恢复游标不含原始 OPENID/fileID', () => {
+  test('writeCursorId 对 7 个已知字段 round-trip,未知字段忽略', () => {
+    const fields = Object.keys(CURSOR_ID_FLAGS)
+    expect(fields).toEqual([
+      'currentHostId', 'hostAfterId', 'afterId', 'pendingRowId',
+      'blockerAfterId', 'jobAfterId', 'mediaAfterId'
+    ])
+    fields.forEach(field => {
+      const flag = CURSOR_ID_FLAGS[field]
+      const cursor = {}
+      writeCursorId(cursor, field, '$subject', TARGET)
+      expect(cursor[field]).toBe('$subject')
+      expect(cursor[flag]).toBe(false)
+      expect(readCursorId(cursor, field, TARGET)).toBe('$subject')
+      expect(exactStringHits(cursor, [TARGET])).toEqual([])
+
+      writeCursorId(cursor, field, TARGET, TARGET)
+      expect(cursor[field]).toBe(null)
+      expect(cursor[flag]).toBe(true)
+      expect(readCursorId(cursor, field, TARGET)).toBe(TARGET)
+      expect(exactStringHits(cursor, [TARGET])).toEqual([])
+
+      clearCursorId(cursor, field)
+      expect(cursor[field]).toBe(null)
+      expect(cursor[flag]).toBe(false)
+      expect(readCursorId(cursor, field, TARGET)).toBe(null)
+    })
+    const stray = { keep: 'ok' }
+    writeCursorId(stray, 'notACursorField', TARGET, TARGET)
+    readCursorId(stray, 'notACursorField', TARGET)
+    clearCursorId(stray, 'notACursorField')
+    expect(stray).toEqual({ keep: 'ok' })
+    expect(Object.prototype.hasOwnProperty.call(stray, 'undefined')).toBe(false)
+
+    expect(writeCursorId(null, 'afterId', TARGET, TARGET)).toBe(null)
+    expect(readCursorId(null, 'afterId', TARGET)).toBe(null)
+    expect(clearCursorId(null, 'afterId')).toBeUndefined()
+    const nullable = {}
+    writeCursorId(nullable, 'afterId', null, TARGET)
+    expect(nullable).toEqual({ afterId: null, afterIsSubject: false })
+  })
+
+  test('master._id===OPENID 时 reserved 暂停只写 pendingRowIsSubject,重跑收敛', async () => {
+    const photos = Array.from({ length: 12 }, (_, i) =>
+      'cloud://env/masters/' + TARGET + '/q' + pad(i + 1) + '.jpg')
+    const fx = baseFx({
+      users: [],
+      masters: [{
+        _id: TARGET,
+        openid: TARGET,
+        qualPhotos: photos,
+        orphanQualPhotos: [],
+        avatarPhoto: ''
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = { scanKey: 'masters.openid', afterId: null }
+    const paused = []
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 40) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 8, batchSize: 10 })
+      const ticket = fx.deletion_requests[0]
+      const cursor = ticket.cursor || {}
+      assertPersistedTicketClean(ticket, TARGET, photos)
+      expect(cursor.pendingFiles).toBeFalsy()
+      expect(cursor.reservedFiles).toBeFalsy()
+      if (cursor.pendingRowIsSubject || cursor.pendingRowId) {
+        paused.push({
+          pendingRowId: cursor.pendingRowId || null,
+          pendingRowIsSubject: !!cursor.pendingRowIsSubject,
+          reservedFileIdx: cursor.reservedFileIdx || 0
+        })
+        expect(cursor.pendingRowId).toBeFalsy()
+        expect(cursor.pendingRowIsSubject).toBe(true)
+        expect(Array.isArray(cursor.reservedIndexes)).toBe(true)
+        cursor.reservedIndexes.forEach(idx => expect(typeof idx).toBe('number'))
+      }
+      const masters = (ticket.processedTargets && ticket.processedTargets.masters) || []
+      expect(masters).not.toContain(TARGET)
+    }
+    expect(paused.length).toBeGreaterThan(0)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.masters).toHaveLength(0)
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET, photos)
+  })
+
+  test('master 文档 ID 不等于 OPENID 时 processedTargets 只记 _id,预算暂停可续跑', async () => {
+    const MASTER_ID = 'master-doc-pause'
+    const photos = Array.from({ length: 12 }, (_, i) =>
+      'cloud://env/masters/' + TARGET + '/p' + pad(i + 1) + '.jpg')
+    const jobFile = 'cloud://env/masters/' + TARGET + '/host.jpg'
+    const fx = baseFx({
+      users: [],
+      masters: [{
+        _id: MASTER_ID,
+        openid: TARGET,
+        qualPhotos: photos,
+        status: 'approved'
+      }],
+      moderation_jobs: [{
+        _id: 'job-mst-pause',
+        targetType: 'master_qualification',
+        targetId: MASTER_ID,
+        fileID: jobFile,
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = { scanKey: 'masters.openid', afterId: null }
+    let sawReserved = false
+    let sawProcessed = false
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 40) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 8, batchSize: 10 })
+      const ticket = fx.deletion_requests[0]
+      const cursor = ticket.cursor || {}
+      assertPersistedTicketClean(ticket, TARGET, photos.concat([jobFile]))
+      if (cursor.pendingRowId || cursor.pendingRowIsSubject) {
+        sawReserved = true
+        expect(cursor.pendingRowIsSubject).toBe(false)
+        expect(cursor.pendingRowId).toBe(MASTER_ID)
+      }
+      const masters = (ticket.processedTargets && ticket.processedTargets.masters) || []
+      expect(masters).not.toContain(TARGET)
+      if (masters.indexOf(MASTER_ID) >= 0) sawProcessed = true
+    }
+    expect(sawReserved).toBe(true)
+    expect(sawProcessed).toBe(true)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.masters).toHaveLength(0)
+    expect(fx.moderation_jobs[0]).toMatchObject({ targetId: MASTER_ID, fileID: '' })
+    expect(fx.deletion_requests[0].processedTargets.masters).toEqual([MASTER_ID])
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET, photos.concat([jobFile]))
+  })
+
+  test('host self 低预算暂停写 currentHostIsSubject,不含原始 OPENID', async () => {
+    const fileID = 'cloud://env/media/' + TARGET + '/self.jpg'
+    const fx = baseFx({
+      users: [],
+      moderation_jobs: [{
+        _id: 'job-self-pause',
+        targetType: 'master_qualification',
+        targetId: TARGET,
+        fileID,
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = {
+      scanKey: HOST_LINKED_SCAN_PLAN[0].key,
+      phase: 'via',
+      kindIdx: 0,
+      listIdx: 0,
+      viaIdx: 0,
+      ownerPass: 0,
+      hostAfterId: null,
+      currentHostId: null
+    }
+    fx.deletion_requests[0].processedTargets = { orders: [], listings: [], masters: [] }
+    let sawSelf = false
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: rounds === 1 ? 16 : 30, batchSize: 10 })
+      const ticket = fx.deletion_requests[0]
+      assertPersistedTicketClean(ticket, TARGET)
+      if (ticket.cursor && ticket.cursor.phase === 'self') {
+        sawSelf = true
+        expect(ticket.cursor.currentHostIsSubject).toBe(true)
+        expect(ticket.cursor.currentHostId).toBeFalsy()
+      }
+    }
+    expect(sawSelf).toBe(true)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs[0]).toMatchObject({
+      targetId: prepared.subjectId,
+      fileID: ''
+    })
+  })
+
+  test('via 命中 master._id===OPENID 时暂停不把 OPENID 写入 currentHostId', async () => {
+    const fileID = 'cloud://env/masters/' + TARGET + '/via.jpg'
+    const fx = baseFx({
+      users: [],
+      masters: [{ _id: TARGET, openid: TARGET, qualPhotos: [], avatarPhoto: '' }],
+      moderation_jobs: [{
+        _id: 'job-via-master',
+        targetType: 'master_qualification',
+        targetId: TARGET,
+        fileID,
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = {
+      scanKey: HOST_LINKED_SCAN_PLAN[0].key,
+      phase: 'via',
+      kindIdx: 0,
+      listIdx: 0,
+      viaIdx: 3,
+      ownerPass: 0,
+      hostAfterId: null,
+      currentHostId: null
+    }
+    fx.deletion_requests[0].processedTargets = { orders: [], listings: [], masters: [] }
+    await runPhase(fx, { docBudget: 6, batchSize: 10 })
+    const mid = fx.deletion_requests[0]
+    expect(mid.status).toBe('pending_retry')
+    assertPersistedTicketClean(mid, TARGET)
+    if (mid.cursor.currentHostIsSubject) {
+      expect(mid.cursor.currentHostId).toBeFalsy()
+    }
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 30, batchSize: 20 })
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs[0]).toMatchObject({
+      targetId: prepared.subjectId,
+      fileID: ''
+    })
+  })
+
+  test('residual self 暂停游标不含原始 OPENID,续跑仍收敛', async () => {
+    const fileID = 'cloud://env/media/' + TARGET + '/residual.jpg'
+    const fx = baseFx({
+      users: [],
+      moderation_jobs: Array.from({ length: 8 }, (_, i) => ({
+        _id: 'job-res-' + pad(i + 1),
+        targetType: 'master_qualification',
+        targetId: TARGET,
+        fileID: 'cloud://env/media/' + TARGET + '/r' + pad(i + 1) + '.jpg',
+        status: 'pass'
+      }))
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = {
+      scanKey: HOST_LINKED_SCAN_PLAN[0].key,
+      phase: 'residual-via',
+      kindIdx: 0,
+      listIdx: 0,
+      viaIdx: 0,
+      ownerPass: 0,
+      hostAfterId: null,
+      currentHostId: null,
+      residualCount: 0,
+      residualMediaCount: 0
+    }
+    fx.deletion_requests[0].processedTargets = { orders: [], listings: [], masters: [] }
+    await runPhase(fx, { docBudget: 16, batchSize: 2 })
+    const mid = fx.deletion_requests[0]
+    expect(mid.status).toBe('pending_retry')
+    expect(String(mid.cursor.phase || '').indexOf('residual')).toBe(0)
+    assertPersistedTicketClean(mid, TARGET)
+    if (mid.cursor.phase === 'residual-self') {
+      expect(mid.cursor.currentHostIsSubject).toBe(true)
+      expect(mid.cursor.currentHostId).toBeFalsy()
+    }
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 30, batchSize: 20 })
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fileID).toContain(TARGET)
+  })
+
+  test('字面 $subject 宿主 ID 不会被解成 OPENID,host 任务仍能解绑', async () => {
+    const collide = '$subject'
+    const fileID = 'cloud://env/listings/' + TARGET + '/collide.jpg'
+    const fx = baseFx({
+      users: [],
+      listings: [{ _id: collide, sellerOpenid: TARGET, photos: [] }],
+      moderation_jobs: [{
+        _id: 'job-collide',
+        targetType: 'listing',
+        targetId: collide,
+        fileID,
+        status: 'pass'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = { scanKey: 'listings.sellerOpenid', afterId: null }
+    let sawCollideHost = false
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 30) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 8, batchSize: 10 })
+      const ticket = fx.deletion_requests[0]
+      assertPersistedTicketClean(ticket, TARGET)
+      const cursor = ticket.cursor || {}
+      if (cursor.currentHostId === collide) {
+        sawCollideHost = true
+        expect(cursor.currentHostIsSubject).toBe(false)
+      }
+      const listings = (ticket.processedTargets && ticket.processedTargets.listings) || []
+      expect(listings).not.toContain(TARGET)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.listings).toHaveLength(0)
+    expect(fx.deletion_requests[0].processedTargets.listings).toEqual([collide])
+    expect(fx.moderation_jobs[0]).toMatchObject({ targetId: collide, fileID: '' })
+    expect(sawCollideHost || fx.moderation_jobs[0].fileID === '').toBe(true)
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET, [fileID])
+  })
+
+  test('job._id===OPENID 时 jobAfterId 写 jobAfterIsSubject,续跑不丢后续任务', async () => {
+    const files = [
+      'cloud://env/orders/' + TARGET + '/j0.jpg',
+      'cloud://env/orders/' + TARGET + '/j1.jpg',
+      'cloud://env/orders/' + TARGET + '/j2.jpg',
+      'cloud://env/orders/' + TARGET + '/j3.jpg'
+    ]
+    const fx = baseFx({
+      users: [],
+      orders: [{ _id: 'ord-job-after', userOpenid: TARGET, status: 'completed', photos: [] }],
+      moderation_jobs: [
+        { _id: TARGET, targetType: 'order', targetId: 'ord-job-after', fileID: files[0], status: 'pass' },
+        { _id: 'zzz-job-a', targetType: 'order', targetId: 'ord-job-after', fileID: files[1], status: 'pass' },
+        { _id: 'zzz-job-b', targetType: 'order', targetId: 'ord-job-after', fileID: files[2], status: 'pass' },
+        { _id: 'zzz-job-c', targetType: 'order', targetId: 'ord-job-after', fileID: files[3], status: 'pass' }
+      ]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].processedTargets = { orders: ['ord-job-after'], listings: [], masters: [] }
+    fx.deletion_requests[0].cursor = {
+      scanKey: HOST_LINKED_SCAN_PLAN[0].key,
+      phase: 'processed',
+      kindIdx: 0,
+      listIdx: 0,
+      viaIdx: 0,
+      ownerPass: 0,
+      currentHostId: null,
+      hostAfterId: null
+    }
+    await runPhase(fx, { docBudget: 6, batchSize: 1 })
+    const mid = fx.deletion_requests[0]
+    expect(mid.status).toBe('pending_retry')
+    assertPersistedTicketClean(mid, TARGET, files)
+    expect(mid.cursor.jobAfterIsSubject).toBe(true)
+    expect(mid.cursor.jobAfterId).toBeFalsy()
+    expect(fx.moderation_jobs.find(row => row._id === TARGET).fileID).toBe('')
+    expect(fx.moderation_jobs.filter(row => row.fileID === '').length).toBeLessThan(4)
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 20, batchSize: 10 })
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET, files)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.every(row => row.fileID === '')).toBe(true)
+  })
+
+  test('media._id===OPENID 时 mediaAfterId 写 mediaAfterIsSubject,续跑仍收敛', async () => {
+    const files = [
+      'cloud://env/orders/' + TARGET + '/m0.jpg',
+      'cloud://env/orders/' + TARGET + '/m1.jpg',
+      'cloud://env/orders/' + TARGET + '/m2.jpg',
+      'cloud://env/orders/' + TARGET + '/m3.jpg'
+    ]
+    const fx = baseFx({
+      users: [],
+      orders: [{ _id: 'ord-media-after', userOpenid: TARGET, status: 'completed', photos: [] }],
+      media_checks: [
+        { _id: TARGET, targetId: 'ord-media-after', fileID: files[0], status: 'pass' },
+        { _id: 'zzz-mc-a', targetId: 'ord-media-after', fileID: files[1], status: 'pass' },
+        { _id: 'zzz-mc-b', targetId: 'ord-media-after', fileID: files[2], status: 'pass' },
+        { _id: 'zzz-mc-c', targetId: 'ord-media-after', fileID: files[3], status: 'pass' }
+      ]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].processedTargets = { orders: ['ord-media-after'], listings: [], masters: [] }
+    fx.deletion_requests[0].cursor = {
+      scanKey: HOST_LINKED_SCAN_PLAN[0].key,
+      phase: 'processed',
+      currentHostId: 'ord-media-after',
+      currentHostIsSubject: false,
+      hostPart: 'media',
+      jobAfterId: null,
+      mediaAfterId: null
+    }
+    await runPhase(fx, { docBudget: 6, batchSize: 1 })
+    const mid = fx.deletion_requests[0]
+    expect(mid.status).toBe('pending_retry')
+    assertPersistedTicketClean(mid, TARGET, files)
+    expect(mid.cursor.mediaAfterIsSubject).toBe(true)
+    expect(mid.cursor.mediaAfterId).toBeFalsy()
+    expect(fx.media_checks.find(row => row._id === TARGET).fileID).toBe('')
+    expect(fx.media_checks.filter(row => row.fileID === '').length).toBeLessThan(4)
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 20, batchSize: 10 })
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET, files)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.media_checks.every(row => row.fileID === '')).toBe(true)
+  })
+
+  test('job._id 字面 $subject 作为普通 afterId 保留,不会解成 OPENID', async () => {
+    const collide = '$subject'
+    const files = [
+      'cloud://env/orders/' + TARGET + '/s0.jpg',
+      'cloud://env/orders/' + TARGET + '/s1.jpg'
+    ]
+    const fx = baseFx({
+      users: [],
+      orders: [{ _id: 'ord-dollar', userOpenid: TARGET, status: 'completed', photos: [] }],
+      moderation_jobs: [
+        { _id: collide, targetType: 'order', targetId: 'ord-dollar', fileID: files[0], status: 'pass' },
+        { _id: 'zzz-after-dollar', targetType: 'order', targetId: 'ord-dollar', fileID: files[1], status: 'pass' }
+      ]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].processedTargets = { orders: ['ord-dollar'], listings: [], masters: [] }
+    fx.deletion_requests[0].cursor = {
+      scanKey: HOST_LINKED_SCAN_PLAN[0].key,
+      phase: 'processed',
+      kindIdx: 0,
+      listIdx: 0,
+      currentHostId: null
+    }
+    await runPhase(fx, { docBudget: 6, batchSize: 1 })
+    const mid = fx.deletion_requests[0]
+    expect(mid.status).toBe('pending_retry')
+    assertPersistedTicketClean(mid, TARGET, files)
+    expect(mid.cursor.jobAfterId).toBe(collide)
+    expect(mid.cursor.jobAfterIsSubject).toBe(false)
+    expect(readCursorId(mid.cursor, 'jobAfterId', TARGET)).toBe(collide)
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 20, batchSize: 10 })
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET, files)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.every(row => row.fileID === '')).toBe(true)
+  })
+
+  test('零预算 escrow 暂停不读 key_escrow,无 legacy 时剥离 recoverable IDs', async () => {
+    const dirtyFiles = [
+      'cloud://env/masters/' + TARGET + '/dirty-a.jpg',
+      'cloud://env/masters/' + TARGET + '/dirty-b.jpg'
+    ]
+    const fx = baseFx({ users: [] })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].openid = ''
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].processedTargets = {
+      orders: [TARGET],
+      listings: [],
+      masters: [TARGET, 'master-keep']
+    }
+    fx.deletion_requests[0].cursor = {
+      scanKey: 'masters.openid',
+      currentHostId: TARGET,
+      jobAfterId: TARGET,
+      mediaAfterId: TARGET,
+      pendingRowId: TARGET,
+      afterId: TARGET,
+      pendingFiles: [dirtyFiles[0]],
+      reservedFiles: [dirtyFiles[1]]
+    }
+    const { res } = await runPhase(fx, { docBudget: 0, batchSize: 10 })
+    expect(res.counters.deletionRetry).toBe(1)
+    expect(res.budget.spent).toBe(0)
+    expect(res.budget.byKind.escrow || 0).toBe(0)
+    const ticket = fx.deletion_requests[0]
+    expect(ticket.status).toBe('pending_retry')
+    assertPersistedTicketClean(ticket, TARGET, dirtyFiles)
+    expect(ticket.cursor.pendingFiles).toBeFalsy()
+    expect(ticket.cursor.reservedFiles).toBeFalsy()
+    expect(ticket.cursor.currentHostId).toBeFalsy()
+    expect(ticket.cursor.jobAfterId).toBeFalsy()
+    expect(ticket.cursor.pendingRowId).toBeFalsy()
+    expect(ticket.cursor.currentHostIsSubject).toBe(false)
+    expect(ticket.processedTargets).toEqual({ orders: [], listings: [], masters: [] })
+  })
+
+  test('零预算且有 legacy openid 时按 legacy 消毒,仍不读 escrow', async () => {
+    const dirtyFiles = ['cloud://env/masters/' + TARGET + '/legacy.jpg']
+    const fx = baseFx({ users: [] })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].openid = TARGET
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].processedTargets = {
+      orders: [null, '', TARGET, 'order-keep', 'order-keep'],
+      masters: [TARGET, 'master-keep']
+    }
+    fx.deletion_requests[0].cursor = {
+      scanKey: 'masters.openid',
+      currentHostId: TARGET,
+      jobAfterId: TARGET,
+      pendingFiles: dirtyFiles,
+      reservedFiles: dirtyFiles.slice(),
+      reservedIndexes: [0, 'not-an-index', null]
+    }
+    const { res } = await runPhase(fx, { docBudget: 0, batchSize: 10 })
+    expect(res.budget.spent).toBe(0)
+    expect(res.budget.byKind.escrow || 0).toBe(0)
+    const ticket = fx.deletion_requests[0]
+    expect(ticket.status).toBe('pending_retry')
+    assertPersistedTicketClean(ticket, TARGET, dirtyFiles)
+    expect(ticket.cursor.currentHostIsSubject).toBe(true)
+    expect(ticket.cursor.jobAfterIsSubject).toBe(true)
+    expect(ticket.cursor.pendingFiles).toBeFalsy()
+    expect(ticket.cursor.reservedIndexes).toEqual([0])
+    expect(ticket.processedTargets.masters).toEqual(['master-keep'])
+    expect(ticket.processedTargets.orders).toEqual(['order-keep'])
+    expect(ticket.processedTargets.listings).toEqual([])
+  })
+
+  test('SUBJECT_UNRESOLVED 重试不回写脏 recoverable IDs', async () => {
+    const dirtyFiles = [
+      'cloud://env/orders/' + TARGET + '/u0.jpg',
+      'cloud://env/orders/' + TARGET + '/u1.jpg'
+    ]
+    const fx = baseFx({
+      users: [],
+      deletion_requests: [{
+        _id: TICKET,
+        subjectId: null,
+        openid: '',
+        status: 'pending_retry',
+        createdAt: new Date(),
+        cursor: {
+          scanKey: 'orders.userOpenid',
+          currentHostId: TARGET,
+          jobAfterId: TARGET,
+          pendingRowId: TARGET,
+          pendingFiles: dirtyFiles,
+          reservedFiles: dirtyFiles.slice()
+        },
+        processedTargets: { orders: [TARGET], listings: [], masters: [TARGET] },
+        progress: { batchSeq: 0 }
+      }]
+    })
+    await runPhase(fx, { docBudget: 20, batchSize: 10 })
+    const ticket = fx.deletion_requests[0]
+    expect(ticket.status).toBe('pending_retry')
+    expect(ticket.lastError).toBe('SUBJECT_UNRESOLVED')
+    assertPersistedTicketClean(ticket, TARGET, dirtyFiles)
+    expect(ticket.cursor.pendingFiles).toBeFalsy()
+    expect(ticket.cursor.reservedFiles).toBeFalsy()
+    expect(ticket.cursor.currentHostId).toBeFalsy()
+    expect(ticket.cursor.jobAfterId).toBeFalsy()
+    expect(ticket.cursor.pendingRowId).toBeFalsy()
+    expect(ticket.processedTargets).toEqual({ orders: [], listings: [], masters: [] })
+  })
+})
+
+describe('覆盖恢复与边界契约', () => {
+  test('处置矩阵逐类执行 upload/contact/master-order/complaint/member/audit actor,cleanupPending 文件保留', async () => {
+    const ordinaryUpload = 'cloud://env/uploads/' + TARGET + '/ordinary.jpg'
+    const mediaReserved = 'cloud://env/uploads/' + TARGET + '/media-reserved.jpg'
+    const jobReserved = 'cloud://env/uploads/' + TARGET + '/job-reserved.jpg'
+    const completedUpload = 'cloud://env/uploads/' + TARGET + '/completed.jpg'
+    const fx = baseFx({
+      upload_logs: [{
+        _id: 'up-pending',
+        openid: TARGET,
+        status: 'pending',
+        fileIDs: [ordinaryUpload, mediaReserved, jobReserved]
+      }, {
+        _id: 'up-pending-duplicate',
+        openid: TARGET,
+        status: 'pending',
+        fileIDs: [ordinaryUpload]
+      }, {
+        _id: 'up-completed',
+        openid: TARGET,
+        status: 'completed',
+        fileIDs: [completedUpload]
+      }],
+      listings: [{
+        _id: 'listing-removed-by',
+        sellerOpenid: 'other-seller',
+        removedBy: TARGET,
+        photos: []
+      }],
+      contact_logs: [{ _id: 'contact-owned', viewerOpenid: TARGET, viewedMasterId: 'master-other' }],
+      orders: [{
+        _id: 'order-master-owned',
+        userOpenid: 'other-user',
+        masterOpenid: TARGET,
+        masterName: '待清理师傅',
+        masterPhone: '13800138000',
+        status: 'completed',
+        photos: []
+      }],
+      reviews: [{
+        _id: 'review-both-roles',
+        userOpenid: TARGET,
+        masterOpenid: TARGET,
+        content: '依法保留文本'
+      }],
+      complaints: [{
+        _id: 'complaint-closed',
+        orderId: 'old-order',
+        fromOpenid: TARGET,
+        status: 'closed',
+        content: '依法保留投诉'
+      }],
+      member_logs: [{
+        _id: 'member-both-roles',
+        masterId: TARGET,
+        masterName: '待清理姓名',
+        operator: TARGET,
+        amountFen: 100
+      }],
+      media_checks: [{
+        _id: 'cleanup-media-reservation',
+        targetId: 'unrelated-media-host',
+        fileID: mediaReserved,
+        cleanupPending: true,
+        status: 'risky'
+      }],
+      moderation_jobs: [{
+        _id: 'cleanup-job-reservation',
+        targetId: 'unrelated-job-host',
+        fileID: jobReserved,
+        cleanupPending: true,
+        status: 'risky'
+      }],
+      moderation_reviews: [{
+        _id: 'moderation-review-both-roles',
+        operator: TARGET,
+        targetId: TARGET,
+        reason: '依法保留决定'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests.push({
+      _id: 'del_history0000000000000000000001',
+      subjectId: prepared.subjectId,
+      openid: TARGET,
+      operator: TARGET,
+      lastRunBy: TARGET,
+      execution: { operator: TARGET },
+      status: 'executed',
+      createdAt: new Date()
+    })
+
+    const { deleted } = await runPhase(fx, { docBudget: 500, batchSize: 50 })
+
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.upload_logs).toEqual([])
+    expect(deleted).toContain(ordinaryUpload)
+    expect(deleted.filter(file => file === ordinaryUpload)).toHaveLength(1)
+    expect(deleted).not.toContain(mediaReserved)
+    expect(deleted).not.toContain(jobReserved)
+    expect(deleted).not.toContain(completedUpload)
+    expect(fx.contact_logs).toEqual([])
+    expect(fx.orders[0]).toMatchObject({
+      masterOpenid: prepared.subjectId,
+      masterName: '',
+      masterPhone: ''
+    })
+    expect(fx.reviews[0]).toMatchObject({
+      userOpenid: prepared.subjectId,
+      masterOpenid: prepared.subjectId,
+      content: '依法保留文本'
+    })
+    expect(fx.complaints[0]).toMatchObject({
+      fromOpenid: prepared.subjectId,
+      content: '依法保留投诉'
+    })
+    expect(fx.member_logs[0]).toMatchObject({
+      masterId: prepared.subjectId,
+      masterName: '',
+      operator: prepared.subjectId
+    })
+    expect(fx.moderation_reviews[0]).toMatchObject({
+      operator: prepared.subjectId,
+      targetId: prepared.subjectId,
+      reason: '依法保留决定'
+    })
+    expect(fx.listings[0].removedBy).toBe(prepared.subjectId)
+    expect(fx.media_checks[0]).toMatchObject({ fileID: mediaReserved, cleanupPending: true })
+    expect(fx.moderation_jobs[0]).toMatchObject({ fileID: jobReserved, cleanupPending: true })
+    expect(fx.deletion_requests[1]).toMatchObject({
+      openid: '',
+      operator: prepared.subjectId,
+      lastRunBy: prepared.subjectId,
+      execution: { operator: prepared.subjectId }
+    })
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET, [ordinaryUpload, mediaReserved, jobReserved, completedUpload])
+  })
+
+  test('blocker 分页把 OPENID afterId 写成 typed marker,续跑从原值之后继续', async () => {
+    const beforeTarget = Array.from({ length: 99 }, (_, i) => ({
+      _id: 'a-blocker-' + pad(i),
+      userOpenid: TARGET,
+      status: 'completed',
+      photos: []
+    }))
+    const fx = baseFx({
+      users: [],
+      orders: beforeTarget.concat([
+        { _id: TARGET, userOpenid: TARGET, status: 'completed', photos: [] },
+        { _id: 'z-blocker-last', userOpenid: TARGET, status: 'completed', photos: [] }
+      ])
+    })
+    const db = fakeDb(fx)
+    const paused = await findBlockers(db, TARGET, { cursor: {} }, { left: 10, spent: 0, byKind: {} })
+
+    expect(paused.continued).toBe(true)
+    expect(paused.cursor).toMatchObject({
+      phase: 'blockers',
+      blockerStep: 'related',
+      blockerFieldIdx: 0,
+      blockerAfterId: null,
+      blockerAfterIsSubject: true
+    })
+    expect(exactStringHits(paused.cursor, [TARGET])).toEqual([])
+
+    const resumed = await findBlockers(
+      db,
+      TARGET,
+      { cursor: paused.cursor },
+      { left: 20, spent: 0, byKind: {} }
+    )
+    expect(resumed).toMatchObject({ continued: false, blockers: [], reasons: [] })
+  })
+
+  test('blocker 每个读预算边界都暂停,越过 blocker gate 后零预算不倒退游标', async () => {
+    const fx = baseFx({ users: [], orders: [], complaints: [] })
+    const db = fakeDb(fx)
+    const integerCases = [
+      [0, 'admin'],
+      [1, 'userActive'],
+      [2, 'masterActive'],
+      [3, 'ownOpen']
+    ]
+    for (const [left, step] of integerCases) {
+      const state = { left, spent: 0, byKind: {} }
+      const result = await findBlockers(db, TARGET, { cursor: {} }, state)
+      expect(result).toMatchObject({ continued: true, cursor: { blockerStep: step } })
+      expect(state.left).toBe(0)
+    }
+
+    const fractionalCases = [
+      [0.5, 'admin'],
+      [1.5, 'userActive'],
+      [2.5, 'masterActive'],
+      [3.5, 'ownOpen']
+    ]
+    for (const [left, step] of fractionalCases) {
+      const state = { left, spent: 0, byKind: {} }
+      const result = await findBlockers(db, TARGET, { cursor: {} }, state)
+      expect(result).toMatchObject({ continued: true, cursor: { blockerStep: step } })
+      expect(state.left).toBe(0)
+    }
+
+    const pastGate = await findBlockers(
+      db,
+      TARGET,
+      { cursor: { scanKey: 'orders.userOpenid', afterId: 'already-handled' } },
+      { left: 0, spent: 0, byKind: {} }
+    )
+    expect(pastGate).toEqual({ continued: false, blockers: [], reasons: [] })
+  })
+
+  test('master 活跃单、本人投诉、相关订单投诉和工单交接标记分别形成 blocker', async () => {
+    const directFx = baseFx({
+      users: [],
+      orders: [{
+        _id: 'active-master-order',
+        userOpenid: 'other-user',
+        masterOpenid: TARGET,
+        status: 'accepted'
+      }],
+      complaints: [{ _id: 'own-open', fromOpenid: TARGET, orderId: 'old-order', status: 'open' }]
+    })
+    const direct = await findBlockers(
+      fakeDb(directFx),
+      TARGET,
+      { cursor: {}, adminHandover: { pending: true } },
+      { left: 50, spent: 0, byKind: {} }
+    )
+    expect(direct.continued).toBe(false)
+    expect(direct.blockers).toEqual(expect.arrayContaining([
+      '进行中订单(作为师傅)',
+      '本人发起的未结投诉',
+      '管理员未交接或未撤权'
+    ]))
+
+    const relatedFx = baseFx({
+      users: [],
+      orders: [{ _id: 'related-order', userOpenid: TARGET, status: 'completed' }],
+      complaints: [{
+        _id: 'related-open',
+        fromOpenid: 'other-user',
+        orderId: 'related-order',
+        status: 'open'
+      }]
+    })
+    const related = await findBlockers(
+      fakeDb(relatedFx), TARGET, { cursor: {} }, { left: 50, spent: 0, byKind: {} }
+    )
+    expect(related).toMatchObject({
+      continued: false,
+      blockers: ['涉及其订单的未结投诉']
+    })
+  })
+
+  test('host ID 收集跨页、合并 subjectId 与 processedTargets 并去重', async () => {
+    const subjectId = 'sub-host-owner'
+    const fx = baseFx({
+      users: [],
+      orders: Array.from({ length: 101 }, (_, i) => ({
+        _id: 'owned-order-' + pad(i),
+        userOpenid: TARGET,
+        status: 'completed'
+      })).concat([
+        { _id: 'subject-master-order', userOpenid: 'other', masterOpenid: subjectId, status: 'completed' }
+      ]),
+      listings: [{ _id: 'owned-listing', sellerOpenid: subjectId, photos: [] }],
+      masters: [
+        { _id: TARGET, openid: TARGET },
+        { _id: 'owned-master', openid: subjectId }
+      ]
+    })
+    const db = fakeDb(fx)
+    const ids = await collectSubjectHostIds(db, TARGET, {
+      subjectId,
+      processedTargets: {
+        orders: ['owned-order-0000', 'processed-only', 'processed-only'],
+        listings: ['owned-listing'],
+        masters: []
+      }
+    })
+
+    expect(ids).toEqual(expect.arrayContaining([
+      TARGET,
+      'owned-order-0000',
+      'owned-order-0100',
+      'subject-master-order',
+      'owned-listing',
+      'owned-master',
+      'processed-only'
+    ]))
+    expect(new Set(ids).size).toBe(ids.length)
+
+    const legacyOnly = await collectSubjectHostIds(db, TARGET)
+    expect(legacyOnly).toEqual(expect.arrayContaining([TARGET, 'owned-order-0100']))
+  })
+
+  test('config 文档缺失按空管理员名单处理,不会误作权限/云读取错误', async () => {
+    const fx = baseFx({ config: [], users: [], orders: [], complaints: [] })
+    const result = await findBlockers(
+      fakeDb(fx), TARGET, { cursor: {} }, { left: 50, spent: 0, byKind: {} }
+    )
+    expect(result).toEqual({ continued: false, blockers: [], reasons: [] })
+  })
+
+  test('docBudget 扣费默认项、精确扣费和不足时归零但不透支', () => {
+    expect(chargeRead(null, 5, 'ignored')).toBe(true)
+    const exact = { left: 3 }
+    expect(chargeRead(exact)).toBe(true)
+    expect(chargeRead(exact, 2, 'escrow')).toBe(true)
+    expect(exact).toEqual({ left: 0, spent: 3, byKind: { read: 1, escrow: 2 } })
+
+    const short = { left: 1, spent: 0, byKind: {} }
+    expect(chargeRead(short, 2, 'page')).toBe(false)
+    expect(short).toEqual({ left: 0, spent: 0, byKind: {} })
+    expect(jobTake()).toBe(1)
+  })
+
+  test('users.remove 失败记录 failedOps 并从身份游标重跑收敛', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    let failUserRemove = true
+    global.__failRemove = (name, id) => name === 'users' && id === TARGET && failUserRemove
+    try {
+      const first = await runPhase(fx, { docBudget: 200, batchSize: 50 })
+      expect(first.res.counters.deletionRetry).toBe(1)
+      expect(fx.deletion_requests[0]).toMatchObject({
+        status: 'pending_retry',
+        cursor: { scanKey: 'upload_logs.openid', afterId: null },
+        failedOps: ['users.remove']
+      })
+      expect(fx.users).toHaveLength(1)
+
+      failUserRemove = false
+      let rounds = 0
+      while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+        rounds += 1
+        await runPhase(fx, { docBudget: 200, batchSize: 50 })
+      }
+      expect(fx.deletion_requests[0].status).toBe('executed')
+      expect(fx.users).toEqual([])
+    } finally {
+      delete global.__failRemove
+    }
+  })
+
+  test('upload/listing reserved 扫描可多轮暂停并保持 typed pendingRow,最终只删非 cleanup 文件', async () => {
+    const uploadFiles = Array.from({ length: 6 }, (_, i) =>
+      'cloud://env/uploads/' + TARGET + '/pause-' + pad(i) + '.jpg')
+    const listingFiles = Array.from({ length: 6 }, (_, i) =>
+      'cloud://env/listings/' + TARGET + '/pause-' + pad(i) + '.jpg')
+    const reservedUpload = uploadFiles[0]
+    const fx = baseFx({
+      users: [],
+      upload_logs: [{ _id: TARGET, openid: TARGET, status: 'pending', fileIDs: uploadFiles }],
+      listings: [{ _id: 'listing-reserved-pause', sellerOpenid: TARGET, photos: listingFiles }],
+      media_checks: [{
+        _id: 'cleanup-upload-pause',
+        targetId: 'unrelated',
+        fileID: reservedUpload,
+        cleanupPending: true,
+        status: 'risky'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    const deleted = []
+    let sawUploadPause = false
+    let sawListingPause = false
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 30) {
+      rounds += 1
+      await runDeletionPhase({
+        db,
+        now: new Date('2026-08-22T00:00:00Z'),
+        deleteFilesStrict: async files => { (files || []).forEach(file => deleted.push(file)) },
+        log: { info() {}, warn() {}, error() {} },
+        options: { batchSize: 50, ticketLimit: 3, docBudget: 10, leaseMs: 60 * 1000 }
+      })
+      const cursor = fx.deletion_requests[0].cursor || {}
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET, uploadFiles.concat(listingFiles))
+      if (cursor.scanKey === 'upload_logs.openid' && cursor.pendingRowIsSubject) {
+        sawUploadPause = true
+        expect(cursor.pendingRowId).toBeFalsy()
+      }
+      if (cursor.scanKey === 'listings.sellerOpenid' && cursor.pendingRowId) {
+        sawListingPause = true
+        expect(cursor.pendingRowId).toBe('listing-reserved-pause')
+        expect(cursor.pendingRowIsSubject).toBe(false)
+      }
+    }
+    expect(sawUploadPause).toBe(true)
+    expect(sawListingPause).toBe(true)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(deleted).not.toContain(reservedUpload)
+    expect(uploadFiles.slice(1).every(file => deleted.includes(file))).toBe(true)
+    expect(listingFiles.every(file => deleted.includes(file))).toBe(true)
+  })
+
+  test('upload 与 listing 删除失败各自保留文档,身份游标重启后依次恢复', async () => {
+    const uploadFile = 'cloud://env/uploads/' + TARGET + '/fail.jpg'
+    const listingFile = 'cloud://env/listings/' + TARGET + '/fail.jpg'
+    const fx = baseFx({
+      users: [],
+      upload_logs: [{ _id: 'upload-fail', openid: TARGET, status: 'pending', fileIDs: [uploadFile] }],
+      listings: [{ _id: 'listing-fail', sellerOpenid: TARGET, photos: [listingFile] }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    const failures = new Set([uploadFile, listingFile])
+    const run = () => runDeletionPhase({
+      db,
+      now: new Date('2026-08-22T00:00:00Z'),
+      deleteFilesStrict: async files => {
+        const failed = (files || []).find(file => failures.has(file))
+        if (failed) throw new Error('injected delete failure')
+      },
+      log: { info() {}, warn() {}, error() {} },
+      options: { batchSize: 50, ticketLimit: 3, docBudget: 200, leaseMs: 60 * 1000 }
+    })
+
+    await run()
+    expect(fx.upload_logs).toHaveLength(1)
+    expect(fx.listings).toHaveLength(1)
+    expect(fx.deletion_requests[0].failedOps).toContain('upload_logs')
+
+    failures.delete(uploadFile)
+    await run()
+    expect(fx.upload_logs).toEqual([])
+    expect(fx.listings).toHaveLength(1)
+    expect(fx.deletion_requests[0].failedOps).toContain('listing photos')
+
+    failures.delete(listingFile)
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await run()
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.listings).toEqual([])
+  })
+
+  test('pendingRow 指向已消失的 subject-owned 文档时清理暂停态并继续收敛', async () => {
+    const fx = baseFx({ users: [] })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = {
+      scanKey: 'users._id',
+      afterId: null,
+      pendingRowId: null,
+      pendingRowIsSubject: true,
+      reservedFileIdx: 3,
+      reservedIndexes: [0]
+    }
+
+    await runPhase(fx, { docBudget: 100, batchSize: 20 })
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.deletion_requests[0].cursor).toEqual(expect.objectContaining({
+      scanKey: null,
+      afterId: null
+    }))
+  })
+
+  test('standalone residual host walk 在预算边界持久化 typed jobAfterId,续跑累计完整残留', async () => {
+    const files = [
+      'cloud://env/orders/' + TARGET + '/residual-0.jpg',
+      'cloud://env/orders/' + TARGET + '/residual-1.jpg'
+    ]
+    const fx = baseFx({
+      users: [],
+      moderation_jobs: [
+        { _id: TARGET, targetId: 'host-residual-budget', fileID: files[0], status: 'pass' },
+        { _id: 'z-residual-job', targetId: 'host-residual-budget', fileID: files[1], status: 'pass' }
+      ]
+    })
+    const db = fakeDb(fx)
+    const first = await residualScan(db, TARGET, {
+      budgetState: { left: residualScanPlan().length + 1, spent: 0, byKind: {} },
+      processedTargets: { orders: ['host-residual-budget'], listings: [], masters: [] },
+      batchSize: 10
+    })
+    expect(first).toMatchObject({
+      continued: true,
+      count: 1,
+      cursor: {
+        phase: 'residual-processed',
+        jobAfterId: null,
+        jobAfterIsSubject: true
+      }
+    })
+    expect(first.residuals).toContainEqual(expect.objectContaining({
+      collection: 'moderation_jobs',
+      count: 1
+    }))
+    expect(exactStringHits(first.cursor, [TARGET])).toEqual([])
+
+    const resumed = await residualScan(db, TARGET, {
+      budgetState: { left: 200, spent: 0, byKind: {} },
+      cursor: first.cursor,
+      processedTargets: { orders: ['host-residual-budget'], listings: [], masters: [] },
+      batchSize: 10
+    })
+    expect(resumed.continued).toBe(false)
+    expect(resumed.residuals).toContainEqual(expect.objectContaining({
+      collection: 'moderation_jobs',
+      count: 2
+    }))
+  })
+
+  test('未过期 running 租约不抢占,过期租约按 token 重新认领并完成', async () => {
+    const future = baseFx({ users: [] })
+    const futureDb = fakeDb(future)
+    const futureSubject = await seedSubject(futureDb)
+    future.deletion_requests[0].subjectId = futureSubject.subjectId
+    future.deletion_requests[0].status = 'running'
+    future.deletion_requests[0].leaseToken = 'lease-live'
+    future.deletion_requests[0].leaseExpiresAt = new Date('2026-08-22T00:05:00Z')
+    const skipped = await runPhase(future)
+    expect(skipped.res.counters.deletionTicketsClaimed).toBe(0)
+    expect(future.deletion_requests[0]).toMatchObject({ status: 'running', leaseToken: 'lease-live' })
+
+    future.deletion_requests[0].leaseExpiresAt = new Date('2026-08-21T23:59:00Z')
+    const reclaimed = await runPhase(future, { docBudget: 200, batchSize: 50 })
+    expect(reclaimed.res.counters.deletionTicketsClaimed).toBe(1)
+    expect(future.deletion_requests[0].status).toBe('executed')
+  })
+
+  test('无 subjectId 的 legacy openid 工单仍迁移完成且不把原值留在可恢复状态', async () => {
+    const fx = baseFx({ users: [] })
+    fx.deletion_requests[0].openid = TARGET
+    fx.deletion_requests[0].subjectId = null
+
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 200, batchSize: 50 })
+    }
+
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.deletion_requests[0].openid).toBe('')
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET)
+    expect(JSON.stringify(fx.audit_ledger)).not.toContain(TARGET)
+  })
+
+  test('无 cursor、subjectId、legacy openid 的随机工单 fail closed 为 SUBJECT_UNRESOLVED', async () => {
+    const fx = baseFx({
+      users: [],
+      deletion_requests: [{
+        _id: 'del_unresolved000000000000000000001',
+        status: 'open',
+        createdAt: new Date(),
+        progress: { batchSeq: 0 }
+      }]
+    })
+    await runPhase(fx, { docBudget: 20, batchSize: 10 })
+    expect(fx.deletion_requests[0]).toMatchObject({
+      status: 'pending_retry',
+      lastError: 'SUBJECT_UNRESOLVED',
+      cursor: { scanKey: null, afterId: null },
+      processedTargets: { orders: [], listings: [], masters: [] }
+    })
   })
 })

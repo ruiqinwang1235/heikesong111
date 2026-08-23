@@ -33,7 +33,9 @@
 
 ## 3. 集合 × 身份字段 × 原始 PII × 云文件 × 保留期
 
-权威数据在 [`cloudfunctions/_shared/deletionMatrix.js`](../cloudfunctions/_shared/deletionMatrix.js)（`MATRIX_VERSION = 2`）。`residualScan` 扫描 `scanIdentityFields`，并按 `HOST_LINKED_SCAN_PLAN` 核验主体宿主记录上的 `moderation_jobs.fileID`。宿主扫描是「属主字段分页 → targetId 等值分页」，禁止全表扫 `moderation_jobs`。
+权威数据在 [`cloudfunctions/_shared/deletionMatrix.js`](../cloudfunctions/_shared/deletionMatrix.js)（`MATRIX_VERSION = 3`）。`residualScan` 扫描 `scanIdentityFields`，并按 `HOST_LINKED_SCAN_PLAN` 核验主体宿主记录上的 `moderation_jobs.fileID` 与非 cleanupPending 的 `media_checks.fileID`(含 targetId===OPENID，cleanupPending 也要改伪名)。`fileID` 路径子串不是 PII 检测器。宿主扫描是「属主字段分页 → targetId 等值分页」，禁止全表扫 `moderation_jobs`。
+
+`docBudget` 单轮读预算（见 `DOC_BUDGET_CONTRACT`）包含：`resolveTarget`/`readEscrowRecord`、阻断门、身份/via/host/residual 的每次 `pageBy` 或点查计 1、每个 reserved fileID、`users.count`。工单游标只存 `pendingRowId`/`reservedFileIdx`/`reservedIndexes` 与 `*IsSubject` 布尔标记，禁止写入 fileID 或原始 OPENID。主体文档用 `pendingRowIsSubject`/`currentHostIsSubject`/`jobAfterIsSubject`/`mediaAfterIsSubject` 恢复，不用哨兵字符串。零预算不读 escrow。early persist 仅用 ticket.openid 消毒；没有 legacy target 则剥离全部可恢复 ID。不含租约、账本、mutation。
 
 | 集合 | 身份字段 | 可扫描? | 原始 PII / 自由文本 / 位置 | 云文件 | 保留期 | 法律保留 | 处置 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -67,14 +69,14 @@
 - `outbox_events` 以订单 `_id` + `targetVersion` 为键,`targetRefs.masterIdHash` 已是哈希,没有原始 OPENID。订单匿名化后 outbox 行保留作通知证据,删除 worker 不得把它当任务队列出队。
 - `moderation_callback_inbox` 只存 `traceId` / payload digest / signature digest,通过 job 关联宿主,没有主体字段。
 - `moderation_worker_state` 是 `_id=default` 的系统游标单例。
-- `moderation_jobs` 的 order/listing `targetId` 是宿主记录 ID;只有师傅资质/头像任务的 `targetId` 可能等于 OPENID。直接身份扫描仍按 `targetId === OPENID`。宿主关联任务必须先按 `orders.userOpenid` / `orders.masterOpenid` / `listings.sellerOpenid` / `masters._id|openid` 分页收集宿主 ID(并合并工单 `processedTargets`,因为商品会硬删),再按 `moderation_jobs.targetId` 等值分页。`fileID` 可能含 `/orders/<OPENID>/` 或 `/listings/<OPENID>/`;删除阶段置空非 `cleanupPending` 的 `fileID`,主体型 `targetId` 改为伪名。`cleanupPending=true` 的 `fileID` 归 T0-05,本阶段不删云文件。
+- `moderation_jobs` 的 order/listing `targetId` 是宿主记录 ID;只有师傅资质/头像任务的 `targetId` 可能等于 OPENID。直接身份扫描仍按 `targetId === OPENID`。宿主关联任务必须先按 `orders.userOpenid` / `orders.masterOpenid` / `listings.sellerOpenid` / `masters._id|openid` 分页收集宿主 ID(并合并工单 `processedTargets`,因为商品会硬删),再按 `moderation_jobs.targetId` 等值分页。微信云开发要求这些 `where(等值)+orderBy(_id)` 使用组合索引,已写入 `HOST_LINKED_REQUIRED_INDEXES` / 预检 manifest / README;`masters._id` 等值走内置主键。`fileID` 可能含 `/orders/<OPENID>/` 或 `/listings/<OPENID>/`;删除阶段置空非 `cleanupPending` 的 `fileID`,主体型 `targetId` 改为伪名。`cleanupPending=true` 的 `fileID` 归 T0-05,本阶段不删云文件。
 - 残留核验必须证明:属于被删主体的宿主记录上,不再残留含该主体的 `moderation_jobs.fileID`(T0-05 `cleanupPending` 例外)。这不是 `targetId === OPENID` 能单独覆盖的。
 
 ## 4. Worker 与 cron 阶段边界
 
 - 状态:`open` / `running` / `pending_retry` / `executed` / `closed`。
 - 每集合稳定游标(`scanKey` + `_id > afterId`)+ 小批量(默认 50)+ 租约(默认 60s)。
-- 单轮文档预算用尽即停,工单保持可续跑;完成前按矩阵 `scanIdentityFields` 与 `HOST_LINKED_SCAN_PLAN` 做残留核验。
+- 单轮文档预算用尽即停,工单保持可续跑。身份扫描、host-linked sweep 与 residual 共用 `docBudget`。双游标先 `processedTargets` 再属主每次 1 条再 `targetId` 分页。空宿主/无变更 jobs 也按读条数扣预算。`masters._id` 只做主键点查,避免 afterId 覆盖成全表 `_id>`。`processedTargets` 只记非主体宿主文档 ID,不写 `row.openid` 或原始 OPENID。self/via 暂停用 `currentHostIsSubject`,job/media 分页用 `jobAfterIsSubject`/`mediaAfterIsSubject`,不用把 OPENID 写入 `currentHostId`/`jobAfterId`/`mediaAfterId`。字面 `$subject` 是合法业务 ID,不得当哨兵。控制台索引仍未验证。
 - 管理员仍在 `config.adminOpenids` 时阻断,不删数据。
 - `cronTimeout` 阶段互斥:
   1. 隐私生命周期(完结订单 180 天)

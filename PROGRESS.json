@@ -5,14 +5,14 @@
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
   "state": "passed",
-  "updatedAt": "2026-08-22T17:29:20.000Z",
+  "updatedAt": "2026-08-23T11:14:11.668Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "bddc8e7",
+  "head": "e1ae4f5",
   "current": {
-    "id": "C2",
-    "summary": "host-linked residual proven via arrayContaining; direct identity residuals kept"
+    "id": "C5",
+    "summary": "typed afterIds + exact-value persist scan; zero-budget no escrow read"
   },
-  "next": "review session (qiji/claude-opus-5); production ACL/key hosting remain unverified",
+  "next": "independent review of new business SHA; U1–U8 remain unverified",
   "blockers": [],
   "acceptance": [
     {
@@ -20,7 +20,7 @@
       "kind": "deliverable",
       "text": "T0-06A 依法保留范围、伪名化密钥托管、集合×字段处置矩阵草案",
       "status": "done",
-      "evidence": "cloudfunctions/_shared/deletionMatrix.js MATRIX_VERSION=2; docs/DELETION_MATRIX.md",
+      "evidence": "cloudfunctions/_shared/deletionMatrix.js MATRIX_VERSION=3; docs/DELETION_MATRIX.md",
       "note": "finalized after T0-05/T0-08 schema freeze"
     },
     {
@@ -36,8 +36,8 @@
       "kind": "deliverable",
       "text": "T0-06B 全集合删除：随机工单 ID、稳定游标、小批量、租约、残留核验",
       "status": "done",
-      "evidence": "cloudfunctions/_shared/deletionWorker.js residualHostLinkedJobs; HOST_LINKED_SCAN_PLAN queryContract=page-hosts-by-owner-then-jobs-by-targetId",
-      "note": "no full-table scan of moderation_jobs"
+      "evidence": "CURSOR_ID_FLAGS 7 fields with write/read/clear; processedTargets never stores row.openid; zero-budget resolveTarget does not read escrow",
+      "note": "WeChat where+orderBy(_id) needs composite indexes; masters._id uses builtin primary key"
     },
     {
       "id": "D4",
@@ -53,7 +53,7 @@
       "text": "非法定保留删除位置/自由文本；保留文本有 PII 扫描、复核、到期",
       "status": "done",
       "evidence": "cloudfunctions/_shared/deletionMatrix.js LEGAL_HOLD_FREE_TEXT",
-      "note": "piiScan remains placeholder_not_a_detector"
+      "note": "piiScan remains placeholder_not_a_detector; not claimed complete"
     },
     {
       "id": "D6",
@@ -61,7 +61,7 @@
       "text": "deletion_requests/member_logs/管理员字段迁到伪名主体；密钥轮换与保留期",
       "status": "done",
       "evidence": "cloudfunctions/_shared/keyEscrow.js; requestDeletion/index.js",
-      "note": "hosting remains application-placeholder; rotation unverified"
+      "note": "hosting remains application-placeholder; rotation unverified; not claimed complete"
     },
     {
       "id": "D7",
@@ -76,8 +76,8 @@
       "kind": "deliverable",
       "text": "结构化日志禁止原始 OPENID/手机号/地址/fileID；平台日志例外入清单",
       "status": "done",
-      "evidence": "docs/DELETION_MATRIX.md wx_cloud_logs; auditLedger FORBIDDEN_KEY_RE",
-      "note": "platform logs remain unrecovered"
+      "evidence": "persistable cursor uses 7 *IsSubject flags; updateTicket sanitizes; early persist strips IDs without legacy target; exact-value collector in test/deletionWorker.test.js",
+      "note": "platform logs remain unrecovered; cloud storage/ACL unverified"
     },
     {
       "id": "C1",
@@ -92,8 +92,8 @@
       "kind": "check",
       "text": "executed 后无法用原 OPENID/联系方式检索非例外字段",
       "status": "done",
-      "evidence": "test/deletionWorker.test.js 残留核验能扫到宿主订单/商品/师傅任务上含主体的 fileID; 45/759 after review rework",
-      "note": "pre-execution fixture still reports direct identity residuals; host-linked asserted via arrayContaining"
+      "evidence": "test/deletionWorker.test.js host-linked residual arrayContaining",
+      "note": ""
     },
     {
       "id": "C3",
@@ -116,8 +116,8 @@
       "kind": "check",
       "text": "重复点击、双 worker、批次中断、文件部分失败最终收敛",
       "status": "done",
-      "evidence": "test/deletionWorker.test.js cleanupPending ownership and cursor/lease convergence tests",
-      "note": ""
+      "evidence": "test/deletionWorker.test.js 可恢复游标: 7-field round-trip, job/media afterId subject+ $subject collision, zero-budget no escrow read, unresolved strip, master reserved/self/via/residual pause",
+      "note": "offline only. not passed: PII detector/key escrow/cloud storage/ACL/real cloud unverified"
     }
   ],
   "unverified": [
@@ -145,23 +145,37 @@
       "id": "U5",
       "text": "audit_ledger cloud database rules deny client update/remove",
       "reason": "repository has explicit application guard only; real cloud ACL/immutable storage unverified"
+    },
+    {
+      "id": "U6",
+      "text": "控制台已创建 host-linked 组合索引且查询不再报 -502005",
+      "reason": "preflight only proves repository declarations; console indexes unverified"
+    },
+    {
+      "id": "U7",
+      "text": "standalone residualScan(db,target) without budgetState still streams all hosts",
+      "reason": "test/offline API; processTicket uses residualHostLinkedWalk + docBudget"
+    },
+    {
+      "id": "U8",
+      "text": "fileID path substring is not a PII detector; cloud storage delete and ACL unverified",
+      "reason": "residual only matches targetId equality or openid substring in fileID; no detector, no real cloud"
     }
   ],
   "tests": {
-    "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache",
-    "passed": 759,
+    "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache ; node scripts/preflight.js --check",
+    "passed": 795,
     "failed": 0,
-    "ranAt": "2026-08-22T17:28:29.000Z",
+    "ranAt": "2026-08-23T11:14:01.366Z",
     "suites": 45,
     "eslint": 0,
-    "syncShared": "ok"
+    "syncShared": "ok",
+    "preflight": "26 pass / 2 expected placeholder fails (config.appid, config.values)",
+    "t006Jest": "test/deletionWorker.test.js 48 passed; test/auditLedger.test.js 9 passed"
   },
   "filesChanged": [
-    "cloudfunctions/_shared/deletionMatrix.js",
     "cloudfunctions/_shared/deletionWorker.js",
-    "cloudfunctions/cronTimeout/deletionMatrix.js",
     "cloudfunctions/cronTimeout/deletionWorker.js",
-    "cloudfunctions/requestDeletion/deletionMatrix.js",
     "docs/DELETION_MATRIX.md",
     "test/deletionWorker.test.js",
     "STATUS.md",

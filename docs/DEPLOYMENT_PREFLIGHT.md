@@ -15,7 +15,7 @@ node scripts/preflight.js --check --json
 - `project.config.json` 的 AppID 已不是占位值且符合形状，`miniprogram/utils/config.js` 的云环境、运营主体、客服电话和四个订阅消息模板已填写。
 - 小程序/云函数根目录一致；19 个云函数目录都拥有 `index.js`、`package.json`、`package-lock.json`，且 package metadata 与 lockfile 根依赖一致。
 - `cloud.openapi.*` 的静态调用与对应云函数 `config.json` 的 `permissions.openapi` 完全一致。
-- 订单池、订单、师傅、投诉、商品和取号查询所需的索引已经在仓库声明；声明与当前 README 的部署清单保持同一组字段和方向。
+- 订单池、订单、师傅、投诉、商品、取号和删除 host-linked 游标查询所需的索引已经在仓库声明；声明与当前 README 的部署清单保持同一组字段和方向。`where(属主字段=值).orderBy('_id')` / `where(targetId=hostId).orderBy('_id')` 需要 `owner+_id` 与 `targetId+_id` 组合索引；`masters._id` 等值走内置主键。
 - `mediaCheckCallback` 只接受受控 HMAC adapter 转发的 `wxa_media_check` envelope；`moderationWorker` 的分钟级 timer、内部来源闸和 `clientCallable=false` 声明存在且与代码目录对应。原生微信回调不能直接绕过 adapter。
 - `cloudfunctions/_shared/logger.js` 导出结构化 logger，并能输出带 `level`、`fn`、`msg`、`ts` 固定字段的单行 JSON；预检通过一次受控 logger 行为探针验证这一必要契约，不绑定具体源码表达式。关键业务函数的 logger 副本和关联键锚点也受静态检查。`publishOrder` 的客户端/云函数 `requestId` 是 T0-01 的硬依赖；若当前代码尚未合入该业务实现，预检应当失败，不能用已有 `orderId/traceId` 冒充完成。
 - `callFn` 为写操作补齐并传播 `correlationId/requestId`；`cloudfunctions/_shared/observability.js` 约定业务事件、技术指标和 outbox 字段，事件/outbox 记录继承父关联 ID 且不得包含原始 OPENID/手机号/地址/fileID。微信 API `accepted` 不得写成最终送达。
@@ -113,10 +113,13 @@ node scripts/preflight.js --check --json
     { "collection": "orders", "fields": [["status", "asc"], ["cityKey", "asc"], ["category", "asc"], ["publishedAt", "desc"]] },
     { "collection": "orders", "fields": [["status", "asc"], ["moderationState", "asc"], ["cityKey", "asc"], ["category", "asc"], ["publishedAt", "desc"]] },
     { "collection": "orders", "fields": [["userOpenid", "asc"], ["publishedAt", "desc"]] },
+    { "collection": "orders", "fields": [["userOpenid", "asc"], ["_id", "asc"]] },
     { "collection": "orders", "fields": [["masterOpenid", "asc"], ["acceptedAt", "desc"]] },
+    { "collection": "orders", "fields": [["masterOpenid", "asc"], ["_id", "asc"]] },
     { "collection": "orders", "fields": [["status", "asc"], ["publishedAt", "asc"]] },
     { "collection": "orders", "fields": [["status", "asc"], ["finishedAt", "asc"]] },
     { "collection": "masters", "fields": [["openid", "asc"]] },
+    { "collection": "masters", "fields": [["openid", "asc"], ["_id", "asc"]] },
     { "collection": "masters", "fields": [["status", "asc"]] },
     { "collection": "masters", "fields": [["status", "asc"], ["cityKey", "asc"], ["memberExpireAt", "asc"]] },
     { "collection": "masters", "fields": [["status", "asc"], ["cityKey", "asc"], ["memberExpireAt", "asc"], ["lastNotifiedAt", "asc"]] },
@@ -127,11 +130,15 @@ node scripts/preflight.js --check --json
     { "collection": "listings", "fields": [["status", "asc"], ["moderationState", "asc"], ["createdAt", "desc"]] },
     { "collection": "listings", "fields": [["status", "asc"], ["condition", "asc"], ["createdAt", "desc"]] },
     { "collection": "listings", "fields": [["sellerOpenid", "asc"], ["createdAt", "desc"]] },
+    { "collection": "listings", "fields": [["sellerOpenid", "asc"], ["_id", "asc"]] },
+    { "collection": "listings", "fields": [["removedBy", "asc"], ["_id", "asc"]] },
     { "collection": "listings", "fields": [["sellerOpenid", "asc"], ["status", "asc"]] },
     { "collection": "contact_logs", "fields": [["viewerOpenid", "asc"]] },
     { "collection": "moderation_jobs", "fields": [["traceId", "asc"], ["createdAt", "asc"]] },
     { "collection": "moderation_jobs", "fields": [["status", "asc"], ["nextRetryAt", "asc"], ["_id", "asc"]] },
     { "collection": "moderation_jobs", "fields": [["targetType", "asc"], ["targetId", "asc"], ["status", "asc"]] },
+    { "collection": "moderation_jobs", "fields": [["targetId", "asc"], ["_id", "asc"]] },
+    { "collection": "media_checks", "fields": [["targetId", "asc"], ["_id", "asc"]] },
     { "collection": "moderation_callback_inbox", "fields": [["status", "asc"], ["nextRetryAt", "asc"], ["_id", "asc"]] },
     { "collection": "outbox_events", "fields": [["targetId", "asc"], ["targetVersion", "asc"], ["status", "asc"]] },
     { "collection": "moderation_reviews", "fields": [["jobId", "asc"], ["_id", "asc"]] }
