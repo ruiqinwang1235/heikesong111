@@ -4,24 +4,24 @@
   "title": "独立审查与验收 — T0 候选合入门",
   "role": "reviewer",
   "state": "blocked",
-  "updatedAt": "2026-08-23T16:50:41.000Z",
+  "updatedAt": "2026-08-23T17:33:54.474Z",
   "branch": "codex/review-acceptance",
-  "head": "095336306b22b600cbcb969619668a02e7a33412",
+  "head": "e9cd5262ff7c43584a2e5a5e16f5dc0529c997bb",
   "current": {
-    "id": "REWORK-COORD",
-    "summary": "fresh 枚举 13 个 worktree：四个实现 HEAD 与既有 verdict 精确相同，post-verdict rev-list 均为 0 且无业务 WIP；review 0953363 非沙箱 46 suites/836 tests 且 coverage 全绿，strict preflight 26/2 真实占位仍红；T0-04 84a48de 等价代码树 44/814 全过但 S76.76/B67.82 红且三方整合仍有 10 个冲突文件，C2/C2b 继续 wait"
+    "id": "T004-C2",
+    "summary": "T0-04 已以双亲 merge e9cd526 合入 review 累积树；Node 20 全量 48 suites/926 tests、coverage S81.34/B72.50/F82.45/L85.43、lint/sync 全绿，strict preflight 27/2 仅真实发布配置占位。剩余阻塞为 C2/C2b 真云 timer/索引/墙钟 P95 与发布配置。"
   },
-  "next": "T0-04 在实现 worktree rebase 到 review 0953363，解决 collections 三份副本、cronTimeout、scripts/preflight.js、sync-shared 及相关部署/进度文档取并集并恢复 coverage 全绿，提交精确新 SHA；另补预发布 5 分钟 C2/C2b 证据",
+  "next": "先在真实预发布云环境创建声明索引、部署 20 个云函数并验证 invariantWorker timer/ACL，补齐 C2/C2b 五分钟墙钟 P95；同时提供企业 AppID、云环境、运营主体、真实客服电话和四个已审核模板 ID，使 strict preflight 达到全绿。",
   "blockers": [
     {
-      "id": "T004-integration-wait",
-      "text": "5c4d040 wrapper / 84a48de business 未变化且 clean；2026-08-23T16:50Z fresh 只读三方 merge-tree（base 3f4ae8b）确认同一 10 个冲突文件：PROGRESS.json、STATUS.md、README.md、collections 三份副本、cronTimeout/index.js、docs/DEPLOYMENT_PREFLIGHT.md、scripts/preflight.js、scripts/sync-shared.js；非沙箱 exact-code tree 44 suites/814 tests 全过但 Statements 76.76% / Branches 67.82% 仍低于门禁，reviewer 不代做业务冲突解决",
-      "since": "2026-08-23T13:31:58.000Z"
+      "id": "T004-C2-wait",
+      "text": "T0-04 代码与离线门禁已整合完成；C2/C2b 仍无真实预发布 timer、复合索引和五分钟墙钟 P95 证据。",
+      "since": "2026-08-23T08:48:43.000Z"
     },
     {
-      "id": "T004-C2-wait",
-      "text": "C2/C2b 仍无预发布墙钟、真实 timer/索引下的 5 分钟 P95 证据",
-      "since": "2026-08-23T08:48:43.000Z"
+      "id": "DEPLOY-CONFIG-wait",
+      "text": "strict preflight 为 27 passed / 2 failed：config.appid 与 config.values 仍是企业 AppID、云环境、运营主体、客服电话/订阅模板等真实发布值占位。",
+      "since": "2026-08-23T17:33:54.474Z"
     }
   ],
   "sessions": [
@@ -30,7 +30,7 @@
       "sessionId": "session-ce4201a9-ed03-4517-bfa2-56c7842c280e",
       "worktree": "/root/work/wt-t004",
       "head": "5c4d040b3e10444ebf7bc12890f56069aa3bd548",
-      "audited": "2026-08-23T16:50Z fresh enumeration: HEAD equals recorded 5c4d040 and post-verdict rev-list=0, clean; business 84a48de68c90595b1e2f99336034e6626bfdd8e8; wrapper differs only in PROGRESS/STATUS; targeted 85/85 and lint/sync green, non-sandbox full 44 suites/814 tests but S76.76/B67.82 gate red; strict preflight 27/2 placeholders; 10-file merge-tree integration wait"
+      "audited": "2026-08-23T17:33:54.474Z integration: business 84a48de merged as exact second parent of e9cd526; conflict union reviewed; Node 20 lint/sync green; full 48 suites/926 tests; coverage S81.34/B72.50/F82.45/L85.43; strict preflight 27/2 placeholders only; C2/C2b remain real-cloud blocked."
     },
     {
       "id": "T005",
@@ -58,17 +58,17 @@
       "id": "REWORK-COORD",
       "kind": "check",
       "text": "统筹剩余 rework：只有精确新 SHA、可整合树与相关门禁均绿色才本地合入",
-      "status": "doing",
-      "evidence": "2026-08-23T16:50:41Z fresh 13-worktree enumeration; exact HEAD equality, post-verdict rev-list=0 and no business WIP; independently recomputed stable patch-id/ancestor audit; read-only merge-tree conflict audit; current review 0953363 and T0-04 84a48de-equivalent exact-code gates",
-      "note": "本轮无 post-verdict 新提交、无新代码 finding、无合入。T0-05/T0-06 保留 accept+merged，T0-04 保持 cumulative integration wait/rebase，T0-08 保留 historical offline accept。"
+      "status": "done",
+      "evidence": "merge e9cd526 (parents 682027c + 84a48de); exact conflict-union audit; Node 20 full 48 suites/926 tests; coverage S81.34/B72.50/F82.45/L85.43; lint/sync green; strict preflight 27/2 placeholders",
+      "note": "T0-04 累积分支整合阻塞已解除；T0-05/T0-06/T0-08 保留既有 accept。剩余工作转入真云 C2/C2b、发布配置和终验。"
     },
     {
       "id": "T004",
       "kind": "check",
       "text": "T0-04 不变量 worker：未结投诉对应 disputeHold；孤立 hold/投诉可被分钟级任务修复或转人工",
       "status": "done",
-      "evidence": "git show 84a48de; 2026-08-23T16:50Z targeted 85/85 and non-sandbox exact-code full 44 suites/814 tests; S76.76/B67.82 threshold failure; lint/sync green; strict preflight 27/2 placeholders; read-only three-way merge-tree reports 10 conflict files against 0953363",
-      "note": "wait/rebase. 84a48de 已改用 root db.serverDate，transaction 不再伪装 command/serverDate，旧 SDK 契约 finding 修复；但累积树不能自动整合且精确树 coverage gate 红。C2/C2b 仍 blocked。"
+      "evidence": "84a48de integrated by merge e9cd526 (exact second parent); full integrated 48 suites/926 tests; coverage S81.34/B72.50/F82.45/L85.43; lint/sync green; strict preflight 27/2 placeholders",
+      "note": "accept offline and merged. 不变量 worker、投诉/admin/cron 写路径、集合/索引/部署声明已取并集；真实 timer/索引与 C2/C2b 五分钟 P95 仍 blocked。"
     },
     {
       "id": "T004-C2a",
@@ -123,41 +123,78 @@
       "kind": "check",
       "text": "精确提交与合入 HEAD 离线门禁：lint、sync-shared --check、全量/定向 Jest、coverage、preflight --check",
       "status": "done",
-      "evidence": "2026-08-23T16:50Z current review 0953363: Node 20.20.2; lint 0, sync 0, tracked business files unchanged, non-sandbox 46 suites/836 tests, S80.13/B71.25/F81.44/L84.32; strict preflight 26/2 placeholders",
-      "note": "accept offline gates. 沙箱内 spawnSync 子进程被阻断而出现同一 2 个空输出假失败，获批的精确同命令非沙箱重跑 836/836 全绿；preflight 两项仍为 config.appid/config.values 真实占位阻断。T0-04 候选 coverage 与整合门仍红。"
+      "evidence": "2026-08-23T17:33:54.474Z integrated e9cd526: Node 20.20.2; ESLint 0; sync-shared idempotent; diff checks clean; 48 suites/926 tests; coverage S81.34/B72.50/F82.45/L85.43; strict preflight 27/2 placeholders",
+      "note": "accept offline gates. 全局门槛 Lines 80 / Statements 78 / Branches 70 / Functions 65 均通过；preflight 两项仅为 config.appid/config.values 真实发布输入阻断。"
     }
   ],
   "unverified": [
-    { "id": "U1", "text": "真实 AppID / 云环境 / 微信开发者工具 / 真机流程", "reason": "preflight 占位失败；无设备验收" },
-    { "id": "U2", "text": "真实云数据库复合索引、wx-server-sdk 事务、条件更新与 timer/ACL", "reason": "仅仓库声明与 fakeDb；T0-04 仍未整合且无真云契约证据" },
-    { "id": "U3", "text": "T0-04 五分钟发现/修复预发布 P95（C2/C2b）", "reason": "假时钟与零延迟 fakeDb 不算 SLA" },
-    { "id": "U4", "text": "T0-05 审核时长 P95、HMAC 回调、worker timer payload/ACL", "reason": "无真实内容安全权限与回调路由" },
-    { "id": "U5", "text": "云存储删除/保留、媒体回调、cleanupPending 真清理", "reason": "无真实存储与回调" },
-    { "id": "U6", "text": "密钥托管/轮换、备份恢复、audit_ledger 云 ACL、控制台 host-linked 索引", "reason": "application-placeholder；无生产托管" },
-    { "id": "U7", "text": "PII 检测器与 fileID 路径子串匹配的隐私完备性", "reason": "piiScan=placeholder_not_a_detector" },
-    { "id": "U8", "text": "订阅消息最终送达与生产监控 sink/告警", "reason": "T0-08 只证明 accepted / deliveryClaim=not_claimed" }
+    {
+      "id": "U1",
+      "text": "真实 AppID / 云环境 / 微信开发者工具 / 真机流程",
+      "reason": "preflight 占位失败；无设备验收"
+    },
+    {
+      "id": "U2",
+      "text": "真实云数据库复合索引、wx-server-sdk 事务、条件更新与 timer/ACL",
+      "reason": "代码与仓库声明已整合；仍只有 fakeDb/静态证明，缺真云索引、事务、条件更新与 timer ACL 证据。"
+    },
+    {
+      "id": "U3",
+      "text": "T0-04 五分钟发现/修复预发布 P95（C2/C2b）",
+      "reason": "假时钟与零延迟 fakeDb 不算 SLA"
+    },
+    {
+      "id": "U4",
+      "text": "T0-05 审核时长 P95、HMAC 回调、worker timer payload/ACL",
+      "reason": "无真实内容安全权限与回调路由"
+    },
+    {
+      "id": "U5",
+      "text": "云存储删除/保留、媒体回调、cleanupPending 真清理",
+      "reason": "无真实存储与回调"
+    },
+    {
+      "id": "U6",
+      "text": "密钥托管/轮换、备份恢复、audit_ledger 云 ACL、控制台 host-linked 索引",
+      "reason": "application-placeholder；无生产托管"
+    },
+    {
+      "id": "U7",
+      "text": "PII 检测器与 fileID 路径子串匹配的隐私完备性",
+      "reason": "piiScan=placeholder_not_a_detector"
+    },
+    {
+      "id": "U8",
+      "text": "订阅消息最终送达与生产监控 sink/告警",
+      "reason": "T0-08 只证明 accepted / deliveryClaim=not_claimed"
+    }
   ],
   "tests": {
-    "command": "review 0953363: npm test -- --runInBand --coverage --silent --coverageReporters=text-summary --coverageDirectory=/tmp/wt-review-coverage-20260824-reviewer-round-nonsandbox",
-    "passed": 836,
+    "command": "e9cd526: NODE_PATH=/root/work/wt-review/node_modules jest --coverage --runInBand --no-cache (Node 20.20.2)",
+    "passed": 926,
     "failed": 0,
-    "suites": 46,
-    "ranAt": "2026-08-23T16:50:41.000Z",
+    "suites": 48,
+    "ranAt": "2026-08-23T17:33:54.474Z",
     "gatePassed": true,
     "coverage": {
-      "lines": 84.32,
-      "statements": 80.13,
-      "branches": 71.25,
-      "functions": 81.44,
-      "thresholds": { "lines": 80, "statements": 78, "branches": 70, "functions": 65 },
+      "lines": 85.43,
+      "statements": 81.34,
+      "branches": 72.5,
+      "functions": 82.45,
+      "thresholds": {
+        "lines": 80,
+        "statements": 78,
+        "branches": 70,
+        "functions": 65
+      },
       "failedThresholds": [],
       "exitCode": 0
     },
-    "preflight": "2026-08-23T16:50Z fresh strict --check: review 0953363 26 passed / 2 expected placeholder failures (config.appid/config.values); T0-04 27/2 same placeholders",
-    "lint": "2026-08-23T16:50Z fresh review 0953363 and T0-04 84a48de-equivalent tree exit 0",
-    "sync": "2026-08-23T16:50Z fresh review 0953363 and T0-04 84a48de-equivalent tree exit 0",
+    "preflight": "2026-08-23T17:33:54.474Z strict --check: 27 passed / 2 expected real-config failures (config.appid/config.values)",
+    "lint": "2026-08-23T17:33:54.474Z integrated e9cd526 Node 20.20.2 ESLint exit 0",
+    "sync": "2026-08-23T17:33:54.474Z integrated e9cd526 sync-shared idempotent and copies byte-identical",
     "targeted": {
-      "t004": "2026-08-23T16:50Z 84a48de-equivalent wrapper 5c4d040 targeted 85/85; non-sandbox full 44 suites/814 tests, coverage threshold failed S76.76/B67.82/F78.28/L81.03",
+      "t004": "2026-08-23T17:33:54.474Z integrated merge e9cd526; exact second parent 84a48de; full 48 suites/926 tests and all global coverage thresholds green",
       "t005": "b090de6 moderation 30/30",
       "t006": "6c69c28 deletionWorker+auditLedger+keyEscrow 80/80"
     },
