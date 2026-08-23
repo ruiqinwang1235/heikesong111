@@ -25,11 +25,13 @@ const MAP = {
   'keyEscrow.js': ['requestDeletion', 'cronTimeout'],
   'auditLedger.js': ['requestDeletion', 'cronTimeout'],
   'deletionWorker.js': ['cronTimeout'],
+  'invariant.js': ['complain', 'admin', 'invariantWorker', 'cronTimeout'],
   // 日志同步到全部云函数:console.error 逐步迁移,新函数直接用
   'logger.js': ['login', 'publishOrder', 'getOrders', 'grabOrder', 'finishOrder', 'confirmOrder',
                 'cancelOrder', 'submitReview', 'applyMaster', 'complain', 'requestDeletion',
                 'admin', 'cronTimeout', 'mediaCheckCallback', 'registerUpload',
-                'publishListing', 'getListings', 'updateListing', 'moderationWorker'],
+                'publishListing', 'getListings', 'updateListing', 'moderationWorker',
+                'invariantWorker'],
   // 关联协议/事件/指标约定:先同步到写路径,其余函数可按需接入
   'observability.js': ['publishOrder', 'grabOrder']
 }

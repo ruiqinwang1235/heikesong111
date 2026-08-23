@@ -7,6 +7,7 @@ const _ = db.command
 
 const textSafe = require('./textSafe')(cloud)
 const log = require('./logger')('complain')
+const invariant = require('./invariant')
 
 function bad(msg) { return { ok: false, msg } }
 
@@ -201,8 +202,13 @@ exports.main = async (event) => {
       if (inTx.status === 'open') {
         const currentOrder = await getOptionalDoc(tx.collection('orders'), orderId)
         if (currentOrder && currentOrder.disputeHold !== true) {
-          const repair = await tx.collection('orders').doc(orderId).update({ data: { disputeHold: true } })
+          const repair = await tx.collection('orders').doc(orderId).update({
+            data: invariant.holdWrite(true, db)
+          })
           if (repair.stats.updated !== 1) throw new Error('disputeHold repair failed')
+          await invariant.enqueueComplaintInvariant(tx, db, {
+            orderId, complaintId: request.complaintId, reason: 'complaint_hold_repair'
+          })
           await tx.commit()
           committed = true
           return idempotent(request.complaintId)
@@ -231,7 +237,7 @@ exports.main = async (event) => {
     }
 
     const claim = await tx.collection('orders').where({ _id: orderId, disputeHold: _.neq(true) })
-      .update({ data: { disputeHold: true } })
+      .update({ data: invariant.holdWrite(true, db) })
     if (claim.stats.updated !== 1) {
       await rollbackQuietly(tx, { complaintId: request.complaintId, orderId })
       return bad('该订单已有待处理投诉,平台会尽快联系您')
@@ -253,6 +259,9 @@ exports.main = async (event) => {
         createdAt: db.serverDate()
       }
     })
+    await invariant.enqueueComplaintInvariant(tx, db, {
+      orderId, complaintId: request.complaintId, reason: 'complaint_created'
+    })
     await tx.commit()
     committed = true
     return { ok: true, complaintId: request.complaintId, legacy: request.legacy }
@@ -263,6 +272,7 @@ exports.main = async (event) => {
       const persisted = await getOptionalDoc(db.collection('complaints'), request.complaintId)
       if (persisted) {
         if (!sameComplaint(persisted, expected)) return bad('请求标识已用于其他投诉,请换一个请求标识')
+        await invariant.alignOrderHold(db, orderId)
         return idempotent(request.complaintId)
       }
     } catch (readError) {

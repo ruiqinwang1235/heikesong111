@@ -13,10 +13,10 @@ node scripts/preflight.js --check --json
 ## 这套门禁能证明什么
 
 - `project.config.json` 的 AppID 已不是占位值且符合形状，`miniprogram/utils/config.js` 的云环境、运营主体、客服电话和四个订阅消息模板已填写。
-- 小程序/云函数根目录一致；19 个云函数目录都拥有 `index.js`、`package.json`、`package-lock.json`，且 package metadata 与 lockfile 根依赖一致。
+- 小程序/云函数根目录一致；20 个云函数目录都拥有 `index.js`、`package.json`、`package-lock.json`，且 package metadata 与 lockfile 根依赖一致。
 - `cloud.openapi.*` 的静态调用与对应云函数 `config.json` 的 `permissions.openapi` 完全一致。
 - 订单池、订单、师傅、投诉、商品、取号和删除 host-linked 游标查询所需的索引已经在仓库声明；声明与当前 README 的部署清单保持同一组字段和方向。`where(属主字段=值).orderBy('_id')` / `where(targetId=hostId).orderBy('_id')` 需要 `owner+_id` 与 `targetId+_id` 组合索引；`masters._id` 等值走内置主键。
-- `mediaCheckCallback` 只接受受控 HMAC adapter 转发的 `wxa_media_check` envelope；`moderationWorker` 的分钟级 timer、内部来源闸和 `clientCallable=false` 声明存在且与代码目录对应。原生微信回调不能直接绕过 adapter。
+- `mediaCheckCallback` 只接受受控 HMAC adapter 转发的 `wxa_media_check` envelope；`moderationWorker` 的分钟级 timer、内部来源闸和 `clientCallable=false` 声明存在且与代码目录对应。原生微信回调不能直接绕过 adapter。`invariantWorker` 以同样的分钟级 timer（`0 */1 * * * * *`）和 `clientCallable=false` 运行，**不宣称 5 分钟发现 SLA**；fresh-window 仅用于新投诉/新冻结查询。仓库声明 `invariant_checks` / `invariant_events` / `invariant_worker_state` 及对应复合索引。真实云索引、timer payload/ACL 仍未验证。
 - `cloudfunctions/_shared/logger.js` 导出结构化 logger，并能输出带 `level`、`fn`、`msg`、`ts` 固定字段的单行 JSON；预检通过一次受控 logger 行为探针验证这一必要契约，不绑定具体源码表达式。关键业务函数的 logger 副本和关联键锚点也受静态检查。`publishOrder` 的客户端/云函数 `requestId` 是 T0-01 的硬依赖；若当前代码尚未合入该业务实现，预检应当失败，不能用已有 `orderId/traceId` 冒充完成。
 - `callFn` 为写操作补齐并传播 `correlationId/requestId`；`cloudfunctions/_shared/observability.js` 约定业务事件、技术指标和 outbox 字段，事件/outbox 记录继承父关联 ID 且不得包含原始 OPENID/手机号/地址/fileID。微信 API `accepted` 不得写成最终送达。
 - 根 `package.json` 的 Jest `coverageThreshold` 与 `test:coverage`、两个 GitHub Actions workflow 必须实际执行 lint、覆盖率门槛、`sync-shared --check` 和 preflight。
@@ -47,7 +47,7 @@ node scripts/preflight.js --check --json
 - 真实 AppID、云环境权限、云存储“仅创建者可读写”权限、数据库集合权限和实际索引已在云控制台生效；
 - 微信原生 `wxa_media_check` 消息推送、HMAC adapter 的真实签名/转发/送达链路、`mediaCheckCallback` 的 ACL 已启用并能到达回调入口；
 - 订阅消息模板已申请、字段匹配、用户已授权且线上能送达；
-- 所有云函数已“上传并部署：云端安装依赖”，`cronTimeout` 与 `moderationWorker` 触发器已上传并运行；timer payload 是否真实符合 `source=cloud.timer/triggerName=moderation-minute` 仍未验证；
+- 所有云函数已“上传并部署：云端安装依赖”，`cronTimeout`、`moderationWorker` 与 `invariantWorker` 触发器已上传并运行；timer payload 是否真实符合 `source=cloud.timer/triggerName=moderation-minute|invariant-minute` 仍未验证；
 - 两部手机的登录、并发抢单、媒体审核回调、订单闭环、买空调取号和删除账号流程。
 
 <!-- PREFLIGHT-MANIFEST
@@ -67,6 +67,7 @@ node scripts/preflight.js --check --json
     "login",
     "mediaCheckCallback",
     "moderationWorker",
+    "invariantWorker",
     "publishListing",
     "publishOrder",
     "registerUpload",
@@ -107,6 +108,16 @@ node scripts/preflight.js --check --json
       "config": "0 */1 * * * * *",
       "source": "cloud.timer",
       "clientCallable": false
+    },
+    {
+      "functionName": "invariantWorker",
+      "name": "invariant-minute",
+      "type": "timer",
+      "config": "0 */1 * * * * *",
+      "source": "cloud.timer",
+      "clientCallable": false,
+      "slaClaimed": false,
+      "freshWindowMs": 300000
     }
   ],
   "indexes": [
@@ -141,21 +152,31 @@ node scripts/preflight.js --check --json
     { "collection": "media_checks", "fields": [["targetId", "asc"], ["_id", "asc"]] },
     { "collection": "moderation_callback_inbox", "fields": [["status", "asc"], ["nextRetryAt", "asc"], ["_id", "asc"]] },
     { "collection": "outbox_events", "fields": [["targetId", "asc"], ["targetVersion", "asc"], ["status", "asc"]] },
-    { "collection": "moderation_reviews", "fields": [["jobId", "asc"], ["_id", "asc"]] }
+    { "collection": "moderation_reviews", "fields": [["jobId", "asc"], ["_id", "asc"]] },
+    { "collection": "orders", "fields": [["disputeHold", "asc"], ["_id", "asc"]] },
+    { "collection": "orders", "fields": [["disputeHold", "asc"], ["disputeHoldUpdatedAt", "desc"], ["_id", "desc"]] },
+    { "collection": "complaints", "fields": [["status", "asc"], ["_id", "asc"]] },
+    { "collection": "complaints", "fields": [["status", "asc"], ["createdAt", "asc"], ["_id", "asc"]] },
+    { "collection": "invariant_checks", "fields": [["status", "asc"], ["nextCheckAt", "asc"], ["_id", "asc"]] },
+    { "collection": "invariant_checks", "fields": [["status", "asc"], ["nextRetryAt", "asc"], ["_id", "asc"]] },
+    { "collection": "invariant_checks", "fields": [["status", "asc"], ["leaseUntil", "asc"], ["_id", "asc"]] },
+    { "collection": "invariant_checks", "fields": [["targetType", "asc"], ["targetId", "asc"]] },
+    { "collection": "invariant_events", "fields": [["checkId", "asc"], ["_id", "asc"]] }
   ],
   "observability": {
     "structuredLogger": "cloudfunctions/_shared/logger.js",
     "fixedFields": ["level", "fn", "msg", "ts"],
     "correlationKeys": ["orderId", "listingId", "requestId", "correlationId", "traceId"],
     "requestIdFlows": ["publishListing", "admin.grantMember", "publishOrder"],
-    "traceIdFlows": ["publishOrder", "applyMaster", "mediaCheckCallback", "moderationWorker", "cronTimeout"],
+    "traceIdFlows": ["publishOrder", "applyMaster", "mediaCheckCallback", "moderationWorker", "cronTimeout", "invariantWorker"],
     "notProven": [
       "cloud console state",
       "real-device flow",
       "wechat final delivery",
       "native wxa_media_check to HMAC adapter delivery",
       "moderationWorker native timer payload and ACL",
-      "MODERATION_CALLBACK_HMAC_KEY/MODERATION_WORKER_TOKEN production secret provisioning",
+      "invariantWorker native timer payload and ACL",
+      "MODERATION_CALLBACK_HMAC_KEY/MODERATION_WORKER_TOKEN/INVARIANT_WORKER_TOKEN production secret provisioning",
       "outbox event final notification delivery"
     ]
   }

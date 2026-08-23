@@ -128,7 +128,11 @@ CI 通过一次 `npm run test:coverage` 执行全量离线测试和覆盖率检�
    - `orders`:`status↑ + publishedAt↑`、`status↑ + finishedAt↑`(cronTimeout 定时关单/自动确认)
    - `masters`:`openid↑`(唯一)、`openid↑ + _id↑`(删号按 openid 游标;按 `_id` 点查走内置主键)、`status↑`、`status↑ + cityKey↑ + memberExpireAt↑`(发单后圈同城有效会员推订阅通知)、`status↑ + cityKey↑ + memberExpireAt↑ + lastNotifiedAt↑`(新单通知轮转选取;memberExpireAt 是范围条件,排序在内存完成,单城师傅量大后如变慢再调优)
    - `reviews`:`orderId↑`
-   - `complaints`:`orderId↑ + status↑`(投诉单单去重查询)、`fromOpenid↑ + createdAt↓`(24h 限频)
+   - `complaints`:`orderId↑ + status↑`(投诉单单去重查询)、`fromOpenid↑ + createdAt↓`(24h 限频)、`status↑ + _id↑`(不变量 worker 轮转扫描 open 投诉)、`status↑ + createdAt↑ + _id↑`(fresh-window 新投诉扫描,非 SLA)
+   - `orders`:`disputeHold↑ + _id↑`(不变量 worker 轮转扫描孤立冻结)、`disputeHold↑ + disputeHoldUpdatedAt↓ + _id↓`(fresh-window 新冻结,complain/admin/cron/repair 写入时间戳,非 SLA)
+   - `invariant_checks`:`status↑ + nextCheckAt↑ + _id↑`、`status↑ + nextRetryAt↑ + _id↑`、`status↑ + leaseUntil↑ + _id↑`、`targetType↑ + targetId↑`(WHERE 到期字段 + 唯一 `_id` 排序/游标;nextRetryAt 只服务失败退避查询)
+   - `invariant_events`:`checkId↑ + _id↑`(确定性 check/repair/triage 事件)
+   - `invariant_worker_state`:`_id` 点查(open/held 种子游标,值为投诉/订单 `_id`)
    - `listings`(买空调频道):**`status↑ + createdAt↓`**(市场"全部"+管理员筛选)、`status↑ + condition↑ + createdAt↓`(新机/二手筛选)、`sellerOpenid↑ + createdAt↓`(我的上架)、`sellerOpenid↑ + _id↑`(删号宿主游标)、`removedBy↑ + _id↑`(管理员下架人伪名化)、`sellerOpenid↑ + status↑`(在售数上限/批量下架/重挂复核)
    - `moderation_jobs`:`targetId↑ + _id↑`(删号按宿主文档解绑审核任务;已有 status/nextRetryAt/_id 与 targetType/targetId/status 不能替代 orderBy('_id'))
    - `media_checks`:`targetId↑ + _id↑`(删号按宿主置空非 cleanupPending 的 fileID)
@@ -139,7 +143,7 @@ CI 通过一次 `npm run test:coverage` 执行全量离线测试和覆盖率检�
 ### 6. 图片内容安全回调(建议上线前配好)
 - 用户照片与师傅资质照片会经 `mediaCheckAsync` 异步送检,结果需要微信回调:
 - 云开发控制台 → 设置 → **消息推送** → 添加:消息类型 `event`,事件类型 `wxa_media_check`,推送模式选**云函数**,目标选 `mediaCheckCallback`
-- 不配置也不影响功能(照片不会被检测,fail-open),但提审与运营有风险,建议务必配置
+- 当前审核链路按 fail-closed 处理:回调或 worker 未配置/不可用时,待审的公开内容不会被放行；这会阻塞图片展示与相关通知,因此上线前必须配置并验证真实回调、定时器和告警
 - 违规处理策略:订单/商品照片(对外公开)自动摘除并删文件,商品照片被摘光时自动下架;师傅资质照片(仅管理员可见)只标红提示,由审核判断
 
 ### 7. 订阅消息(可选,建议上线前配好)

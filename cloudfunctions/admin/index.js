@@ -11,6 +11,7 @@ const moderation = require('./moderation')
 const { AUTO_COLLECTIONS } = require('./collections')
 const deleteFilesStrict = require('./storage')(cloud)
 const log = require('./logger')('admin')
+const invariant = require('./invariant')
 
 function bad(msg) { return { ok: false, msg } }
 
@@ -209,6 +210,17 @@ const actions = {
     }).count().catch(() => ({ total: 0 }))).total
     const workerState = (await db.collection('moderation_worker_state').doc('default').get()
       .catch(() => ({ data: null }))).data
+    const invariantQueued = (await db.collection('invariant_checks').where({
+      status: invariant.CHECK_STATUS.QUEUED
+    }).count().catch(() => ({ total: 0 }))).total
+    const invariantManualTriage = (await db.collection('invariant_checks').where({
+      status: invariant.CHECK_STATUS.MANUAL
+    }).count().catch(() => ({ total: 0 }))).total
+    const invariantEvents = (await db.collection('invariant_events').where({
+      kind: invariant.EVENT_KIND.TRIAGE
+    }).count().catch(() => ({ total: 0 }))).total
+    const invariantWorkerState = (await db.collection('invariant_worker_state').doc('default').get()
+      .catch(() => ({ data: null }))).data
 
     return {
       ok: true,
@@ -221,9 +233,14 @@ const actions = {
       } : { ageHours: null, stale: true, error: '', closed: 0, autoConfirmed: 0, privacyCleaned: 0 },
       mediaStuck, mediaCleanupFailed, openComplaints, openDeletions, deletionsOverdue, pendingMasters,
       deadLetterJobs, reviewJobs, unknownJobs, blockedOutbox, callbackInboxQueued,
+      invariantQueued, invariantManualTriage, invariantEvents,
       workerCursor: workerState ? {
         jobCursor: workerState.jobCursor || null,
         callbackCursor: workerState.callbackCursor || null
+      } : null,
+      invariantCursor: invariantWorkerState ? {
+        openCursor: invariantWorkerState.openCursor || null,
+        heldCursor: invariantWorkerState.heldCursor || null
       } : null
     }
   },
@@ -530,6 +547,7 @@ const actions = {
       }
       if (c.status !== 'open') {
         await rollbackQuietly(tx, { complaintId })
+        if (c.orderId) await invariant.alignOrderHold(db, c.orderId)
         if (sameComplaintHandling(c, openid, cleanNote)) return { ok: true, duplicated: true }
         return bad('该投诉已被其他处理操作关闭,请刷新')
       }
@@ -547,11 +565,14 @@ const actions = {
           const shouldHold = stillOpen > 0
           if ((order.disputeHold === true) !== shouldHold) {
             const holdRes = await tx.collection('orders').doc(c.orderId).update({
-              data: { disputeHold: shouldHold }
+              data: invariant.holdWrite(shouldHold, db)
             })
             if (holdRes.stats.updated !== 1) throw new Error('disputeHold changed concurrently')
           }
         }
+        await invariant.enqueueComplaintInvariant(tx, db, {
+          orderId: c.orderId, complaintId, reason: 'complaint_closed'
+        })
       }
 
       await tx.commit()
@@ -564,6 +585,7 @@ const actions = {
         // 与投诉提交相同,commit 的响应可能在云端已落库后才超时。只有根库中
         // operator+规范化处理记录都相同才收敛为幂等成功;其他处理载荷不能冒充。
         const persisted = await getOptionalDoc(db.collection('complaints'), complaintId)
+        if (persisted && persisted.orderId) await invariant.alignOrderHold(db, persisted.orderId)
         if (sameComplaintHandling(persisted, openid, cleanNote)) return { ok: true, duplicated: true }
         if (persisted && persisted.status !== 'open') return bad('该投诉已被其他处理操作关闭,请刷新')
       } catch (readError) {

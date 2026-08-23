@@ -1,0 +1,14 @@
+{
+  "timeout": 60,
+  "triggers": [
+    {
+      "name": "invariant-minute",
+      "type": "timer",
+      "config": "0 */1 * * * * *"
+    }
+  ],
+  "access": {
+    "clientCallable": false,
+    "internalTokenEnv": "INVARIANT_WORKER_TOKEN"
+  }
+}

@@ -81,15 +81,20 @@ function fakeDb(fixtures, state) {
       // 事务内写入自己的快照版本;只有 commit 才触碰根数据库版本。
       const transactionDb = fakeDb(snapshot, { revision: 0 })
       let settled = false
+      // @cloudbase/database@1.4.1 的 Transaction 不挂根 Db 的 command/serverDate；
+      // 时间表达式和命令必须由根 db 创建，再交给 transaction.collection(...) 写入。
       return {
-        command: transactionDb.command,
-        serverDate: transactionDb.serverDate,
         collection: transactionDb.collection,
         async commit() {
           if (settled) throw new Error('transaction already settled')
           if (commitFailure()) {
             settled = true
             throw new Error('transaction commit failed (injected)')
+          }
+          const beforeCommit = global.__beforeTransactionCommit
+          if (beforeCommit) {
+            delete global.__beforeTransactionCommit
+            await beforeCommit()
           }
           if (dbState.revision !== baseRevision) {
             settled = true
@@ -110,7 +115,11 @@ function fakeDb(fixtures, state) {
     collection(name) {
       const rows = fixtures[name] || (fixtures[name] = [])
       const query = (filter, opts = {}) => ({
-        orderBy: (field, direction = 'asc') => query(filter, Object.assign({}, opts, { order: { field, direction } })),
+        orderBy: (field, direction = 'asc') => {
+          const prev = opts.orders || (opts.order ? [opts.order] : [])
+          const next = prev.concat([{ field, direction }])
+          return query(filter, Object.assign({}, opts, { order: next[next.length - 1], orders: next }))
+        },
         skip: (count = 0) => query(filter, Object.assign({}, opts, { skip: count })),
         limit: (count = rows.length) => query(filter, Object.assign({}, opts, { limit: count })),
         // 读取返回深拷贝:真库的查询结果是快照,不随后续 update 变化(structuredClone 保留 Date)
@@ -120,14 +129,17 @@ function fakeDb(fixtures, state) {
             throw new Error('db read failed (injected)')
           }
           let data = rows.filter(r => matches(r, filter))
-          if (opts.order) {
-            const { field, direction } = opts.order
+          const specs = opts.orders || (opts.order ? [opts.order] : [])
+          if (specs.length) {
             data = data.slice().sort((a, b) => {
-              const av = a[field]; const bv = b[field]
-              const left = av instanceof Date ? av.getTime() : av
-              const right = bv instanceof Date ? bv.getTime() : bv
-              if (left === right) return 0
-              return (left < right ? -1 : 1) * (direction === 'desc' ? -1 : 1)
+              for (const { field, direction } of specs) {
+                const av = a[field]; const bv = b[field]
+                const left = av instanceof Date ? av.getTime() : av
+                const right = bv instanceof Date ? bv.getTime() : bv
+                if (left === right) continue
+                return (left < right ? -1 : 1) * (direction === 'desc' ? -1 : 1)
+              }
+              return 0
             })
           }
           if (opts.skip) data = data.slice(opts.skip)
@@ -205,9 +217,15 @@ function fakeDb(fixtures, state) {
         where: (q) => query(q),
         async add({ data }) {
           // 故障注入:global.__failNextAdd = true 时下一次 add 抛通用写失败(非 _id 冲突)
+          // 也可为 (集合名, data) => bool;函数形态保持钩子,便于定向失败 TRIAGE 事件写入。
           if (global.__failNextAdd) {
-            global.__failNextAdd = false
-            throw new Error('db write failed (injected)')
+            const shouldFail = typeof global.__failNextAdd === 'function'
+              ? !!global.__failNextAdd(name, data)
+              : true
+            if (shouldFail) {
+              if (typeof global.__failNextAdd !== 'function') global.__failNextAdd = false
+              throw new Error('db write failed (injected)')
+            }
           }
           if (data._id !== undefined && rows.some(r => r._id === data._id)) {
             throw new Error('duplicate _id: ' + data._id) // 与真库一致:_id 冲突写入失败

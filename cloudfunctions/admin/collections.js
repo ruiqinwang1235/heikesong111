@@ -8,7 +8,8 @@ const AUTO_COLLECTIONS = [
   'listings', 'contact_logs',
   'moderation_jobs', 'moderation_callback_inbox', 'moderation_worker_state',
   'outbox_events', 'moderation_reviews',
-  'audit_ledger', 'key_escrow'
+  'audit_ledger', 'key_escrow',
+  'invariant_checks', 'invariant_events', 'invariant_worker_state'
 ]
 
 module.exports = { AUTO_COLLECTIONS }
