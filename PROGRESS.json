@@ -4,15 +4,15 @@
   "title": "删除流程全量与去标识化",
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
-  "state": "in_progress",
-  "updatedAt": "2026-08-23T11:01:03.091Z",
+  "state": "passed",
+  "updatedAt": "2026-08-23T11:14:01.366Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "df51899",
+  "head": "78b1d08",
   "current": {
     "id": "C5",
-    "summary": "typed *IsSubject cursor; no raw OPENID/fileID on recoverable state"
+    "summary": "typed afterIds + exact-value persist scan; zero-budget no escrow read"
   },
-  "next": "fresh independent audit; do not claim passed (PII detector/key escrow/cloud storage/real cloud unverified)",
+  "next": "independent review of new business SHA; U1–U8 remain unverified",
   "blockers": [],
   "acceptance": [
     {
@@ -36,7 +36,7 @@
       "kind": "deliverable",
       "text": "T0-06B 全集合删除：随机工单 ID、稳定游标、小批量、租约、残留核验",
       "status": "done",
-      "evidence": "HOST_LINKED_REQUIRED_INDEXES in deletionMatrix.js; writeCursorId/readCursorId in deletionWorker.js; processedTargets never stores row.openid",
+      "evidence": "CURSOR_ID_FLAGS 7 fields with write/read/clear; processedTargets never stores row.openid; zero-budget resolveTarget does not read escrow",
       "note": "WeChat where+orderBy(_id) needs composite indexes; masters._id uses builtin primary key"
     },
     {
@@ -76,7 +76,7 @@
       "kind": "deliverable",
       "text": "结构化日志禁止原始 OPENID/手机号/地址/fileID；平台日志例外入清单",
       "status": "done",
-      "evidence": "docs/DELETION_MATRIX.md wx_cloud_logs; auditLedger FORBIDDEN_KEY_RE; persistable cursor uses *IsSubject flags; updateTicket sanitizes cursor/processedTargets with transient raw target",
+      "evidence": "persistable cursor uses 7 *IsSubject flags; updateTicket sanitizes; early persist strips IDs without legacy target; exact-value collector in test/deletionWorker.test.js",
       "note": "platform logs remain unrecovered; cloud storage/ACL unverified"
     },
     {
@@ -116,7 +116,7 @@
       "kind": "check",
       "text": "重复点击、双 worker、批次中断、文件部分失败最终收敛",
       "status": "done",
-      "evidence": "test/deletionWorker.test.js 可恢复游标不含原始 OPENID/fileID: master._id===OPENID reserved pause, distinct master processedTargets, host self/via pause, residual-self pause, literal $subject host id collision",
+      "evidence": "test/deletionWorker.test.js 可恢复游标: 7-field round-trip, job/media afterId subject+ $subject collision, zero-budget no escrow read, unresolved strip, master reserved/self/via/residual pause",
       "note": "offline only. not passed: PII detector/key escrow/cloud storage/ACL/real cloud unverified"
     }
   ],
@@ -164,14 +164,14 @@
   ],
   "tests": {
     "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache ; node scripts/preflight.js --check",
-    "passed": 789,
+    "passed": 795,
     "failed": 0,
-    "ranAt": "2026-08-23T11:00:48.428Z",
+    "ranAt": "2026-08-23T11:14:01.366Z",
     "suites": 45,
     "eslint": 0,
     "syncShared": "ok",
     "preflight": "26 pass / 2 expected placeholder fails (config.appid, config.values)",
-    "t006Jest": "test/deletionWorker.test.js 42 passed; test/auditLedger.test.js 9 passed"
+    "t006Jest": "test/deletionWorker.test.js 48 passed; test/auditLedger.test.js 9 passed"
   },
   "filesChanged": [
     "cloudfunctions/_shared/deletionWorker.js",

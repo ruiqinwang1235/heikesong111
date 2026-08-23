@@ -138,7 +138,9 @@ const CURSOR_ID_FLAGS = {
   hostAfterId: 'hostAfterIsSubject',
   afterId: 'afterIsSubject',
   pendingRowId: 'pendingRowIsSubject',
-  blockerAfterId: 'blockerAfterIsSubject'
+  blockerAfterId: 'blockerAfterIsSubject',
+  jobAfterId: 'jobAfterIsSubject',
+  mediaAfterId: 'mediaAfterIsSubject'
 }
 const CURSOR_ID_FIELDS = Object.keys(CURSOR_ID_FLAGS)
 
@@ -153,6 +155,7 @@ function isSubjectId(id, rawOpenid) {
 function writeCursorId(cursor, field, id, rawOpenid) {
   if (!cursor) return cursor
   const flag = subjectFlag(field)
+  if (!flag) return cursor
   if (isSubjectId(id, rawOpenid)) {
     cursor[field] = null
     cursor[flag] = true
@@ -165,14 +168,18 @@ function writeCursorId(cursor, field, id, rawOpenid) {
 
 function readCursorId(cursor, field, rawOpenid) {
   if (!cursor) return null
-  if (cursor[subjectFlag(field)]) return rawOpenid
+  const flag = subjectFlag(field)
+  if (!flag) return null
+  if (cursor[flag]) return rawOpenid
   return cursor[field]
 }
 
 function clearCursorId(cursor, field) {
   if (!cursor) return
+  const flag = subjectFlag(field)
+  if (!flag) return
   cursor[field] = null
-  cursor[subjectFlag(field)] = false
+  cursor[flag] = false
 }
 
 function hasCurrentHost(cursor) {
@@ -190,6 +197,8 @@ function sanitizeCursor(cursor, rawOpenid) {
   // a real document id could theoretically contain that substring.
   delete out.pendingFiles
   delete out.reservedFiles
+  // Only internally known flags rehydrate the raw target. Stale/malicious
+  // *IsSubject keys that are not in CURSOR_ID_FLAGS are ignored.
   CURSOR_ID_FIELDS.forEach(field => {
     const flag = subjectFlag(field)
     const marked = !!out[flag]
@@ -198,7 +207,7 @@ function sanitizeCursor(cursor, rawOpenid) {
       out[field] = null
       out[flag] = true
     } else {
-      out[flag] = !!out[flag]
+      out[flag] = false
     }
   })
   if (Array.isArray(out.reservedIndexes)) {
@@ -215,6 +224,21 @@ function sanitizeProcessedTargets(pt, rawOpenid) {
       if (isSubjectId(id, rawOpenid)) return false
       return arr.indexOf(id) === idx
     })
+  })
+  return out
+}
+
+function emptyProcessedTargets() {
+  return { orders: [], listings: [], masters: [] }
+}
+
+function stripRecoverableIds(cursor) {
+  if (!cursor || typeof cursor !== 'object') return { scanKey: null, afterId: null }
+  const out = sanitizeCursor(cursor, null)
+  CURSOR_ID_FIELDS.forEach(field => {
+    out[field] = null
+    const flag = subjectFlag(field)
+    if (flag) out[flag] = false
   })
   return out
 }
@@ -293,7 +317,10 @@ function emptyHostLinkedCursor(plan) {
     hostAfterIsSubject: false,
     currentHostId: null,
     currentHostIsSubject: false,
-    jobAfterId: null
+    jobAfterId: null,
+    jobAfterIsSubject: false,
+    mediaAfterId: null,
+    mediaAfterIsSubject: false
   }
 }
 
@@ -375,10 +402,12 @@ async function drainHostJobs(db, cursor, subjectId, subjectOpenid, summary, budg
   if (!hostId) return 'no-host'
   while (budgetState.left > 0) {
     const take = jobTake(options, plan, budgetState)
-    const page = await pageJobsForHost(db, hostId, cursor.jobAfterId, take)
+    const page = await pageJobsForHost(
+      db, hostId, readCursorId(cursor, 'jobAfterId', subjectOpenid), take
+    )
     if (!page.rows.length) {
       chargeRead(budgetState, 1, 'host-jobs-empty')
-      cursor.jobAfterId = null
+      clearCursorId(cursor, 'jobAfterId')
       return 'jobs-done'
     }
     for (const row of page.rows) {
@@ -386,10 +415,10 @@ async function drainHostJobs(db, cursor, subjectId, subjectOpenid, summary, budg
     }
     chargeRead(budgetState, 1, 'host-jobs')
     if (page.next) {
-      cursor.jobAfterId = page.next
+      writeCursorId(cursor, 'jobAfterId', page.next, subjectOpenid)
       if (budgetState.left <= 0) return 'continue'
     } else {
-      cursor.jobAfterId = null
+      clearCursorId(cursor, 'jobAfterId')
       return 'jobs-done'
     }
   }
@@ -401,10 +430,12 @@ async function drainHostMedia(db, cursor, subjectId, subjectOpenid, summary, bud
   if (!hostId) return 'no-host'
   while (budgetState.left > 0) {
     const take = jobTake(options, plan, budgetState)
-    const page = await pageDocsByTarget(db, 'media_checks', hostId, cursor.mediaAfterId, take)
+    const page = await pageDocsByTarget(
+      db, 'media_checks', hostId, readCursorId(cursor, 'mediaAfterId', subjectOpenid), take
+    )
     if (!page.rows.length) {
       chargeRead(budgetState, 1, 'host-media-empty')
-      cursor.mediaAfterId = null
+      clearCursorId(cursor, 'mediaAfterId')
       return 'host-done'
     }
     for (const row of page.rows) {
@@ -424,10 +455,10 @@ async function drainHostMedia(db, cursor, subjectId, subjectOpenid, summary, bud
     }
     chargeRead(budgetState, 1, 'host-media')
     if (page.next) {
-      cursor.mediaAfterId = page.next
+      writeCursorId(cursor, 'mediaAfterId', page.next, subjectOpenid)
       if (budgetState.left <= 0) return 'continue'
     } else {
-      cursor.mediaAfterId = null
+      clearCursorId(cursor, 'mediaAfterId')
       return 'host-done'
     }
   }
@@ -440,7 +471,7 @@ async function drainHostLinked(db, cursor, subjectId, subjectOpenid, summary, bu
     const result = await drainHostJobs(db, cursor, subjectId, subjectOpenid, summary, budgetState, options, plan)
     if (result === 'continue') return result
     cursor.hostPart = 'media'
-    cursor.mediaAfterId = null
+    clearCursorId(cursor, 'mediaAfterId')
   }
   const mediaResult = await drainHostMedia(
     db, cursor, subjectId, subjectOpenid, summary, budgetState, options, plan
@@ -448,8 +479,8 @@ async function drainHostLinked(db, cursor, subjectId, subjectOpenid, summary, bu
   if (mediaResult === 'continue') return mediaResult
   cursor.hostPart = 'jobs'
   clearCursorId(cursor, 'currentHostId')
-  cursor.jobAfterId = null
-  cursor.mediaAfterId = null
+  clearCursorId(cursor, 'jobAfterId')
+  clearCursorId(cursor, 'mediaAfterId')
   return 'host-done'
 }
 
@@ -459,10 +490,12 @@ async function countHostResidualJobs(db, cursor, subjectOpenid, budgetState, opt
   cursor.residualCount = cursor.residualCount || 0
   while (budgetState.left > 0) {
     const take = jobTake(options, plan, budgetState)
-    const page = await pageJobsForHost(db, hostId, cursor.jobAfterId, take)
+    const page = await pageJobsForHost(
+      db, hostId, readCursorId(cursor, 'jobAfterId', subjectOpenid), take
+    )
     if (!page.rows.length) {
       chargeRead(budgetState, 1, 'residual-jobs-empty')
-      cursor.jobAfterId = null
+      clearCursorId(cursor, 'jobAfterId')
       return 'jobs-done'
     }
     page.rows.forEach(row => {
@@ -471,10 +504,10 @@ async function countHostResidualJobs(db, cursor, subjectOpenid, budgetState, opt
     })
     chargeRead(budgetState, 1, 'residual-jobs')
     if (page.next) {
-      cursor.jobAfterId = page.next
+      writeCursorId(cursor, 'jobAfterId', page.next, subjectOpenid)
       if (budgetState.left <= 0) return 'continue'
     } else {
-      cursor.jobAfterId = null
+      clearCursorId(cursor, 'jobAfterId')
       return 'jobs-done'
     }
   }
@@ -487,10 +520,12 @@ async function countHostResidualMedia(db, cursor, subjectOpenid, budgetState, op
   cursor.residualMediaCount = cursor.residualMediaCount || 0
   while (budgetState.left > 0) {
     const take = jobTake(options, plan, budgetState)
-    const page = await pageDocsByTarget(db, 'media_checks', hostId, cursor.mediaAfterId, take)
+    const page = await pageDocsByTarget(
+      db, 'media_checks', hostId, readCursorId(cursor, 'mediaAfterId', subjectOpenid), take
+    )
     if (!page.rows.length) {
       chargeRead(budgetState, 1, 'residual-media-empty')
-      cursor.mediaAfterId = null
+      clearCursorId(cursor, 'mediaAfterId')
       return 'host-done'
     }
     page.rows.forEach(row => {
@@ -505,10 +540,10 @@ async function countHostResidualMedia(db, cursor, subjectOpenid, budgetState, op
     })
     chargeRead(budgetState, 1, 'residual-media')
     if (page.next) {
-      cursor.mediaAfterId = page.next
+      writeCursorId(cursor, 'mediaAfterId', page.next, subjectOpenid)
       if (budgetState.left <= 0) return 'continue'
     } else {
-      cursor.mediaAfterId = null
+      clearCursorId(cursor, 'mediaAfterId')
       return 'host-done'
     }
   }
@@ -521,14 +556,14 @@ async function countHostResidualLinked(db, cursor, subjectOpenid, budgetState, o
     const result = await countHostResidualJobs(db, cursor, subjectOpenid, budgetState, options, plan)
     if (result === 'continue') return result
     cursor.hostPart = 'media'
-    cursor.mediaAfterId = null
+    clearCursorId(cursor, 'mediaAfterId')
   }
   const mediaResult = await countHostResidualMedia(db, cursor, subjectOpenid, budgetState, options, plan)
   if (mediaResult === 'continue') return mediaResult
   cursor.hostPart = 'jobs'
   clearCursorId(cursor, 'currentHostId')
-  cursor.jobAfterId = null
-  cursor.mediaAfterId = null
+  clearCursorId(cursor, 'jobAfterId')
+  clearCursorId(cursor, 'mediaAfterId')
   return 'host-done'
 }
 
@@ -627,23 +662,23 @@ async function sweepHostLinkedModerationJobs(db, ticket, target, subjectId, budg
         }
         writeCursorId(cursor, 'currentHostId', hostId, target)
         cursor.hostPart = 'jobs'
-        cursor.jobAfterId = null
-        cursor.mediaAfterId = null
+        clearCursorId(cursor, 'jobAfterId')
+        clearCursorId(cursor, 'mediaAfterId')
       } else if (cursor.phase === 'via') {
         const found = await nextViaHost(db, cursor, target, subjectId, plan, ticket, budgetState)
         if (!found) {
           cursor.phase = 'self'
           writeCursorId(cursor, 'currentHostId', target, target)
           cursor.hostPart = 'jobs'
-          cursor.jobAfterId = null
-          cursor.mediaAfterId = null
+          clearCursorId(cursor, 'jobAfterId')
+          clearCursorId(cursor, 'mediaAfterId')
           continue
         }
         if (found.skipped) continue
         writeCursorId(cursor, 'currentHostId', found.hostId, target)
         cursor.hostPart = 'jobs'
-        cursor.jobAfterId = null
-        cursor.mediaAfterId = null
+        clearCursorId(cursor, 'jobAfterId')
+        clearCursorId(cursor, 'mediaAfterId')
         if (budgetState.left <= 0) return { continued: true, cursor }
       } else if (cursor.phase === 'self') {
         cursor.phase = 'done'
@@ -713,23 +748,23 @@ async function residualHostLinkedWalk(db, ticket, target, subjectId, budgetState
         }
         writeCursorId(cursor, 'currentHostId', hostId, target)
         cursor.hostPart = 'jobs'
-        cursor.jobAfterId = null
-        cursor.mediaAfterId = null
+        clearCursorId(cursor, 'jobAfterId')
+        clearCursorId(cursor, 'mediaAfterId')
       } else if (cursor.phase === 'residual-via') {
         const found = await nextViaHost(db, cursor, target, subjectId, plan, ticket, budgetState)
         if (!found) {
           cursor.phase = 'residual-self'
           writeCursorId(cursor, 'currentHostId', target, target)
           cursor.hostPart = 'jobs'
-          cursor.jobAfterId = null
-          cursor.mediaAfterId = null
+          clearCursorId(cursor, 'jobAfterId')
+          clearCursorId(cursor, 'mediaAfterId')
           continue
         }
         if (found.skipped) continue
         writeCursorId(cursor, 'currentHostId', found.hostId, target)
         cursor.hostPart = 'jobs'
-        cursor.jobAfterId = null
-        cursor.mediaAfterId = null
+        clearCursorId(cursor, 'jobAfterId')
+        clearCursorId(cursor, 'mediaAfterId')
         if (budgetState.left <= 0) {
           return {
             continued: true,
@@ -1340,17 +1375,51 @@ async function pickTickets(db, now, limit) {
 }
 
 async function resolveTarget(db, ticket, budgetState) {
+  const legacy = ticket.openid || null
   if (ticket.subjectId) {
-    if (budgetExhausted(budgetState)) return { ok: false, continued: true, code: 'BUDGET' }
+    if (budgetExhausted(budgetState)) {
+      return {
+        ok: false,
+        continued: true,
+        code: 'BUDGET',
+        sanitizeTarget: legacy || null
+      }
+    }
     const rec = await readEscrowRecord(db, ticket.subjectId)
-    if (!chargeRead(budgetState, 1, 'escrow')) return { ok: false, continued: true, code: 'BUDGET' }
-    if (rec.ok) return { ok: true, target: rec.openid, subjectId: ticket.subjectId }
+    if (!chargeRead(budgetState, 1, 'escrow')) {
+      return {
+        ok: false,
+        continued: true,
+        code: 'BUDGET',
+        sanitizeTarget: (rec.ok && rec.openid) || legacy || null
+      }
+    }
+    if (rec.ok) {
+      return {
+        ok: true,
+        target: rec.openid,
+        subjectId: ticket.subjectId,
+        sanitizeTarget: rec.openid
+      }
+    }
   }
-  if (ticket.openid) return { ok: true, target: ticket.openid, subjectId: ticket.subjectId || 'legacy' }
+  if (legacy) {
+    return {
+      ok: true,
+      target: legacy,
+      subjectId: ticket.subjectId || 'legacy',
+      sanitizeTarget: legacy
+    }
+  }
   if (ticket._id && !String(ticket._id).startsWith('del_')) {
-    return { ok: true, target: ticket._id, subjectId: ticket.subjectId || 'legacy' }
+    return {
+      ok: true,
+      target: ticket._id,
+      subjectId: ticket.subjectId || 'legacy',
+      sanitizeTarget: ticket._id
+    }
   }
-  return { ok: false, code: 'SUBJECT_UNRESOLVED' }
+  return { ok: false, code: 'SUBJECT_UNRESOLVED', sanitizeTarget: null }
 }
 
 function nextScanIndex(ticket) {
@@ -1370,25 +1439,46 @@ async function processTicket(deps, ticket, budgetState) {
   let persistOpenid = ticket.openid || null
   const persist = (data) => updateTicket(db, ticket._id, data, persistOpenid)
   const resolved = await resolveTarget(db, ticket, budgetState)
+  if (resolved.sanitizeTarget) persistOpenid = resolved.sanitizeTarget
   if (resolved.continued) {
-    await persist( {
-      status: DELETION_STATUS.PENDING_RETRY,
-      cursor: ticket.cursor,
-      summary: ticket.summary,
-      processedTargets: ticket.processedTargets,
-      leaseToken: '',
-      leaseExpiresAt: new Date(0),
-      lastRunAt: db.serverDate()
-    })
+    await persist(persistOpenid
+      ? {
+        status: DELETION_STATUS.PENDING_RETRY,
+        cursor: ticket.cursor,
+        summary: ticket.summary,
+        processedTargets: ticket.processedTargets,
+        leaseToken: '',
+        leaseExpiresAt: new Date(0),
+        lastRunAt: db.serverDate()
+      }
+      : {
+        status: DELETION_STATUS.PENDING_RETRY,
+        cursor: stripRecoverableIds(ticket.cursor),
+        processedTargets: emptyProcessedTargets(),
+        leaseToken: '',
+        leaseExpiresAt: new Date(0),
+        lastRunAt: db.serverDate()
+      })
     return { status: DELETION_STATUS.PENDING_RETRY, continued: true, escrowBudget: true }
   }
   if (!resolved.ok) {
-    await persist( {
-      status: DELETION_STATUS.PENDING_RETRY,
-      lastError: resolved.code,
-      leaseToken: '',
-      leaseExpiresAt: new Date(0)
-    })
+    await persist(persistOpenid
+      ? {
+        status: DELETION_STATUS.PENDING_RETRY,
+        lastError: resolved.code,
+        cursor: ticket.cursor,
+        processedTargets: ticket.processedTargets,
+        leaseToken: '',
+        leaseExpiresAt: new Date(0)
+      }
+      : {
+        status: DELETION_STATUS.PENDING_RETRY,
+        lastError: resolved.code,
+        cursor: stripRecoverableIds(ticket.cursor),
+        processedTargets: emptyProcessedTargets(),
+        leaseToken: '',
+        leaseExpiresAt: new Date(0)
+      })
     return { status: DELETION_STATUS.PENDING_RETRY, reason: resolved.code }
   }
   const target = resolved.target
@@ -1836,5 +1926,7 @@ module.exports = {
   DOC_BUDGET_CONTRACT,
   collectSubjectHostIds,
   writeCursorId,
-  readCursorId
+  readCursorId,
+  clearCursorId,
+  CURSOR_ID_FLAGS
 }

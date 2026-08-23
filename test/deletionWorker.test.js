@@ -9,7 +9,9 @@ const {
   jobTake,
   DOC_BUDGET_CONTRACT,
   writeCursorId,
-  readCursorId
+  readCursorId,
+  clearCursorId,
+  CURSOR_ID_FLAGS
 } = require('../cloudfunctions/_shared/deletionWorker')
 const {
   DELETION_MATRIX,
@@ -79,16 +81,50 @@ function cursorHasRawFilePii(cursor) {
   return JSON.stringify(cursor).indexOf('cloud://') >= 0
 }
 
-function recoverableHasRawPii(ticket, rawOpenid) {
-  if (!ticket) return false
-  if (cursorHasRawFilePii(ticket.cursor)) return true
-  const snapshot = {
-    cursor: ticket.cursor,
-    processedTargets: ticket.processedTargets
+function collectExactStrings(value, out) {
+  if (value == null) return
+  if (typeof value === 'string') {
+    out.push(value)
+    return
   }
-  const blob = JSON.stringify(snapshot)
-  if (rawOpenid && blob.indexOf(rawOpenid) >= 0) return true
-  return false
+  if (Array.isArray(value)) {
+    value.forEach(item => collectExactStrings(item, out))
+    return
+  }
+  if (typeof value === 'object') {
+    Object.keys(value).forEach(key => collectExactStrings(value[key], out))
+  }
+}
+
+function exactStringHits(value, forbidden) {
+  const strings = []
+  collectExactStrings(value, strings)
+  return strings.filter(item => forbidden.indexOf(item) >= 0)
+}
+
+function forbiddenPiiValues(rawOpenid, sourceFileIds) {
+  const forbidden = []
+  if (rawOpenid != null && rawOpenid !== '') forbidden.push(String(rawOpenid))
+  ;(sourceFileIds || []).forEach(id => {
+    if (id != null && id !== '') forbidden.push(String(id))
+  })
+  return forbidden
+}
+
+function recoverableHasRawPii(ticket, rawOpenid, sourceFileIds) {
+  if (!ticket) return false
+  if (ticket.cursor && (ticket.cursor.pendingFiles || ticket.cursor.reservedFiles)) return true
+  const forbidden = forbiddenPiiValues(rawOpenid, sourceFileIds)
+  return exactStringHits(ticket.cursor, forbidden).length > 0 ||
+    exactStringHits(ticket.processedTargets, forbidden).length > 0
+}
+
+function assertPersistedTicketClean(ticket, rawOpenid, sourceFileIds) {
+  const forbidden = forbiddenPiiValues(rawOpenid, sourceFileIds)
+  expect(recoverableHasRawPii(ticket, rawOpenid, sourceFileIds)).toBe(false)
+  expect(exactStringHits(ticket && ticket.cursor, forbidden)).toEqual([])
+  expect(exactStringHits(ticket && ticket.processedTargets, forbidden)).toEqual([])
+  expect(exactStringHits(ticket && ticket.cursor && ticket.cursor.reservedIndexes, forbidden)).toEqual([])
 }
 
 async function runPhase(fx, options) {
@@ -964,7 +1000,7 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
     expect(fx.deletion_requests[0].status).toBe('pending_retry')
     expect(fx.deletion_requests[0].cursor.currentHostId).toBe('ord-via-hold')
     expect(fx.deletion_requests[0].cursor.currentHostIsSubject).toBe(false)
-    expect(recoverableHasRawPii(fx.deletion_requests[0], TARGET)).toBe(false)
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET)
     expect(fx.moderation_jobs[0].fileID).toBe(fileID)
   })
 
@@ -1218,17 +1254,38 @@ describe('T0-05/T0-08 集合终审与阶段隔离', () => {
 })
 
 describe('可恢复游标不含原始 OPENID/fileID', () => {
-  test('writeCursorId 不把字面 $subject 文档 ID 解成主体', () => {
-    const cursor = {}
-    writeCursorId(cursor, 'currentHostId', '$subject', TARGET)
-    expect(cursor.currentHostId).toBe('$subject')
-    expect(cursor.currentHostIsSubject).toBe(false)
-    expect(readCursorId(cursor, 'currentHostId', TARGET)).toBe('$subject')
-    writeCursorId(cursor, 'currentHostId', TARGET, TARGET)
-    expect(cursor.currentHostId).toBe(null)
-    expect(cursor.currentHostIsSubject).toBe(true)
-    expect(readCursorId(cursor, 'currentHostId', TARGET)).toBe(TARGET)
-    expect(JSON.stringify(cursor).indexOf(TARGET)).toBe(-1)
+  test('writeCursorId 对 7 个已知字段 round-trip,未知字段忽略', () => {
+    const fields = Object.keys(CURSOR_ID_FLAGS)
+    expect(fields).toEqual([
+      'currentHostId', 'hostAfterId', 'afterId', 'pendingRowId',
+      'blockerAfterId', 'jobAfterId', 'mediaAfterId'
+    ])
+    fields.forEach(field => {
+      const flag = CURSOR_ID_FLAGS[field]
+      const cursor = {}
+      writeCursorId(cursor, field, '$subject', TARGET)
+      expect(cursor[field]).toBe('$subject')
+      expect(cursor[flag]).toBe(false)
+      expect(readCursorId(cursor, field, TARGET)).toBe('$subject')
+      expect(exactStringHits(cursor, [TARGET])).toEqual([])
+
+      writeCursorId(cursor, field, TARGET, TARGET)
+      expect(cursor[field]).toBe(null)
+      expect(cursor[flag]).toBe(true)
+      expect(readCursorId(cursor, field, TARGET)).toBe(TARGET)
+      expect(exactStringHits(cursor, [TARGET])).toEqual([])
+
+      clearCursorId(cursor, field)
+      expect(cursor[field]).toBe(null)
+      expect(cursor[flag]).toBe(false)
+      expect(readCursorId(cursor, field, TARGET)).toBe(null)
+    })
+    const stray = { keep: 'ok' }
+    writeCursorId(stray, 'notACursorField', TARGET, TARGET)
+    readCursorId(stray, 'notACursorField', TARGET)
+    clearCursorId(stray, 'notACursorField')
+    expect(stray).toEqual({ keep: 'ok' })
+    expect(Object.prototype.hasOwnProperty.call(stray, 'undefined')).toBe(false)
   })
 
   test('master._id===OPENID 时 reserved 暂停只写 pendingRowIsSubject,重跑收敛', async () => {
@@ -1256,7 +1313,7 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
       await runPhase(fx, { docBudget: 8, batchSize: 10 })
       const ticket = fx.deletion_requests[0]
       const cursor = ticket.cursor || {}
-      expect(recoverableHasRawPii(ticket, TARGET)).toBe(false)
+      assertPersistedTicketClean(ticket, TARGET, photos)
       expect(cursor.pendingFiles).toBeFalsy()
       expect(cursor.reservedFiles).toBeFalsy()
       if (cursor.pendingRowIsSubject || cursor.pendingRowId) {
@@ -1276,7 +1333,7 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
     expect(paused.length).toBeGreaterThan(0)
     expect(fx.deletion_requests[0].status).toBe('executed')
     expect(fx.masters).toHaveLength(0)
-    expect(recoverableHasRawPii(fx.deletion_requests[0], TARGET)).toBe(false)
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET, photos)
   })
 
   test('master 文档 ID 不等于 OPENID 时 processedTargets 只记 _id,预算暂停可续跑', async () => {
@@ -1313,7 +1370,7 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
       await runPhase(fx, { docBudget: 8, batchSize: 10 })
       const ticket = fx.deletion_requests[0]
       const cursor = ticket.cursor || {}
-      expect(recoverableHasRawPii(ticket, TARGET)).toBe(false)
+      assertPersistedTicketClean(ticket, TARGET, photos.concat([jobFile]))
       if (cursor.pendingRowId || cursor.pendingRowIsSubject) {
         sawReserved = true
         expect(cursor.pendingRowIsSubject).toBe(false)
@@ -1329,7 +1386,7 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
     expect(fx.masters).toHaveLength(0)
     expect(fx.moderation_jobs[0]).toMatchObject({ targetId: MASTER_ID, fileID: '' })
     expect(fx.deletion_requests[0].processedTargets.masters).toEqual([MASTER_ID])
-    expect(recoverableHasRawPii(fx.deletion_requests[0], TARGET)).toBe(false)
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET, photos.concat([jobFile]))
   })
 
   test('host self 低预算暂停写 currentHostIsSubject,不含原始 OPENID', async () => {
@@ -1365,7 +1422,7 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
       rounds += 1
       await runPhase(fx, { docBudget: rounds === 1 ? 16 : 30, batchSize: 10 })
       const ticket = fx.deletion_requests[0]
-      expect(recoverableHasRawPii(ticket, TARGET)).toBe(false)
+      assertPersistedTicketClean(ticket, TARGET)
       if (ticket.cursor && ticket.cursor.phase === 'self') {
         sawSelf = true
         expect(ticket.cursor.currentHostIsSubject).toBe(true)
@@ -1411,7 +1468,7 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
     await runPhase(fx, { docBudget: 6, batchSize: 10 })
     const mid = fx.deletion_requests[0]
     expect(mid.status).toBe('pending_retry')
-    expect(recoverableHasRawPii(mid, TARGET)).toBe(false)
+    assertPersistedTicketClean(mid, TARGET)
     if (mid.cursor.currentHostIsSubject) {
       expect(mid.cursor.currentHostId).toBeFalsy()
     }
@@ -1419,7 +1476,7 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
     while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
       rounds += 1
       await runPhase(fx, { docBudget: 30, batchSize: 20 })
-      expect(recoverableHasRawPii(fx.deletion_requests[0], TARGET)).toBe(false)
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET)
     }
     expect(fx.deletion_requests[0].status).toBe('executed')
     expect(fx.moderation_jobs[0]).toMatchObject({
@@ -1461,7 +1518,7 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
     const mid = fx.deletion_requests[0]
     expect(mid.status).toBe('pending_retry')
     expect(String(mid.cursor.phase || '').indexOf('residual')).toBe(0)
-    expect(recoverableHasRawPii(mid, TARGET)).toBe(false)
+    assertPersistedTicketClean(mid, TARGET)
     if (mid.cursor.phase === 'residual-self') {
       expect(mid.cursor.currentHostIsSubject).toBe(true)
       expect(mid.cursor.currentHostId).toBeFalsy()
@@ -1470,7 +1527,7 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
     while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
       rounds += 1
       await runPhase(fx, { docBudget: 30, batchSize: 20 })
-      expect(recoverableHasRawPii(fx.deletion_requests[0], TARGET)).toBe(false)
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET)
     }
     expect(fx.deletion_requests[0].status).toBe('executed')
     expect(fileID).toContain(TARGET)
@@ -1501,7 +1558,7 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
       rounds += 1
       await runPhase(fx, { docBudget: 8, batchSize: 10 })
       const ticket = fx.deletion_requests[0]
-      expect(recoverableHasRawPii(ticket, TARGET)).toBe(false)
+      assertPersistedTicketClean(ticket, TARGET)
       const cursor = ticket.cursor || {}
       if (cursor.currentHostId === collide) {
         sawCollideHost = true
@@ -1515,5 +1572,261 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
     expect(fx.deletion_requests[0].processedTargets.listings).toEqual([collide])
     expect(fx.moderation_jobs[0]).toMatchObject({ targetId: collide, fileID: '' })
     expect(sawCollideHost || fx.moderation_jobs[0].fileID === '').toBe(true)
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET, [fileID])
+  })
+
+  test('job._id===OPENID 时 jobAfterId 写 jobAfterIsSubject,续跑不丢后续任务', async () => {
+    const files = [
+      'cloud://env/orders/' + TARGET + '/j0.jpg',
+      'cloud://env/orders/' + TARGET + '/j1.jpg',
+      'cloud://env/orders/' + TARGET + '/j2.jpg',
+      'cloud://env/orders/' + TARGET + '/j3.jpg'
+    ]
+    const fx = baseFx({
+      users: [],
+      orders: [{ _id: 'ord-job-after', userOpenid: TARGET, status: 'completed', photos: [] }],
+      moderation_jobs: [
+        { _id: TARGET, targetType: 'order', targetId: 'ord-job-after', fileID: files[0], status: 'pass' },
+        { _id: 'zzz-job-a', targetType: 'order', targetId: 'ord-job-after', fileID: files[1], status: 'pass' },
+        { _id: 'zzz-job-b', targetType: 'order', targetId: 'ord-job-after', fileID: files[2], status: 'pass' },
+        { _id: 'zzz-job-c', targetType: 'order', targetId: 'ord-job-after', fileID: files[3], status: 'pass' }
+      ]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].processedTargets = { orders: ['ord-job-after'], listings: [], masters: [] }
+    fx.deletion_requests[0].cursor = {
+      scanKey: HOST_LINKED_SCAN_PLAN[0].key,
+      phase: 'processed',
+      kindIdx: 0,
+      listIdx: 0,
+      viaIdx: 0,
+      ownerPass: 0,
+      currentHostId: null,
+      hostAfterId: null
+    }
+    await runPhase(fx, { docBudget: 6, batchSize: 1 })
+    const mid = fx.deletion_requests[0]
+    expect(mid.status).toBe('pending_retry')
+    assertPersistedTicketClean(mid, TARGET, files)
+    expect(mid.cursor.jobAfterIsSubject).toBe(true)
+    expect(mid.cursor.jobAfterId).toBeFalsy()
+    expect(fx.moderation_jobs.find(row => row._id === TARGET).fileID).toBe('')
+    expect(fx.moderation_jobs.filter(row => row.fileID === '').length).toBeLessThan(4)
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 20, batchSize: 10 })
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET, files)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.every(row => row.fileID === '')).toBe(true)
+  })
+
+  test('media._id===OPENID 时 mediaAfterId 写 mediaAfterIsSubject,续跑仍收敛', async () => {
+    const files = [
+      'cloud://env/orders/' + TARGET + '/m0.jpg',
+      'cloud://env/orders/' + TARGET + '/m1.jpg',
+      'cloud://env/orders/' + TARGET + '/m2.jpg',
+      'cloud://env/orders/' + TARGET + '/m3.jpg'
+    ]
+    const fx = baseFx({
+      users: [],
+      orders: [{ _id: 'ord-media-after', userOpenid: TARGET, status: 'completed', photos: [] }],
+      media_checks: [
+        { _id: TARGET, targetId: 'ord-media-after', fileID: files[0], status: 'pass' },
+        { _id: 'zzz-mc-a', targetId: 'ord-media-after', fileID: files[1], status: 'pass' },
+        { _id: 'zzz-mc-b', targetId: 'ord-media-after', fileID: files[2], status: 'pass' },
+        { _id: 'zzz-mc-c', targetId: 'ord-media-after', fileID: files[3], status: 'pass' }
+      ]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].processedTargets = { orders: ['ord-media-after'], listings: [], masters: [] }
+    fx.deletion_requests[0].cursor = {
+      scanKey: HOST_LINKED_SCAN_PLAN[0].key,
+      phase: 'processed',
+      currentHostId: 'ord-media-after',
+      currentHostIsSubject: false,
+      hostPart: 'media',
+      jobAfterId: null,
+      mediaAfterId: null
+    }
+    await runPhase(fx, { docBudget: 6, batchSize: 1 })
+    const mid = fx.deletion_requests[0]
+    expect(mid.status).toBe('pending_retry')
+    assertPersistedTicketClean(mid, TARGET, files)
+    expect(mid.cursor.mediaAfterIsSubject).toBe(true)
+    expect(mid.cursor.mediaAfterId).toBeFalsy()
+    expect(fx.media_checks.find(row => row._id === TARGET).fileID).toBe('')
+    expect(fx.media_checks.filter(row => row.fileID === '').length).toBeLessThan(4)
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 20, batchSize: 10 })
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET, files)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.media_checks.every(row => row.fileID === '')).toBe(true)
+  })
+
+  test('job._id 字面 $subject 作为普通 afterId 保留,不会解成 OPENID', async () => {
+    const collide = '$subject'
+    const files = [
+      'cloud://env/orders/' + TARGET + '/s0.jpg',
+      'cloud://env/orders/' + TARGET + '/s1.jpg'
+    ]
+    const fx = baseFx({
+      users: [],
+      orders: [{ _id: 'ord-dollar', userOpenid: TARGET, status: 'completed', photos: [] }],
+      moderation_jobs: [
+        { _id: collide, targetType: 'order', targetId: 'ord-dollar', fileID: files[0], status: 'pass' },
+        { _id: 'zzz-after-dollar', targetType: 'order', targetId: 'ord-dollar', fileID: files[1], status: 'pass' }
+      ]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].processedTargets = { orders: ['ord-dollar'], listings: [], masters: [] }
+    fx.deletion_requests[0].cursor = {
+      scanKey: HOST_LINKED_SCAN_PLAN[0].key,
+      phase: 'processed',
+      kindIdx: 0,
+      listIdx: 0,
+      currentHostId: null
+    }
+    await runPhase(fx, { docBudget: 6, batchSize: 1 })
+    const mid = fx.deletion_requests[0]
+    expect(mid.status).toBe('pending_retry')
+    assertPersistedTicketClean(mid, TARGET, files)
+    expect(mid.cursor.jobAfterId).toBe(collide)
+    expect(mid.cursor.jobAfterIsSubject).toBe(false)
+    expect(readCursorId(mid.cursor, 'jobAfterId', TARGET)).toBe(collide)
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 20, batchSize: 10 })
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET, files)
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.moderation_jobs.every(row => row.fileID === '')).toBe(true)
+  })
+
+  test('零预算 escrow 暂停不读 key_escrow,无 legacy 时剥离 recoverable IDs', async () => {
+    const dirtyFiles = [
+      'cloud://env/masters/' + TARGET + '/dirty-a.jpg',
+      'cloud://env/masters/' + TARGET + '/dirty-b.jpg'
+    ]
+    const fx = baseFx({ users: [] })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].openid = ''
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].processedTargets = {
+      orders: [TARGET],
+      listings: [],
+      masters: [TARGET, 'master-keep']
+    }
+    fx.deletion_requests[0].cursor = {
+      scanKey: 'masters.openid',
+      currentHostId: TARGET,
+      jobAfterId: TARGET,
+      mediaAfterId: TARGET,
+      pendingRowId: TARGET,
+      afterId: TARGET,
+      pendingFiles: [dirtyFiles[0]],
+      reservedFiles: [dirtyFiles[1]]
+    }
+    const { res } = await runPhase(fx, { docBudget: 0, batchSize: 10 })
+    expect(res.counters.deletionRetry).toBe(1)
+    expect(res.budget.spent).toBe(0)
+    expect(res.budget.byKind.escrow || 0).toBe(0)
+    const ticket = fx.deletion_requests[0]
+    expect(ticket.status).toBe('pending_retry')
+    assertPersistedTicketClean(ticket, TARGET, dirtyFiles)
+    expect(ticket.cursor.pendingFiles).toBeFalsy()
+    expect(ticket.cursor.reservedFiles).toBeFalsy()
+    expect(ticket.cursor.currentHostId).toBeFalsy()
+    expect(ticket.cursor.jobAfterId).toBeFalsy()
+    expect(ticket.cursor.pendingRowId).toBeFalsy()
+    expect(ticket.cursor.currentHostIsSubject).toBe(false)
+    expect(ticket.processedTargets).toEqual({ orders: [], listings: [], masters: [] })
+  })
+
+  test('零预算且有 legacy openid 时按 legacy 消毒,仍不读 escrow', async () => {
+    const dirtyFiles = ['cloud://env/masters/' + TARGET + '/legacy.jpg']
+    const fx = baseFx({ users: [] })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].openid = TARGET
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].processedTargets = {
+      orders: [TARGET],
+      listings: [],
+      masters: [TARGET, 'master-keep']
+    }
+    fx.deletion_requests[0].cursor = {
+      scanKey: 'masters.openid',
+      currentHostId: TARGET,
+      jobAfterId: TARGET,
+      pendingFiles: dirtyFiles,
+      reservedFiles: dirtyFiles.slice()
+    }
+    const { res } = await runPhase(fx, { docBudget: 0, batchSize: 10 })
+    expect(res.budget.spent).toBe(0)
+    expect(res.budget.byKind.escrow || 0).toBe(0)
+    const ticket = fx.deletion_requests[0]
+    expect(ticket.status).toBe('pending_retry')
+    assertPersistedTicketClean(ticket, TARGET, dirtyFiles)
+    expect(ticket.cursor.currentHostIsSubject).toBe(true)
+    expect(ticket.cursor.jobAfterIsSubject).toBe(true)
+    expect(ticket.cursor.pendingFiles).toBeFalsy()
+    expect(ticket.processedTargets.masters).toEqual(['master-keep'])
+    expect(ticket.processedTargets.orders).not.toContain(TARGET)
+  })
+
+  test('SUBJECT_UNRESOLVED 重试不回写脏 recoverable IDs', async () => {
+    const dirtyFiles = [
+      'cloud://env/orders/' + TARGET + '/u0.jpg',
+      'cloud://env/orders/' + TARGET + '/u1.jpg'
+    ]
+    const fx = baseFx({
+      users: [],
+      deletion_requests: [{
+        _id: TICKET,
+        subjectId: null,
+        openid: '',
+        status: 'pending_retry',
+        createdAt: new Date(),
+        cursor: {
+          scanKey: 'orders.userOpenid',
+          currentHostId: TARGET,
+          jobAfterId: TARGET,
+          pendingRowId: TARGET,
+          pendingFiles: dirtyFiles,
+          reservedFiles: dirtyFiles.slice()
+        },
+        processedTargets: { orders: [TARGET], listings: [], masters: [TARGET] },
+        progress: { batchSeq: 0 }
+      }]
+    })
+    await runPhase(fx, { docBudget: 20, batchSize: 10 })
+    const ticket = fx.deletion_requests[0]
+    expect(ticket.status).toBe('pending_retry')
+    expect(ticket.lastError).toBe('SUBJECT_UNRESOLVED')
+    assertPersistedTicketClean(ticket, TARGET, dirtyFiles)
+    expect(ticket.cursor.pendingFiles).toBeFalsy()
+    expect(ticket.cursor.reservedFiles).toBeFalsy()
+    expect(ticket.cursor.currentHostId).toBeFalsy()
+    expect(ticket.cursor.jobAfterId).toBeFalsy()
+    expect(ticket.cursor.pendingRowId).toBeFalsy()
+    expect(ticket.processedTargets).toEqual({ orders: [], listings: [], masters: [] })
   })
 })
