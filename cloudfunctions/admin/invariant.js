@@ -242,6 +242,22 @@ async function writeEvent(store, db, payload) {
   return { eventId, existed: false }
 }
 
+async function writeEventObserved(store, db, result, payload, log, fields) {
+  try {
+    return await writeEvent(store, db, payload)
+  } catch (e) {
+    if (result) result.errors = (Number(result.errors) || 0) + 1
+    if (log) {
+      log.error('invariant event write failed', fields || {
+        checkId: payload.checkId,
+        kind: payload.kind,
+        action: payload.action
+      }, e)
+    }
+    return { failed: true, error: e }
+  }
+}
+
 async function enqueueCheck(store, db, payload) {
   const orderId = payload.orderId
   if (!orderId) return null
@@ -269,7 +285,9 @@ async function enqueueCheck(store, db, payload) {
         nextRetryAt: FAR_FUTURE,
         complaintId: payload.complaintId || existing.complaintId || '',
         enqueueReason: payload.reason || 'enqueue',
-        lastError: '',
+        lastError: existing.lastError === 'triage_event_write_failed'
+          ? existing.lastError
+          : '',
         updatedAt: db.serverDate()
       }
     })
@@ -599,7 +617,7 @@ function decideHold(order, openCount) {
   }
 }
 
-async function processClaimedCheck(db, check, owner, nowMs, log) {
+async function processClaimedCheck(db, check, owner, nowMs, log, result) {
   let tx
   let committed = false
   const orderId = check.targetId
@@ -689,38 +707,7 @@ async function processClaimedCheck(db, check, owner, nowMs, log) {
     const attempts = (Number(persisted && persisted.attempts != null ? persisted.attempts : check.attempts) || 0) + 1
     const manual = attempts >= MAX_ATTEMPTS
     const lastError = String(e && (e.errMsg || e.message) || e || 'invariant check failed').slice(0, 240)
-    const released = await db.collection('invariant_checks').where({
-      _id: check._id,
-      status: CHECK_STATUS.LEASED,
-      leaseOwner: owner
-    }).update({
-      data: {
-        status: manual ? CHECK_STATUS.MANUAL : CHECK_STATUS.QUEUED,
-        nextCheckAt: FAR_FUTURE,
-        nextRetryAt: manual ? EPOCH : new Date(nowMs + backoffMs(attempts)),
-        leaseOwner: '',
-        leaseUntil: EPOCH,
-        lastCheckedAt: db.serverDate(),
-        lastError,
-        lastOutcome: manual ? OUTCOME.MANUAL : OUTCOME.FAILED,
-        attempts,
-        evidence: leafEvidence({
-          orderId,
-          orderStatus: null,
-          openComplaintCount: 0,
-          holdBefore: false,
-          holdAfter: false,
-          outcome: manual ? OUTCOME.MANUAL : OUTCOME.FAILED,
-          rule: 'check_or_repair_failed',
-          attempts
-        }),
-        updatedAt: db.serverDate()
-      }
-    })
-    if (!released || released.stats.updated !== 1) {
-      return { outcome: OUTCOME.SKIPPED, skipped: true }
-    }
-    await writeEvent(db, db, {
+    const written = await writeEventObserved(db, db, result, {
       checkId: check._id,
       kind: manual ? EVENT_KIND.TRIAGE : EVENT_KIND.CHECK,
       action: 'check_or_repair_failed',
@@ -728,9 +715,51 @@ async function processClaimedCheck(db, check, owner, nowMs, log) {
       orderId,
       outcome: manual ? OUTCOME.MANUAL : OUTCOME.FAILED,
       evidence: { orderId, outcome: manual ? OUTCOME.MANUAL : OUTCOME.FAILED, rule: 'check_or_repair_failed', attempts }
-    }).catch(() => {})
+    }, log, { checkId: check._id, orderId, attempts, action: 'check_or_repair_failed' })
+    const eventWriteFailed = !!(written && written.failed)
+    // 事件没写上就不要落 MANUAL：保持 queued 以便同一确定性事件可重试。
+    const settleManual = manual && !eventWriteFailed
+    const persistAttempts = eventWriteFailed
+      ? (Number(persisted && persisted.attempts != null ? persisted.attempts : check.attempts) || 0)
+      : attempts
+    const released = await db.collection('invariant_checks').where({
+      _id: check._id,
+      status: CHECK_STATUS.LEASED,
+      leaseOwner: owner
+    }).update({
+      data: {
+        status: settleManual ? CHECK_STATUS.MANUAL : CHECK_STATUS.QUEUED,
+        nextCheckAt: FAR_FUTURE,
+        nextRetryAt: settleManual ? EPOCH : new Date(nowMs + backoffMs(Math.max(1, persistAttempts || attempts))),
+        leaseOwner: '',
+        leaseUntil: EPOCH,
+        lastCheckedAt: db.serverDate(),
+        lastError: eventWriteFailed
+          ? String(written.error && (written.error.errMsg || written.error.message) || written.error || 'event write failed').slice(0, 240)
+          : lastError,
+        lastOutcome: settleManual ? OUTCOME.MANUAL : OUTCOME.FAILED,
+        attempts: persistAttempts,
+        evidence: leafEvidence({
+          orderId,
+          orderStatus: null,
+          openComplaintCount: 0,
+          holdBefore: false,
+          holdAfter: false,
+          outcome: settleManual ? OUTCOME.MANUAL : OUTCOME.FAILED,
+          rule: eventWriteFailed ? 'event_write_failed' : 'check_or_repair_failed',
+          attempts: persistAttempts
+        }),
+        updatedAt: db.serverDate()
+      }
+    })
+    if (!released || released.stats.updated !== 1) {
+      return { outcome: OUTCOME.SKIPPED, skipped: true }
+    }
+    if (eventWriteFailed) {
+      return { outcome: OUTCOME.FAILED, failed: true, eventWriteFailed: true }
+    }
     if (log) log.error('invariant check failed, will retry or triage', { checkId: check._id, orderId, attempts }, e)
-    return { outcome: manual ? OUTCOME.MANUAL : OUTCOME.FAILED, failed: true, manual }
+    return { outcome: settleManual ? OUTCOME.MANUAL : OUTCOME.FAILED, failed: true, manual: settleManual }
   }
 }
 
@@ -763,8 +792,9 @@ async function claimOne(db, check, owner, nowMs, log, result) {
   result.claimed++
   const processed = await processClaimedCheck(db, Object.assign({}, check, {
     status: CHECK_STATUS.LEASED, leaseOwner: owner
-  }), owner, nowMs, log)
+  }), owner, nowMs, log, result)
   if (processed.skipped) result.skipped++
+  else if (processed.eventWriteFailed) result.failed++
   else if (processed.outcome === OUTCOME.SET_HOLD) { result.checked++; result.repairedSet++ }
   else if (processed.outcome === OUTCOME.CLEAR_HOLD) { result.checked++; result.repairedClear++ }
   else if (processed.outcome === OUTCOME.MANUAL) { result.manualTriage++; result.failed++ }
@@ -892,26 +922,26 @@ async function persistCapacityAlarm(db, result, nowMs) {
   } else if (existing.status !== data.status || existing.lastError !== data.lastError) {
     await db.collection('invariant_checks').doc(CAPACITY_ALARM_ID).update({ data })
   }
-  await writeEvent(db, db, {
+  await writeEventObserved(db, db, result, {
     checkId: CAPACITY_ALARM_ID,
     kind: EVENT_KIND.TRIAGE,
     action: over ? 'capacity_over' : 'capacity_ok',
     attempt: over ? 1 : 0,
     outcome: over ? OUTCOME.MANUAL : OUTCOME.OK
-  }).catch(() => {})
+  })
 }
 
 async function persistLegacyHeldAlarm(db, result, nowMs) {
   const active = (Number(result.legacyHeldBacklog) || 0) > 0
   result.legacyHeldAlarm = active
   if (!active) return
-  await writeEvent(db, db, {
+  await writeEventObserved(db, db, result, {
     checkId: LEGACY_HOLD_ALARM_ID,
     kind: EVENT_KIND.TRIAGE,
     action: 'legacy_hold_alarm',
     attempt: 1,
     outcome: OUTCOME.MANUAL
-  }).catch(() => {})
+  })
 }
 
 async function claimManualQueued(db, checkId, evidence) {
@@ -933,6 +963,25 @@ async function claimManualQueued(db, checkId, evidence) {
   return !!(upd && upd.stats && upd.stats.updated === 1)
 }
 
+async function revertManualQueued(db, checkId, lastError) {
+  const upd = await db.collection('invariant_checks').where({
+    _id: checkId,
+    status: CHECK_STATUS.MANUAL,
+    leaseOwner: ''
+  }).update({
+    data: {
+      status: CHECK_STATUS.QUEUED,
+      lastOutcome: '',
+      lastCheckedAt: null,
+      lastError: lastError || 'triage_event_write_failed',
+      evidence: null,
+      leaseOwner: '',
+      updatedAt: db.serverDate()
+    }
+  })
+  return !!(upd && upd.stats && upd.stats.updated === 1)
+}
+
 function leftoverAccount(result, workBudget) {
   return Math.max(0, workBudget - (Number(result.claimed) || 0) - (Number(result.triagedUnclaimed) || 0))
 }
@@ -941,18 +990,40 @@ async function triageUnclaimedSeeded(db, result, nowMs, workBudget, opts) {
   const onAfterEnsureHold = opts && typeof opts.onAfterEnsureHold === 'function'
     ? opts.onAfterEnsureHold
     : null
+  const log = opts && opts.log
   const ids = result.freshCheckIds || []
   for (const checkId of ids) {
     if (leftoverAccount(result, workBudget) <= 0) break
     const check = await getOptionalDoc(db.collection('invariant_checks'), checkId)
     if (!check || check.status !== CHECK_STATUS.QUEUED) continue
     if (check.lastOutcome || check.lastCheckedAt || (Number(check.attempts) || 0) > 0) continue
+    const retryEvent = check.lastError === 'triage_event_write_failed'
     const openCount = (await db.collection('complaints')
       .where({ orderId: check.targetId, status: 'open' }).count()).total
     if (openCount <= 0) continue
     const order = await getOptionalDoc(db.collection('orders'), check.targetId)
-    if (order && order.disputeHold === true) continue
-    await ensureHoldOnRoot(db, check.targetId)
+    if (!retryEvent && order && order.disputeHold === true) continue
+    let holdOk = !!(order && order.disputeHold === true)
+    if (!holdOk) {
+      try {
+        holdOk = await ensureHoldOnRoot(db, check.targetId)
+      } catch (e) {
+        result.failed++
+        result.errors = (Number(result.errors) || 0) + 1
+        if (log) log.error('invariant ensureHold failed during leftover triage', {
+          checkId, orderId: check.targetId
+        }, e)
+        continue
+      }
+      if (!holdOk) {
+        const after = await getOptionalDoc(db.collection('orders'), check.targetId)
+        holdOk = !!(after && after.disputeHold === true)
+      }
+      if (!holdOk) {
+        result.failed++
+        continue
+      }
+    }
     if (onAfterEnsureHold) await onAfterEnsureHold(check.targetId, checkId)
     const stillOpen = (await db.collection('complaints')
       .where({ orderId: check.targetId, status: 'open' }).count()).total
@@ -965,7 +1036,7 @@ async function triageUnclaimedSeeded(db, result, nowMs, workBudget, opts) {
     }
     const won = await claimManualQueued(db, checkId, evidence)
     if (!won) continue
-    await writeEvent(db, db, {
+    const written = await writeEventObserved(db, db, result, {
       checkId,
       kind: EVENT_KIND.TRIAGE,
       action: 'budget_unclaimed_set_hold',
@@ -978,7 +1049,12 @@ async function triageUnclaimedSeeded(db, result, nowMs, workBudget, opts) {
         rule: 'budget_unclaimed_set_hold',
         attempts: 0
       }
-    }).catch(() => {})
+    }, log, { checkId, orderId: check.targetId, action: 'budget_unclaimed_set_hold' })
+    if (written && written.failed) {
+      await revertManualQueued(db, checkId, 'triage_event_write_failed')
+      result.failed++
+      continue
+    }
     result.manualTriage++
     result.triagedUnclaimed = (Number(result.triagedUnclaimed) || 0) + 1
   }

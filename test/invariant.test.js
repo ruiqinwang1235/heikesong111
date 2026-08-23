@@ -415,6 +415,27 @@ describe('catch 不得无条件回写', () => {
     expect(catchBody).toContain('updated !== 1')
     expect(catchBody).toContain('getOptionalDoc')
     expect(catchBody).toContain('isAppliedSuccess')
+    expect(catchBody).not.toMatch(/writeEvent\([\s\S]*?\)\.catch\(\(\) => \{\}\)/)
+    expect(catchBody).toContain('writeEventObserved')
+  })
+
+  test('TRIAGE/manual 路径不再吞掉 writeEvent 失败', () => {
+    const fs = require('fs')
+    const path = require('path')
+    const src = fs.readFileSync(path.join(__dirname, '../cloudfunctions/_shared/invariant.js'), 'utf8')
+    const leftover = src.slice(src.indexOf('async function triageUnclaimedSeeded'), src.indexOf('\nasync function runWorker'))
+    const claim = src.slice(src.indexOf('async function claimManualQueued'), src.indexOf('async function revertManualQueued'))
+    const capacity = src.slice(src.indexOf('async function persistCapacityAlarm'), src.indexOf('async function persistLegacyHeldAlarm'))
+    const legacy = src.slice(src.indexOf('async function persistLegacyHeldAlarm'), src.indexOf('async function claimManualQueued'))
+    expect(src).not.toMatch(/writeEvent\([\s\S]*?\)\.catch\(\(\) => \{\}\)/)
+    expect(leftover).toContain('ensureHoldOnRoot')
+    expect(leftover).toContain('holdOk')
+    expect(leftover).toContain('writeEventObserved')
+    expect(leftover).toContain('revertManualQueued')
+    expect(claim).toContain("status: CHECK_STATUS.QUEUED")
+    expect(claim).toContain("leaseOwner: ''")
+    expect(capacity).toContain('writeEventObserved')
+    expect(legacy).toContain('writeEventObserved')
   })
 })
 
@@ -739,6 +760,115 @@ describe('稳定 _id 游标与 backlog', () => {
     const check = (fx.invariant_checks || []).find(c => c.targetId === 'o1' && c.targetType === 'order')
     expect(check.status).toBe('queued')
     expect(check.leaseOwner).toBe('other-worker')
+  })
+
+  test('leftover ensureHold 失败不转人工,失败可观测且重试成功', async () => {
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
+    }
+    global.__failUpdate = (col, filter) => col === 'orders' && filter._id === 'o1'
+    const first = await runShared(fx, {
+      batchSize: 2,
+      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+    })
+    expect(first.result.claimed).toBe(0)
+    expect(first.result.triagedUnclaimed || 0).toBe(0)
+    expect(first.result.failed).toBeGreaterThan(0)
+    expect(first.result.errors).toBeGreaterThan(0)
+    expect(fx.orders[0].disputeHold).toBe(false)
+    const check = (fx.invariant_checks || []).find(c => c.targetId === 'o1' && c.targetType === 'order')
+    expect(check).toBeTruthy()
+    expect(check.status).toBe('queued')
+    expect(check.lastOutcome || '').not.toBe('manual_triage')
+    expect((fx.invariant_events || []).filter(e => e.kind === 'triage' && e.action === 'budget_unclaimed_set_hold')).toHaveLength(0)
+    delete global.__failUpdate
+    const second = await runShared(fx, {
+      batchSize: 2,
+      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+    })
+    expect(fx.orders[0].disputeHold).toBe(true)
+    expect(second.result.triagedUnclaimed).toBe(1)
+    expect(check.status).toBe('manual_triage')
+    const triageEvents = (fx.invariant_events || []).filter(e => e.kind === 'triage' && e.action === 'budget_unclaimed_set_hold')
+    expect(triageEvents).toHaveLength(1)
+  })
+
+  test('leftover TRIAGE writeEvent 失败回退 queued,重试写出同一确定性事件', async () => {
+    const invariant = loadInvariant()
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
+    }
+    global.__failNextAdd = (col, data) => (
+      col === 'invariant_events' && data.kind === 'triage' && data.action === 'budget_unclaimed_set_hold'
+    )
+    const first = await runShared(fx, {
+      batchSize: 2,
+      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+    })
+    expect(first.result.claimed).toBe(0)
+    expect(first.result.triagedUnclaimed || 0).toBe(0)
+    expect(first.result.failed).toBeGreaterThan(0)
+    expect(first.result.errors).toBeGreaterThan(0)
+    expect(fx.orders[0].disputeHold).toBe(true)
+    const check = (fx.invariant_checks || []).find(c => c.targetId === 'o1' && c.targetType === 'order')
+    expect(check.status).toBe('queued')
+    expect(check.lastError).toBe('triage_event_write_failed')
+    expect(check.lastOutcome || '').not.toBe('manual_triage')
+    const eventId = invariant.makeEventId({
+      checkId: check._id, kind: 'triage', action: 'budget_unclaimed_set_hold', attempt: 0
+    })
+    expect((fx.invariant_events || []).filter(e => e._id === eventId)).toHaveLength(0)
+    delete global.__failNextAdd
+    const second = await runShared(fx, {
+      batchSize: 2,
+      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+    })
+    expect(second.result.triagedUnclaimed).toBe(1)
+    expect(check.status).toBe('manual_triage')
+    expect((fx.invariant_events || []).filter(e => e._id === eventId)).toHaveLength(1)
+    const third = await runShared(fx, {
+      batchSize: 2,
+      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+    })
+    expect(third.result.triagedUnclaimed || 0).toBe(0)
+    expect((fx.invariant_events || []).filter(e => e._id === eventId)).toHaveLength(1)
+  })
+
+  test('processClaimedCheck 失败事件写失败不落 MANUAL,重试写出确定性事件', async () => {
+    const invariant = loadInvariant()
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open' }]
+    }
+    global.__failUpdate = (col, filter) => col === 'orders' && filter._id === 'o1'
+    global.__failNextAdd = (col, data) => col === 'invariant_events' && data.action === 'check_or_repair_failed'
+    const first = await runShared(fx)
+    expect(first.result.failed).toBeGreaterThan(0)
+    expect(first.result.errors).toBeGreaterThan(0)
+    expect(fx.orders[0].disputeHold).toBe(false)
+    expect(fx.invariant_checks[0].status).toBe('queued')
+    expect(fx.invariant_checks[0].status).not.toBe('manual_triage')
+    expect((fx.invariant_events || []).filter(e => e.action === 'check_or_repair_failed')).toHaveLength(0)
+    const eventId = invariant.makeEventId({
+      checkId: fx.invariant_checks[0]._id,
+      kind: 'check',
+      action: 'check_or_repair_failed',
+      attempt: 1
+    })
+    delete global.__failNextAdd
+    jest.setSystemTime(NOW + 31 * 1000)
+    const second = await runShared(fx)
+    expect(second.result.failed).toBeGreaterThan(0)
+    expect(fx.invariant_checks[0].lastOutcome).toBe('failed')
+    expect((fx.invariant_events || []).filter(e => e._id === eventId)).toHaveLength(1)
+    delete global.__failUpdate
+    jest.setSystemTime(NOW + 62 * 1000)
+    const third = await runShared(fx)
+    expect(third.result.repairedSet).toBe(1)
+    expect(fx.orders[0].disputeHold).toBe(true)
+    expect((fx.invariant_events || []).filter(e => e._id === eventId)).toHaveLength(1)
   })
 
   test('落后/越界 heldCursor wrap 后仍覆盖剩余文档', async () => {

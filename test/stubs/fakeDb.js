@@ -212,9 +212,15 @@ function fakeDb(fixtures, state) {
         where: (q) => query(q),
         async add({ data }) {
           // 故障注入:global.__failNextAdd = true 时下一次 add 抛通用写失败(非 _id 冲突)
+          // 也可为 (集合名, data) => bool;函数形态保持钩子,便于定向失败 TRIAGE 事件写入。
           if (global.__failNextAdd) {
-            global.__failNextAdd = false
-            throw new Error('db write failed (injected)')
+            const shouldFail = typeof global.__failNextAdd === 'function'
+              ? !!global.__failNextAdd(name, data)
+              : true
+            if (shouldFail) {
+              if (typeof global.__failNextAdd !== 'function') global.__failNextAdd = false
+              throw new Error('db write failed (injected)')
+            }
           }
           if (data._id !== undefined && rows.some(r => r._id === data._id)) {
             throw new Error('duplicate _id: ' + data._id) // 与真库一致:_id 冲突写入失败
