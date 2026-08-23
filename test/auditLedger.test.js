@@ -3,6 +3,7 @@ const { fakeDb } = require('./stubs/fakeDb')
 const {
   CLIENT_ACCESS,
   makeEventId,
+  changeDigest,
   appendLedger,
   listTicketChain,
   updateLedger,
@@ -39,6 +40,13 @@ describe('确定性事件 ID 与幂等追加', () => {
     expect(makeEventId(baseEvent({ seq: 1 }))).not.toBe(makeEventId(baseEvent({ seq: 2 })))
   })
 
+  test('缺省业务键仍产生稳定 ID,空 changedFields 不伪造摘要', () => {
+    expect(makeEventId({})).toBe(makeEventId({ seq: null }))
+    expect(makeEventId({})).toMatch(/^ae_[0-9a-f]{40}$/)
+    expect(changeDigest()).toBe(null)
+    expect(changeDigest([])).toBe(null)
+  })
+
   test('重复追加同一事件 ID 只有一条记录', async () => {
     const fx = { audit_ledger: [] }
     const db = fakeDb(fx)
@@ -71,9 +79,71 @@ describe('确定性事件 ID 与幂等追加', () => {
     expect(fx.audit_ledger[0].changedFields).toEqual(['userOpenid', 'userPhone'])
     expect(fx.audit_ledger[0].changeDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
   })
+
+  test('最小合法事件使用受控默认值,显式 eventId/batch/docCount 保持幂等键', async () => {
+    const fx = { audit_ledger: [] }
+    const db = fakeDb(fx)
+    const minimal = {
+      ticketId: 'del_minimal00000000000000000000001',
+      action: 'deletion.request',
+      decision: 'accepted',
+      reason: 'user_request',
+      subjectId: SUBJECT
+    }
+    const first = await appendLedger(db, minimal)
+    expect(first.duplicated).toBe(false)
+    expect(fx.audit_ledger[0]).toMatchObject({
+      actorId: SUBJECT,
+      targetType: 'ticket',
+      targetId: minimal.ticketId,
+      seq: 0,
+      changedFields: [],
+      changeDigest: null
+    })
+    expect(fx.audit_ledger[0].createdAt).toBeInstanceOf(Date)
+    expect(fx.audit_ledger[0].retainUntil).toBeInstanceOf(Date)
+
+    const explicit = Object.assign({}, minimal, {
+      _id: 'ae_explicit-safe-id',
+      batchId: 'batch-safe-1',
+      docCount: 0,
+      createdAt: new Date('2026-08-22T00:00:00Z'),
+      retainUntil: new Date('2027-08-22T00:00:00Z')
+    })
+    const second = await appendLedger(db, explicit, { source: 'server' })
+    expect(second.eventId).toBe('ae_explicit-safe-id')
+    expect(fx.audit_ledger[1]).toMatchObject({ batchId: 'batch-safe-1', docCount: 0 })
+  })
+
+  test('底层 add 失败且无既存事件时向上抛出,不误报为 duplicate', async () => {
+    const fx = { audit_ledger: [] }
+    const db = fakeDb(fx)
+    global.__failNextAdd = true
+    try {
+      await expect(appendLedger(db, baseEvent({ seq: 77 }), { source: 'server' }))
+        .rejects.toThrow('db write failed')
+      expect(fx.audit_ledger).toEqual([])
+    } finally {
+      delete global.__failNextAdd
+    }
+  })
 })
 
 describe('禁止原始 PII 与应用层追加限制', () => {
+  test('缺事件、未知枚举和缺必填主体均 fail closed', async () => {
+    const db = fakeDb({ audit_ledger: [] })
+    await expect(appendLedger(db, null, { source: 'server' })).rejects.toBeInstanceOf(LedgerPiiError)
+    await expect(appendLedger(db, baseEvent({ action: 'deletion.unknown' }), { source: 'server' }))
+      .rejects.toThrow('unknown ledger action')
+    await expect(appendLedger(db, baseEvent({ decision: 'unknown' }), { source: 'server' }))
+      .rejects.toThrow('unknown ledger decision')
+    await expect(appendLedger(db, baseEvent({ reason: 'unknown' }), { source: 'server' }))
+      .rejects.toThrow('unknown ledger reason')
+    await expect(appendLedger(db, baseEvent({ ticketId: '' }), { source: 'server' }))
+      .rejects.toThrow('ticketId required')
+    await expect(appendLedger(db, baseEvent({ subjectId: '' }), { source: 'server' }))
+      .rejects.toThrow('subjectId required')
+  })
   test('对象键或值含 OPENID/手机号/地址/fileID 时拒绝写入', async () => {
     const db = fakeDb({ audit_ledger: [] })
     await expect(appendLedger(db, baseEvent({ openid: 'o'.padEnd(28, 'A') }), { source: 'server' }))
@@ -114,6 +184,7 @@ describe('禁止原始 PII 与应用层追加限制', () => {
     expect(dumped).not.toMatch(/1[3-9]\d{9}/)
     expect(dumped).not.toMatch(/cloud:\/\//)
     expect(dumped).not.toContain('openid')
+    expect(await listTicketChain(db, '', { source: 'server' })).toEqual([])
   })
 })
 

@@ -5,9 +5,12 @@ const { listTicketChain } = require('../cloudfunctions/_shared/auditLedger')
 const {
   runDeletionPhase,
   residualScan,
+  findBlockers,
   pageBy,
   jobTake,
+  chargeRead,
   DOC_BUDGET_CONTRACT,
+  collectSubjectHostIds,
   writeCursorId,
   readCursorId,
   clearCursorId,
@@ -1286,6 +1289,13 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
     clearCursorId(stray, 'notACursorField')
     expect(stray).toEqual({ keep: 'ok' })
     expect(Object.prototype.hasOwnProperty.call(stray, 'undefined')).toBe(false)
+
+    expect(writeCursorId(null, 'afterId', TARGET, TARGET)).toBe(null)
+    expect(readCursorId(null, 'afterId', TARGET)).toBe(null)
+    expect(clearCursorId(null, 'afterId')).toBeUndefined()
+    const nullable = {}
+    writeCursorId(nullable, 'afterId', null, TARGET)
+    expect(nullable).toEqual({ afterId: null, afterIsSubject: false })
   })
 
   test('master._id===OPENID 时 reserved 暂停只写 pendingRowIsSubject,重跑收敛', async () => {
@@ -1768,8 +1778,7 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
     fx.deletion_requests[0].openid = TARGET
     fx.deletion_requests[0].status = 'pending_retry'
     fx.deletion_requests[0].processedTargets = {
-      orders: [TARGET],
-      listings: [],
+      orders: [null, '', TARGET, 'order-keep', 'order-keep'],
       masters: [TARGET, 'master-keep']
     }
     fx.deletion_requests[0].cursor = {
@@ -1777,7 +1786,8 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
       currentHostId: TARGET,
       jobAfterId: TARGET,
       pendingFiles: dirtyFiles,
-      reservedFiles: dirtyFiles.slice()
+      reservedFiles: dirtyFiles.slice(),
+      reservedIndexes: [0, 'not-an-index', null]
     }
     const { res } = await runPhase(fx, { docBudget: 0, batchSize: 10 })
     expect(res.budget.spent).toBe(0)
@@ -1788,8 +1798,10 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
     expect(ticket.cursor.currentHostIsSubject).toBe(true)
     expect(ticket.cursor.jobAfterIsSubject).toBe(true)
     expect(ticket.cursor.pendingFiles).toBeFalsy()
+    expect(ticket.cursor.reservedIndexes).toEqual([0])
     expect(ticket.processedTargets.masters).toEqual(['master-keep'])
-    expect(ticket.processedTargets.orders).not.toContain(TARGET)
+    expect(ticket.processedTargets.orders).toEqual(['order-keep'])
+    expect(ticket.processedTargets.listings).toEqual([])
   })
 
   test('SUBJECT_UNRESOLVED 重试不回写脏 recoverable IDs', async () => {
@@ -1828,5 +1840,577 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
     expect(ticket.cursor.jobAfterId).toBeFalsy()
     expect(ticket.cursor.pendingRowId).toBeFalsy()
     expect(ticket.processedTargets).toEqual({ orders: [], listings: [], masters: [] })
+  })
+})
+
+describe('覆盖恢复与边界契约', () => {
+  test('处置矩阵逐类执行 upload/contact/master-order/complaint/member/audit actor,cleanupPending 文件保留', async () => {
+    const ordinaryUpload = 'cloud://env/uploads/' + TARGET + '/ordinary.jpg'
+    const mediaReserved = 'cloud://env/uploads/' + TARGET + '/media-reserved.jpg'
+    const jobReserved = 'cloud://env/uploads/' + TARGET + '/job-reserved.jpg'
+    const completedUpload = 'cloud://env/uploads/' + TARGET + '/completed.jpg'
+    const fx = baseFx({
+      upload_logs: [{
+        _id: 'up-pending',
+        openid: TARGET,
+        status: 'pending',
+        fileIDs: [ordinaryUpload, mediaReserved, jobReserved]
+      }, {
+        _id: 'up-pending-duplicate',
+        openid: TARGET,
+        status: 'pending',
+        fileIDs: [ordinaryUpload]
+      }, {
+        _id: 'up-completed',
+        openid: TARGET,
+        status: 'completed',
+        fileIDs: [completedUpload]
+      }],
+      listings: [{
+        _id: 'listing-removed-by',
+        sellerOpenid: 'other-seller',
+        removedBy: TARGET,
+        photos: []
+      }],
+      contact_logs: [{ _id: 'contact-owned', viewerOpenid: TARGET, viewedMasterId: 'master-other' }],
+      orders: [{
+        _id: 'order-master-owned',
+        userOpenid: 'other-user',
+        masterOpenid: TARGET,
+        masterName: '待清理师傅',
+        masterPhone: '13800138000',
+        status: 'completed',
+        photos: []
+      }],
+      reviews: [{
+        _id: 'review-both-roles',
+        userOpenid: TARGET,
+        masterOpenid: TARGET,
+        content: '依法保留文本'
+      }],
+      complaints: [{
+        _id: 'complaint-closed',
+        orderId: 'old-order',
+        fromOpenid: TARGET,
+        status: 'closed',
+        content: '依法保留投诉'
+      }],
+      member_logs: [{
+        _id: 'member-both-roles',
+        masterId: TARGET,
+        masterName: '待清理姓名',
+        operator: TARGET,
+        amountFen: 100
+      }],
+      media_checks: [{
+        _id: 'cleanup-media-reservation',
+        targetId: 'unrelated-media-host',
+        fileID: mediaReserved,
+        cleanupPending: true,
+        status: 'risky'
+      }],
+      moderation_jobs: [{
+        _id: 'cleanup-job-reservation',
+        targetId: 'unrelated-job-host',
+        fileID: jobReserved,
+        cleanupPending: true,
+        status: 'risky'
+      }],
+      moderation_reviews: [{
+        _id: 'moderation-review-both-roles',
+        operator: TARGET,
+        targetId: TARGET,
+        reason: '依法保留决定'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests.push({
+      _id: 'del_history0000000000000000000001',
+      subjectId: prepared.subjectId,
+      openid: TARGET,
+      operator: TARGET,
+      lastRunBy: TARGET,
+      execution: { operator: TARGET },
+      status: 'executed',
+      createdAt: new Date()
+    })
+
+    const { deleted } = await runPhase(fx, { docBudget: 500, batchSize: 50 })
+
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.upload_logs).toEqual([])
+    expect(deleted).toContain(ordinaryUpload)
+    expect(deleted.filter(file => file === ordinaryUpload)).toHaveLength(1)
+    expect(deleted).not.toContain(mediaReserved)
+    expect(deleted).not.toContain(jobReserved)
+    expect(deleted).not.toContain(completedUpload)
+    expect(fx.contact_logs).toEqual([])
+    expect(fx.orders[0]).toMatchObject({
+      masterOpenid: prepared.subjectId,
+      masterName: '',
+      masterPhone: ''
+    })
+    expect(fx.reviews[0]).toMatchObject({
+      userOpenid: prepared.subjectId,
+      masterOpenid: prepared.subjectId,
+      content: '依法保留文本'
+    })
+    expect(fx.complaints[0]).toMatchObject({
+      fromOpenid: prepared.subjectId,
+      content: '依法保留投诉'
+    })
+    expect(fx.member_logs[0]).toMatchObject({
+      masterId: prepared.subjectId,
+      masterName: '',
+      operator: prepared.subjectId
+    })
+    expect(fx.moderation_reviews[0]).toMatchObject({
+      operator: prepared.subjectId,
+      targetId: prepared.subjectId,
+      reason: '依法保留决定'
+    })
+    expect(fx.listings[0].removedBy).toBe(prepared.subjectId)
+    expect(fx.media_checks[0]).toMatchObject({ fileID: mediaReserved, cleanupPending: true })
+    expect(fx.moderation_jobs[0]).toMatchObject({ fileID: jobReserved, cleanupPending: true })
+    expect(fx.deletion_requests[1]).toMatchObject({
+      openid: '',
+      operator: prepared.subjectId,
+      lastRunBy: prepared.subjectId,
+      execution: { operator: prepared.subjectId }
+    })
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET, [ordinaryUpload, mediaReserved, jobReserved, completedUpload])
+  })
+
+  test('blocker 分页把 OPENID afterId 写成 typed marker,续跑从原值之后继续', async () => {
+    const beforeTarget = Array.from({ length: 99 }, (_, i) => ({
+      _id: 'a-blocker-' + pad(i),
+      userOpenid: TARGET,
+      status: 'completed',
+      photos: []
+    }))
+    const fx = baseFx({
+      users: [],
+      orders: beforeTarget.concat([
+        { _id: TARGET, userOpenid: TARGET, status: 'completed', photos: [] },
+        { _id: 'z-blocker-last', userOpenid: TARGET, status: 'completed', photos: [] }
+      ])
+    })
+    const db = fakeDb(fx)
+    const paused = await findBlockers(db, TARGET, { cursor: {} }, { left: 10, spent: 0, byKind: {} })
+
+    expect(paused.continued).toBe(true)
+    expect(paused.cursor).toMatchObject({
+      phase: 'blockers',
+      blockerStep: 'related',
+      blockerFieldIdx: 0,
+      blockerAfterId: null,
+      blockerAfterIsSubject: true
+    })
+    expect(exactStringHits(paused.cursor, [TARGET])).toEqual([])
+
+    const resumed = await findBlockers(
+      db,
+      TARGET,
+      { cursor: paused.cursor },
+      { left: 20, spent: 0, byKind: {} }
+    )
+    expect(resumed).toMatchObject({ continued: false, blockers: [], reasons: [] })
+  })
+
+  test('blocker 每个读预算边界都暂停,越过 blocker gate 后零预算不倒退游标', async () => {
+    const fx = baseFx({ users: [], orders: [], complaints: [] })
+    const db = fakeDb(fx)
+    const integerCases = [
+      [0, 'admin'],
+      [1, 'userActive'],
+      [2, 'masterActive'],
+      [3, 'ownOpen']
+    ]
+    for (const [left, step] of integerCases) {
+      const state = { left, spent: 0, byKind: {} }
+      const result = await findBlockers(db, TARGET, { cursor: {} }, state)
+      expect(result).toMatchObject({ continued: true, cursor: { blockerStep: step } })
+      expect(state.left).toBe(0)
+    }
+
+    const fractionalCases = [
+      [0.5, 'admin'],
+      [1.5, 'userActive'],
+      [2.5, 'masterActive'],
+      [3.5, 'ownOpen']
+    ]
+    for (const [left, step] of fractionalCases) {
+      const state = { left, spent: 0, byKind: {} }
+      const result = await findBlockers(db, TARGET, { cursor: {} }, state)
+      expect(result).toMatchObject({ continued: true, cursor: { blockerStep: step } })
+      expect(state.left).toBe(0)
+    }
+
+    const pastGate = await findBlockers(
+      db,
+      TARGET,
+      { cursor: { scanKey: 'orders.userOpenid', afterId: 'already-handled' } },
+      { left: 0, spent: 0, byKind: {} }
+    )
+    expect(pastGate).toEqual({ continued: false, blockers: [], reasons: [] })
+  })
+
+  test('master 活跃单、本人投诉、相关订单投诉和工单交接标记分别形成 blocker', async () => {
+    const directFx = baseFx({
+      users: [],
+      orders: [{
+        _id: 'active-master-order',
+        userOpenid: 'other-user',
+        masterOpenid: TARGET,
+        status: 'accepted'
+      }],
+      complaints: [{ _id: 'own-open', fromOpenid: TARGET, orderId: 'old-order', status: 'open' }]
+    })
+    const direct = await findBlockers(
+      fakeDb(directFx),
+      TARGET,
+      { cursor: {}, adminHandover: { pending: true } },
+      { left: 50, spent: 0, byKind: {} }
+    )
+    expect(direct.continued).toBe(false)
+    expect(direct.blockers).toEqual(expect.arrayContaining([
+      '进行中订单(作为师傅)',
+      '本人发起的未结投诉',
+      '管理员未交接或未撤权'
+    ]))
+
+    const relatedFx = baseFx({
+      users: [],
+      orders: [{ _id: 'related-order', userOpenid: TARGET, status: 'completed' }],
+      complaints: [{
+        _id: 'related-open',
+        fromOpenid: 'other-user',
+        orderId: 'related-order',
+        status: 'open'
+      }]
+    })
+    const related = await findBlockers(
+      fakeDb(relatedFx), TARGET, { cursor: {} }, { left: 50, spent: 0, byKind: {} }
+    )
+    expect(related).toMatchObject({
+      continued: false,
+      blockers: ['涉及其订单的未结投诉']
+    })
+  })
+
+  test('host ID 收集跨页、合并 subjectId 与 processedTargets 并去重', async () => {
+    const subjectId = 'sub-host-owner'
+    const fx = baseFx({
+      users: [],
+      orders: Array.from({ length: 101 }, (_, i) => ({
+        _id: 'owned-order-' + pad(i),
+        userOpenid: TARGET,
+        status: 'completed'
+      })).concat([
+        { _id: 'subject-master-order', userOpenid: 'other', masterOpenid: subjectId, status: 'completed' }
+      ]),
+      listings: [{ _id: 'owned-listing', sellerOpenid: subjectId, photos: [] }],
+      masters: [
+        { _id: TARGET, openid: TARGET },
+        { _id: 'owned-master', openid: subjectId }
+      ]
+    })
+    const db = fakeDb(fx)
+    const ids = await collectSubjectHostIds(db, TARGET, {
+      subjectId,
+      processedTargets: {
+        orders: ['owned-order-0000', 'processed-only', 'processed-only'],
+        listings: ['owned-listing'],
+        masters: []
+      }
+    })
+
+    expect(ids).toEqual(expect.arrayContaining([
+      TARGET,
+      'owned-order-0000',
+      'owned-order-0100',
+      'subject-master-order',
+      'owned-listing',
+      'owned-master',
+      'processed-only'
+    ]))
+    expect(new Set(ids).size).toBe(ids.length)
+
+    const legacyOnly = await collectSubjectHostIds(db, TARGET)
+    expect(legacyOnly).toEqual(expect.arrayContaining([TARGET, 'owned-order-0100']))
+  })
+
+  test('config 文档缺失按空管理员名单处理,不会误作权限/云读取错误', async () => {
+    const fx = baseFx({ config: [], users: [], orders: [], complaints: [] })
+    const result = await findBlockers(
+      fakeDb(fx), TARGET, { cursor: {} }, { left: 50, spent: 0, byKind: {} }
+    )
+    expect(result).toEqual({ continued: false, blockers: [], reasons: [] })
+  })
+
+  test('docBudget 扣费默认项、精确扣费和不足时归零但不透支', () => {
+    expect(chargeRead(null, 5, 'ignored')).toBe(true)
+    const exact = { left: 3 }
+    expect(chargeRead(exact)).toBe(true)
+    expect(chargeRead(exact, 2, 'escrow')).toBe(true)
+    expect(exact).toEqual({ left: 0, spent: 3, byKind: { read: 1, escrow: 2 } })
+
+    const short = { left: 1, spent: 0, byKind: {} }
+    expect(chargeRead(short, 2, 'page')).toBe(false)
+    expect(short).toEqual({ left: 0, spent: 0, byKind: {} })
+    expect(jobTake()).toBe(1)
+  })
+
+  test('users.remove 失败记录 failedOps 并从身份游标重跑收敛', async () => {
+    const fx = baseFx()
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    let failUserRemove = true
+    global.__failRemove = (name, id) => name === 'users' && id === TARGET && failUserRemove
+    try {
+      const first = await runPhase(fx, { docBudget: 200, batchSize: 50 })
+      expect(first.res.counters.deletionRetry).toBe(1)
+      expect(fx.deletion_requests[0]).toMatchObject({
+        status: 'pending_retry',
+        cursor: { scanKey: 'upload_logs.openid', afterId: null },
+        failedOps: ['users.remove']
+      })
+      expect(fx.users).toHaveLength(1)
+
+      failUserRemove = false
+      let rounds = 0
+      while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+        rounds += 1
+        await runPhase(fx, { docBudget: 200, batchSize: 50 })
+      }
+      expect(fx.deletion_requests[0].status).toBe('executed')
+      expect(fx.users).toEqual([])
+    } finally {
+      delete global.__failRemove
+    }
+  })
+
+  test('upload/listing reserved 扫描可多轮暂停并保持 typed pendingRow,最终只删非 cleanup 文件', async () => {
+    const uploadFiles = Array.from({ length: 6 }, (_, i) =>
+      'cloud://env/uploads/' + TARGET + '/pause-' + pad(i) + '.jpg')
+    const listingFiles = Array.from({ length: 6 }, (_, i) =>
+      'cloud://env/listings/' + TARGET + '/pause-' + pad(i) + '.jpg')
+    const reservedUpload = uploadFiles[0]
+    const fx = baseFx({
+      users: [],
+      upload_logs: [{ _id: TARGET, openid: TARGET, status: 'pending', fileIDs: uploadFiles }],
+      listings: [{ _id: 'listing-reserved-pause', sellerOpenid: TARGET, photos: listingFiles }],
+      media_checks: [{
+        _id: 'cleanup-upload-pause',
+        targetId: 'unrelated',
+        fileID: reservedUpload,
+        cleanupPending: true,
+        status: 'risky'
+      }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    const deleted = []
+    let sawUploadPause = false
+    let sawListingPause = false
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 30) {
+      rounds += 1
+      await runDeletionPhase({
+        db,
+        now: new Date('2026-08-22T00:00:00Z'),
+        deleteFilesStrict: async files => { (files || []).forEach(file => deleted.push(file)) },
+        log: { info() {}, warn() {}, error() {} },
+        options: { batchSize: 50, ticketLimit: 3, docBudget: 10, leaseMs: 60 * 1000 }
+      })
+      const cursor = fx.deletion_requests[0].cursor || {}
+      assertPersistedTicketClean(fx.deletion_requests[0], TARGET, uploadFiles.concat(listingFiles))
+      if (cursor.scanKey === 'upload_logs.openid' && cursor.pendingRowIsSubject) {
+        sawUploadPause = true
+        expect(cursor.pendingRowId).toBeFalsy()
+      }
+      if (cursor.scanKey === 'listings.sellerOpenid' && cursor.pendingRowId) {
+        sawListingPause = true
+        expect(cursor.pendingRowId).toBe('listing-reserved-pause')
+        expect(cursor.pendingRowIsSubject).toBe(false)
+      }
+    }
+    expect(sawUploadPause).toBe(true)
+    expect(sawListingPause).toBe(true)
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(deleted).not.toContain(reservedUpload)
+    expect(uploadFiles.slice(1).every(file => deleted.includes(file))).toBe(true)
+    expect(listingFiles.every(file => deleted.includes(file))).toBe(true)
+  })
+
+  test('upload 与 listing 删除失败各自保留文档,身份游标重启后依次恢复', async () => {
+    const uploadFile = 'cloud://env/uploads/' + TARGET + '/fail.jpg'
+    const listingFile = 'cloud://env/listings/' + TARGET + '/fail.jpg'
+    const fx = baseFx({
+      users: [],
+      upload_logs: [{ _id: 'upload-fail', openid: TARGET, status: 'pending', fileIDs: [uploadFile] }],
+      listings: [{ _id: 'listing-fail', sellerOpenid: TARGET, photos: [listingFile] }]
+    })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    const failures = new Set([uploadFile, listingFile])
+    const run = () => runDeletionPhase({
+      db,
+      now: new Date('2026-08-22T00:00:00Z'),
+      deleteFilesStrict: async files => {
+        const failed = (files || []).find(file => failures.has(file))
+        if (failed) throw new Error('injected delete failure')
+      },
+      log: { info() {}, warn() {}, error() {} },
+      options: { batchSize: 50, ticketLimit: 3, docBudget: 200, leaseMs: 60 * 1000 }
+    })
+
+    await run()
+    expect(fx.upload_logs).toHaveLength(1)
+    expect(fx.listings).toHaveLength(1)
+    expect(fx.deletion_requests[0].failedOps).toContain('upload_logs')
+
+    failures.delete(uploadFile)
+    await run()
+    expect(fx.upload_logs).toEqual([])
+    expect(fx.listings).toHaveLength(1)
+    expect(fx.deletion_requests[0].failedOps).toContain('listing photos')
+
+    failures.delete(listingFile)
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await run()
+    }
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.listings).toEqual([])
+  })
+
+  test('pendingRow 指向已消失的 subject-owned 文档时清理暂停态并继续收敛', async () => {
+    const fx = baseFx({ users: [] })
+    const db = fakeDb(fx)
+    const prepared = await seedSubject(db)
+    fx.deletion_requests[0].subjectId = prepared.subjectId
+    fx.deletion_requests[0].status = 'pending_retry'
+    fx.deletion_requests[0].cursor = {
+      scanKey: 'users._id',
+      afterId: null,
+      pendingRowId: null,
+      pendingRowIsSubject: true,
+      reservedFileIdx: 3,
+      reservedIndexes: [0]
+    }
+
+    await runPhase(fx, { docBudget: 100, batchSize: 20 })
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.deletion_requests[0].cursor).toEqual(expect.objectContaining({
+      scanKey: null,
+      afterId: null
+    }))
+  })
+
+  test('standalone residual host walk 在预算边界持久化 typed jobAfterId,续跑累计完整残留', async () => {
+    const files = [
+      'cloud://env/orders/' + TARGET + '/residual-0.jpg',
+      'cloud://env/orders/' + TARGET + '/residual-1.jpg'
+    ]
+    const fx = baseFx({
+      users: [],
+      moderation_jobs: [
+        { _id: TARGET, targetId: 'host-residual-budget', fileID: files[0], status: 'pass' },
+        { _id: 'z-residual-job', targetId: 'host-residual-budget', fileID: files[1], status: 'pass' }
+      ]
+    })
+    const db = fakeDb(fx)
+    const first = await residualScan(db, TARGET, {
+      budgetState: { left: residualScanPlan().length + 1, spent: 0, byKind: {} },
+      processedTargets: { orders: ['host-residual-budget'], listings: [], masters: [] },
+      batchSize: 10
+    })
+    expect(first).toMatchObject({
+      continued: true,
+      count: 1,
+      cursor: {
+        phase: 'residual-processed',
+        jobAfterId: null,
+        jobAfterIsSubject: true
+      }
+    })
+    expect(first.residuals).toContainEqual(expect.objectContaining({
+      collection: 'moderation_jobs',
+      count: 1
+    }))
+    expect(exactStringHits(first.cursor, [TARGET])).toEqual([])
+
+    const resumed = await residualScan(db, TARGET, {
+      budgetState: { left: 200, spent: 0, byKind: {} },
+      cursor: first.cursor,
+      processedTargets: { orders: ['host-residual-budget'], listings: [], masters: [] },
+      batchSize: 10
+    })
+    expect(resumed.continued).toBe(false)
+    expect(resumed.residuals).toContainEqual(expect.objectContaining({
+      collection: 'moderation_jobs',
+      count: 2
+    }))
+  })
+
+  test('未过期 running 租约不抢占,过期租约按 token 重新认领并完成', async () => {
+    const future = baseFx({ users: [] })
+    const futureDb = fakeDb(future)
+    const futureSubject = await seedSubject(futureDb)
+    future.deletion_requests[0].subjectId = futureSubject.subjectId
+    future.deletion_requests[0].status = 'running'
+    future.deletion_requests[0].leaseToken = 'lease-live'
+    future.deletion_requests[0].leaseExpiresAt = new Date('2026-08-22T00:05:00Z')
+    const skipped = await runPhase(future)
+    expect(skipped.res.counters.deletionTicketsClaimed).toBe(0)
+    expect(future.deletion_requests[0]).toMatchObject({ status: 'running', leaseToken: 'lease-live' })
+
+    future.deletion_requests[0].leaseExpiresAt = new Date('2026-08-21T23:59:00Z')
+    const reclaimed = await runPhase(future, { docBudget: 200, batchSize: 50 })
+    expect(reclaimed.res.counters.deletionTicketsClaimed).toBe(1)
+    expect(future.deletion_requests[0].status).toBe('executed')
+  })
+
+  test('无 subjectId 的 legacy openid 工单仍迁移完成且不把原值留在可恢复状态', async () => {
+    const fx = baseFx({ users: [] })
+    fx.deletion_requests[0].openid = TARGET
+    fx.deletion_requests[0].subjectId = null
+
+    let rounds = 0
+    while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
+      rounds += 1
+      await runPhase(fx, { docBudget: 200, batchSize: 50 })
+    }
+
+    expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.deletion_requests[0].openid).toBe('')
+    assertPersistedTicketClean(fx.deletion_requests[0], TARGET)
+    expect(JSON.stringify(fx.audit_ledger)).not.toContain(TARGET)
+  })
+
+  test('无 cursor、subjectId、legacy openid 的随机工单 fail closed 为 SUBJECT_UNRESOLVED', async () => {
+    const fx = baseFx({
+      users: [],
+      deletion_requests: [{
+        _id: 'del_unresolved000000000000000000001',
+        status: 'open',
+        createdAt: new Date(),
+        progress: { batchSeq: 0 }
+      }]
+    })
+    await runPhase(fx, { docBudget: 20, batchSize: 10 })
+    expect(fx.deletion_requests[0]).toMatchObject({
+      status: 'pending_retry',
+      lastError: 'SUBJECT_UNRESOLVED',
+      cursor: { scanKey: null, afterId: null },
+      processedTargets: { orders: [], listings: [], masters: [] }
+    })
   })
 })
