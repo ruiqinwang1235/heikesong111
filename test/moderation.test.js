@@ -434,21 +434,31 @@ describe('死信复核与人工决定', () => {
   })
 })
 
+function wrapCollectionUpdate(col, name, onUpdate) {
+  const origWhere = col.where.bind(col)
+  col.where = (filter) => {
+    const query = origWhere(filter)
+    const origUpdate = query.update.bind(query)
+    query.update = async (payload) => {
+      await onUpdate(name, filter, payload)
+      return origUpdate(payload)
+    }
+    return query
+  }
+  return col
+}
+
 function wrapDbBeforeUpdate(db, onUpdate) {
   const orig = db.collection.bind(db)
-  db.collection = (name) => {
-    const col = orig(name)
-    const origWhere = col.where.bind(col)
-    col.where = (filter) => {
-      const query = origWhere(filter)
-      const origUpdate = query.update.bind(query)
-      query.update = async (payload) => {
-        onUpdate(name, filter, payload)
-        return origUpdate(payload)
-      }
-      return query
+  db.collection = (name) => wrapCollectionUpdate(orig(name), name, onUpdate)
+  if (typeof db.startTransaction === 'function') {
+    const origStart = db.startTransaction.bind(db)
+    db.startTransaction = async () => {
+      const tx = await origStart()
+      const origCol = tx.collection.bind(tx)
+      tx.collection = (name) => wrapCollectionUpdate(origCol(name), name, onUpdate)
+      return tx
     }
-    return col
   }
   return db
 }
@@ -702,17 +712,47 @@ describe('outbox 释放 fail-closed', () => {
         _id: eventId, eventId, targetId: 'o-race', targetVersion: 1, status: 'blocked_moderation'
       }]
     }
-    const db = wrapDbBeforeUpdate(fakeDb(fx), (name, filter, payload) => {
+    const db = wrapDbBeforeUpdate(fakeDb(fx), async (name, filter, payload) => {
       if (name === 'outbox_events' && payload && payload.data && payload.data.status === 'released') {
-        fx.orders[0].status = STATUS.CANCELLED
-        fx.outbox_events[0].status = 'voided'
-        fx.outbox_events[0].cancelReason = 'order withdrawn'
+        await db.collection('orders').where({ _id: 'o-race' }).update({
+          data: { status: STATUS.CANCELLED }
+        })
+        await db.collection('outbox_events').where({ _id: eventId }).update({
+          data: { status: 'voided', cancelReason: 'order withdrawn' }
+        })
       }
     })
     const recomputed = await moderation.recomputeTarget(db, 'order', 'o-race', 1, silentLog())
     expect(fx.outbox_events[0].status).toBe('voided')
+    expect(fx.outbox_events[0].status).not.toBe('released')
     expect(moderation.isPublicApproved(fx.orders[0], 'order')).toBe(false)
     expect(recomputed.error).toBe('outbox_release_failed')
+  })
+
+  test('事务提交前只取消订单且 outbox 仍 blocked 时不得释放', async () => {
+    const eventId = outboxIdFor('o-toc')
+    const order = {
+      _id: 'o-toc', status: STATUS.PUBLISHED,
+      moderationState: 'approved', moderationVersion: 1, moderationApprovedVersion: 1
+    }
+    const fx = {
+      orders: [order],
+      outbox_events: [{
+        _id: eventId, eventId, targetId: 'o-toc', targetVersion: 1, status: 'blocked_moderation'
+      }]
+    }
+    const db = wrapDbBeforeUpdate(fakeDb(fx), async (name, filter, payload) => {
+      if (name === 'outbox_events' && payload && payload.data && payload.data.status === 'released') {
+        await db.collection('orders').where({ _id: 'o-toc' }).update({
+          data: { status: STATUS.CANCELLED }
+        })
+      }
+    })
+    const released = await moderation.releaseOrderOutbox(db, order)
+    expect(released.released).toBe(false)
+    expect(fx.outbox_events[0].status).toBe('blocked_moderation')
+    expect(fx.outbox_events[0].status).not.toBe('released')
+    expect(fx.orders[0].status).toBe(STATUS.CANCELLED)
   })
 })
 

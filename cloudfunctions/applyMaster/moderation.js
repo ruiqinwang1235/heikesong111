@@ -475,6 +475,26 @@ function isOrderNotifiable(order) {
   return !!(order && order.status === 'published')
 }
 
+async function rollbackQuietly(tx) {
+  if (!tx || typeof tx.rollback !== 'function') return
+  try { await tx.rollback() } catch (e) {}
+}
+
+async function startOutboxTransaction(db) {
+  if (!db || typeof db.startTransaction !== 'function') return null
+  const tx = await db.startTransaction()
+  if (!tx || typeof tx.collection !== 'function' || typeof tx.commit !== 'function' || typeof tx.rollback !== 'function') {
+    await rollbackQuietly(tx)
+    return null
+  }
+  return tx
+}
+
+function txDate(tx, db) {
+  if (tx && typeof tx.serverDate === 'function') return tx.serverDate()
+  return db.serverDate()
+}
+
 async function releaseOrderOutbox(db, order) {
   if (!order || !isPublicApproved(order, TARGET_TYPE.ORDER)) {
     return { released: false, reason: 'target_not_approved' }
@@ -482,47 +502,88 @@ async function releaseOrderOutbox(db, order) {
   if (!isOrderNotifiable(order)) {
     return { released: false, reason: 'order_not_releasable' }
   }
-  let current
+  let tx
   try {
-    current = await getTarget(db, TARGET_TYPE.ORDER, order._id)
+    tx = await startOutboxTransaction(db)
   } catch (e) {
-    return { released: false, reason: 'order_reread_failed' }
+    return { released: false, reason: 'transaction_unavailable' }
   }
-  if (!current || !isPublicApproved(current, TARGET_TYPE.ORDER)) {
-    return { released: false, reason: 'target_not_approved' }
-  }
-  if (!isOrderNotifiable(current)) {
-    return { released: false, reason: 'order_not_releasable' }
-  }
-  const targetVersion = getTargetVersion(current, TARGET_TYPE.ORDER)
-  if (!targetVersion || targetVersion !== getTargetVersion(order, TARGET_TYPE.ORDER)) {
-    return { released: false, reason: 'target_version_changed' }
-  }
-  const eventId = makeOutboxEventId({
-    eventType: 'order.new_notification',
-    targetId: current._id,
-    targetVersion
-  })
-  const release = await db.collection('outbox_events').where({
-    _id: eventId,
-    targetId: current._id,
-    targetVersion,
-    status: 'blocked_moderation'
-  }).update({
-    data: {
-      status: 'released',
-      releasedAt: db.serverDate(),
-      cancelReason: '',
-      updatedAt: db.serverDate()
+  if (!tx) return { released: false, reason: 'transaction_unavailable' }
+  try {
+    const current = await getTarget(tx, TARGET_TYPE.ORDER, order._id)
+    if (!current || !isPublicApproved(current, TARGET_TYPE.ORDER)) {
+      await rollbackQuietly(tx)
+      return { released: false, reason: 'target_not_approved' }
     }
-  })
-  if (release.stats && release.stats.updated === 1) return { released: true, eventId, duplicate: false }
-  const event = await getById(db, 'outbox_events', eventId)
-  if (event && event.status === 'released' && event.targetVersion === targetVersion) {
-    return { released: true, eventId, duplicate: true }
+    if (!isOrderNotifiable(current)) {
+      await rollbackQuietly(tx)
+      return { released: false, reason: 'order_not_releasable' }
+    }
+    const targetVersion = getTargetVersion(current, TARGET_TYPE.ORDER)
+    if (!targetVersion || targetVersion !== getTargetVersion(order, TARGET_TYPE.ORDER)) {
+      await rollbackQuietly(tx)
+      return { released: false, reason: 'target_version_changed' }
+    }
+    const eventId = makeOutboxEventId({
+      eventType: 'order.new_notification',
+      targetId: current._id,
+      targetVersion
+    })
+    // 同一事务必须先读 order 与 outbox，再条件更新。只 tx 改 outbox、
+    // 用普通 db 读 order 不能构成可证明原子边界。
+    const event = await getById(tx, 'outbox_events', eventId)
+    if (!event) {
+      await rollbackQuietly(tx)
+      return { released: false, eventId, reason: 'release_not_persisted' }
+    }
+    if (event.status === 'released' && event.targetVersion === targetVersion) {
+      await rollbackQuietly(tx)
+      return { released: true, eventId, duplicate: true }
+    }
+    if (event.status === 'voided') {
+      await rollbackQuietly(tx)
+      return { released: false, eventId, reason: 'voided' }
+    }
+    if (event.status !== 'blocked_moderation' || event.targetVersion !== targetVersion || event.targetId !== current._id) {
+      await rollbackQuietly(tx)
+      return { released: false, eventId, reason: event.status }
+    }
+    const fence = await tx.collection('orders').where({
+      _id: current._id,
+      status: 'published',
+      moderationState: MODERATION_STATE.APPROVED,
+      moderationVersion: targetVersion,
+      moderationApprovedVersion: targetVersion
+    }).update({
+      data: { moderationOutboxReleaseAt: txDate(tx, db) }
+    })
+    if (!fence.stats || fence.stats.updated !== 1) {
+      await rollbackQuietly(tx)
+      return { released: false, eventId, reason: 'order_not_releasable' }
+    }
+    const release = await tx.collection('outbox_events').where({
+      _id: eventId,
+      targetId: current._id,
+      targetVersion,
+      status: 'blocked_moderation'
+    }).update({
+      data: {
+        status: 'released',
+        releasedAt: txDate(tx, db),
+        cancelReason: '',
+        updatedAt: txDate(tx, db)
+      }
+    })
+    if (!release.stats || release.stats.updated !== 1) {
+      await rollbackQuietly(tx)
+      return { released: false, eventId, reason: 'release_not_persisted' }
+    }
+    await tx.commit()
+    return { released: true, eventId, duplicate: false }
+  } catch (e) {
+    await rollbackQuietly(tx)
+    return { released: false, reason: 'release_conflict' }
   }
-  if (event && event.status === 'voided') return { released: false, eventId, reason: 'voided' }
-  return { released: false, eventId, reason: event ? event.status : 'release_not_persisted' }
 }
 
 async function cancelOrderOutbox(db, order, reason) {
