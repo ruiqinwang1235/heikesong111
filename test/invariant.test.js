@@ -28,11 +28,30 @@ function wrapQuerySpy(db) {
 async function runShared(fx, opts = {}) {
   const invariant = loadInvariant()
   const db = fakeDb(fx)
+  if (typeof opts.decorateDb === 'function') opts.decorateDb(db)
   const seen = wrapQuerySpy(db)
   const result = await invariant.runWorker(Object.assign({
     db, log: SILENT, owner: opts.owner || 'invariantWorker', batchSize: opts.batchSize || 20
   }, opts.run || {}))
   return { result, seen, invariant, db }
+}
+
+function missFreshClaims(fx, limit = Infinity) {
+  let misses = 0
+  const handler = (collection, filter) => {
+    const isLeaseClaim = collection === 'invariant_checks' && filter && filter._id &&
+      filter.status === 'queued' && !Object.prototype.hasOwnProperty.call(filter, 'leaseOwner')
+    if (isLeaseClaim && misses < limit) {
+      const row = (fx.invariant_checks || []).find(check => check._id === filter._id)
+      if (row && row.status === 'queued') {
+        misses++
+        return true
+      }
+    }
+    return false
+  }
+  handler.misses = () => misses
+  return handler
 }
 
 async function complain(fx, event, openid = 'u1') {
@@ -68,6 +87,7 @@ beforeAll(() => { jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImm
 afterAll(() => { jest.useRealTimers() })
 afterEach(() => {
   delete global.__failUpdate
+  delete global.__forceUpdateMiss
   delete global.__failNextAdd
   delete global.__failCommit
   delete global.__failCommitAfterApply
@@ -101,13 +121,14 @@ describe('@cloudbase/database Transaction 契约', () => {
 
     const rootServerDate = db.serverDate
     db.serverDate = jest.fn(() => rootServerDate())
+    const claimMiss = missFreshClaims(fx)
+    global.__forceUpdateMiss = claimMiss
     const result = await invariant.runWorker({
       db,
       log: SILENT,
       owner: 'sdk-contract-probe',
       batchSize: 2,
-      seedPages: 1,
-      timeoutAfterSeedPages: 1
+      seedPages: 1
     })
 
     const check = (fx.invariant_checks || []).find(row => row.targetId === 'o1')
@@ -116,6 +137,7 @@ describe('@cloudbase/database Transaction 契约', () => {
     })
     const events = (fx.invariant_events || []).filter(row => row._id === eventId)
     expect(result.triagedUnclaimed).toBe(1)
+    expect(claimMiss.misses()).toBe(1)
     expect(result.failed).toBe(0)
     expect(fx.orders[0].disputeHold).toBe(true)
     expect(check).toMatchObject({ status: 'manual_triage', leaseOwner: '' })
@@ -736,32 +758,159 @@ describe('稳定 _id 游标与 backlog', () => {
     })
   })
 
-  test('转人工前先 ensureHold:超时未 claim 的 open 也必须 hold=true', async () => {
-    const complaints = []
-    const orders = []
-    for (let i = 0; i < 12; i++) {
-      const id = 'c' + String(i).padStart(3, '0')
-      complaints.push({ _id: id, orderId: 'o' + id, status: 'open', createdAt: new Date(NOW - 1000) })
-      orders.push({ _id: 'o' + id, status: 'accepted', disputeHold: false })
+  test('seed 后已超时不启动 fallback DB/hold/transaction,下一轮优先恢复且不重复事件', async () => {
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
     }
-    const fx = { orders, complaints }
-    const { result } = await runShared(fx, {
+    let transactions = 0
+    let holdWrites = 0
+    global.__failUpdate = (collection, filter) => {
+      if (collection === 'orders' && filter && filter.disputeHold && filter.disputeHold.__cmd === 'neq') {
+        holdWrites++
+      }
+      return false
+    }
+    const first = await runShared(fx, {
       batchSize: 2,
+      decorateDb(db) {
+        const startTransaction = db.startTransaction.bind(db)
+        db.startTransaction = async () => {
+          transactions++
+          return startTransaction()
+        }
+      },
       run: { seedPages: 1, timeoutAfterSeedPages: 1 }
     })
-    expect(result.timedOut).toBe(true)
-    expect(result.claimed).toBe(0)
-    expect(result.triagedUnclaimed).toBeGreaterThan(0)
-    expect(result.claimed + result.triagedUnclaimed).toBeLessThanOrEqual(result.discoveryBudget.workBudget)
-    const manuals = (fx.invariant_checks || []).filter(c => c.targetType === 'order' && c.status === 'manual_triage')
-    expect(manuals.length).toBe(result.triagedUnclaimed)
-    manuals.forEach(c => {
-      expect(orders.find(o => o._id === c.targetId).disputeHold).toBe(true)
-    })
-    const triageEvents = (fx.invariant_events || []).filter(e => e.kind === 'triage' && e.action === 'budget_unclaimed_set_hold')
-    expect(triageEvents.length).toBe(result.triagedUnclaimed)
-    const eventIds = triageEvents.map(e => e._id)
+    expect(first.result).toMatchObject({ timedOut: true, claimed: 0, triagedUnclaimed: 0 })
+    expect(transactions).toBe(0)
+    expect(holdWrites).toBe(0)
+    expect(fx.orders[0].disputeHold).toBe(false)
+    expect(fx.invariant_checks.find(c => c.targetId === 'o1')).toMatchObject({ status: 'queued' })
+    expect((fx.invariant_events || []).filter(e => e.kind === 'triage')).toHaveLength(0)
+
+    delete global.__failUpdate
+    const second = await runShared(fx, { batchSize: 2, run: { seedPages: 1 } })
+    expect(second.result).toMatchObject({ claimed: 1, repairedSet: 1, triagedUnclaimed: 0 })
+    expect(fx.orders[0].disputeHold).toBe(true)
+    const eventIds = (fx.invariant_events || []).map(event => event._id)
     expect(new Set(eventIds).size).toBe(eventIds.length)
+    expect((fx.invariant_events || []).filter(e => e.kind === 'seed')).toHaveLength(1)
+    expect((fx.invariant_events || []).filter(e => e.kind === 'repair')).toHaveLength(1)
+
+    let repeatedHoldWrites = 0
+    global.__failUpdate = (collection, filter) => {
+      if (collection === 'orders' && filter && filter.disputeHold && filter.disputeHold.__cmd === 'neq') {
+        repeatedHoldWrites++
+      }
+      return false
+    }
+    const third = await runShared(fx, {
+      batchSize: 2,
+      run: { seedPages: 1 }
+    })
+    expect(third.result.claimed).toBe(0)
+    expect(repeatedHoldWrites).toBe(0)
+    expect((fx.invariant_events || []).map(event => event._id)).toEqual(eventIds)
+  })
+
+  test('fallback 与 normal claim 共用 workBudget', async () => {
+    const orders = []
+    const complaints = []
+    for (let i = 0; i < 5; i++) {
+      const id = 'o' + i
+      orders.push({ _id: id, status: 'accepted', disputeHold: false })
+      complaints.push({ _id: 'c' + i, orderId: id, status: 'open', createdAt: new Date(NOW - 1000) })
+    }
+    const fx = { orders, complaints }
+    const claimMiss = missFreshClaims(fx, 2)
+    global.__forceUpdateMiss = claimMiss
+    const { result } = await runShared(fx, { batchSize: 5, run: { seedPages: 1 } })
+    expect(claimMiss.misses()).toBe(2)
+    expect(result.claimed).toBe(3)
+    expect(result.triagedUnclaimed).toBe(2)
+    expect(result.claimed + result.triagedUnclaimed).toBe(result.discoveryBudget.workBudget)
+    expect(orders.every(order => order.disputeHold === true)).toBe(true)
+  })
+
+  test('fallback 第 k 项在事务前跨线只保留已完成前缀,下一轮幂等恢复', async () => {
+    const orders = []
+    const complaints = []
+    for (let i = 0; i < 4; i++) {
+      const id = 'deadline-' + i
+      orders.push({ _id: id, status: 'accepted', disputeHold: false })
+      complaints.push({ _id: 'c-' + i, orderId: id, status: 'open', createdAt: new Date(NOW - 1000) })
+    }
+    const fx = { orders, complaints }
+    global.__forceUpdateMiss = missFreshClaims(fx)
+    let ensured = 0
+    let transactions = 0
+    const first = await runShared(fx, {
+      batchSize: 4,
+      decorateDb(db) {
+        const startTransaction = db.startTransaction.bind(db)
+        db.startTransaction = async () => {
+          transactions++
+          return startTransaction()
+        }
+      },
+      run: {
+        seedPages: 1,
+        deadlineAt: NOW + 1000,
+        onAfterEnsureHold: async () => {
+          ensured++
+          if (ensured === 2) jest.setSystemTime(NOW + 1000)
+        }
+      }
+    })
+    expect(first.result).toMatchObject({ timedOut: true, claimed: 0, triagedUnclaimed: 1 })
+    expect(transactions).toBe(1)
+    expect(orders.filter(order => order.disputeHold === true)).toHaveLength(2)
+    expect((fx.invariant_checks || []).filter(check => check.status === 'manual_triage')).toHaveLength(1)
+    expect((fx.invariant_checks || []).filter(check => check.status === 'queued')).toHaveLength(3)
+    const triageEvents = (fx.invariant_events || []).filter(event =>
+      event.kind === 'triage' && event.action === 'budget_unclaimed_set_hold')
+    expect(triageEvents).toHaveLength(1)
+
+    delete global.__forceUpdateMiss
+    const second = await runShared(fx, { batchSize: 4, run: { seedPages: 1 } })
+    expect(second.result.claimed).toBe(3)
+    expect(orders.every(order => order.disputeHold === true)).toBe(true)
+    expect((fx.invariant_events || []).filter(event =>
+      event.kind === 'triage' && event.action === 'budget_unclaimed_set_hold')).toHaveLength(1)
+    const eventIds = (fx.invariant_events || []).map(event => event._id)
+    expect(new Set(eventIds).size).toBe(eventIds.length)
+  })
+
+  test('截止前已启动的 fallback 单事务可完成,下一项不再发射', async () => {
+    const orders = []
+    const complaints = []
+    for (let i = 0; i < 3; i++) {
+      const id = 'inflight-' + i
+      orders.push({ _id: id, status: 'accepted', disputeHold: false })
+      complaints.push({ _id: 'c-' + i, orderId: id, status: 'open', createdAt: new Date(NOW - 1000) })
+    }
+    const fx = { orders, complaints }
+    global.__forceUpdateMiss = missFreshClaims(fx)
+    let transactions = 0
+    const { result } = await runShared(fx, {
+      batchSize: 3,
+      decorateDb(db) {
+        const startTransaction = db.startTransaction.bind(db)
+        db.startTransaction = async () => {
+          const tx = await startTransaction()
+          transactions++
+          if (transactions === 2) jest.setSystemTime(NOW + 1000)
+          return tx
+        }
+      },
+      run: { seedPages: 1, deadlineAt: NOW + 1000 }
+    })
+    expect(result).toMatchObject({ timedOut: true, claimed: 0, triagedUnclaimed: 2 })
+    expect(transactions).toBe(2)
+    expect((fx.invariant_checks || []).filter(check => check.status === 'manual_triage')).toHaveLength(2)
+    expect((fx.invariant_checks || []).filter(check => check.status === 'queued')).toHaveLength(1)
+    expect(orders.filter(order => order.disputeHold === true)).toHaveLength(2)
   })
 
   test('ensureHold 后投诉已关则不转人工', async () => {
@@ -769,11 +918,11 @@ describe('稳定 _id 游标与 backlog', () => {
       orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
       complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
     }
+    global.__forceUpdateMiss = missFreshClaims(fx)
     const { result } = await runShared(fx, {
       batchSize: 2,
       run: {
         seedPages: 1,
-        timeoutAfterSeedPages: 1,
         onAfterEnsureHold: async (orderId) => {
           const row = fx.complaints.find(c => c.orderId === orderId)
           if (row) row.status = 'closed'
@@ -794,11 +943,11 @@ describe('稳定 _id 游标与 backlog', () => {
       orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
       complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
     }
+    global.__forceUpdateMiss = missFreshClaims(fx)
     const { result } = await runShared(fx, {
       batchSize: 2,
       run: {
         seedPages: 1,
-        timeoutAfterSeedPages: 1,
         onAfterEnsureHold: async (_orderId, checkId) => {
           const row = (fx.invariant_checks || []).find(c => c._id === checkId)
           if (row) {
@@ -821,11 +970,11 @@ describe('稳定 _id 游标与 backlog', () => {
       orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
       complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
     }
+    global.__forceUpdateMiss = missFreshClaims(fx)
     const { result } = await runShared(fx, {
       batchSize: 2,
       run: {
         seedPages: 1,
-        timeoutAfterSeedPages: 1,
         onAfterEnsureHold: async (_orderId, checkId) => {
           const row = (fx.invariant_checks || []).find(c => c._id === checkId)
           if (row) {
@@ -850,10 +999,11 @@ describe('稳定 _id 游标与 backlog', () => {
       orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
       complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
     }
+    global.__forceUpdateMiss = missFreshClaims(fx)
     global.__failUpdate = (col, filter) => col === 'orders' && filter._id === 'o1'
     const first = await runShared(fx, {
       batchSize: 2,
-      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+      run: { seedPages: 1 }
     })
     expect(first.result.claimed).toBe(0)
     expect(first.result.triagedUnclaimed || 0).toBe(0)
@@ -866,9 +1016,10 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(check.lastOutcome || '').not.toBe('manual_triage')
     expect((fx.invariant_events || []).filter(e => e.kind === 'triage' && e.action === 'budget_unclaimed_set_hold')).toHaveLength(0)
     delete global.__failUpdate
+    global.__forceUpdateMiss = missFreshClaims(fx)
     const second = await runShared(fx, {
       batchSize: 2,
-      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+      run: { seedPages: 1 }
     })
     expect(fx.orders[0].disputeHold).toBe(true)
     expect(second.result.triagedUnclaimed).toBe(1)
@@ -887,9 +1038,10 @@ describe('稳定 _id 游标与 backlog', () => {
     global.__failNextAdd = (col, data) => (
       col === 'invariant_events' && data.kind === 'triage' && data.action === 'budget_unclaimed_set_hold'
     )
+    global.__forceUpdateMiss = missFreshClaims(fx)
     const first = await runShared(fx, {
       batchSize: 2,
-      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+      run: { seedPages: 1 }
     })
     expect(first.result.claimed).toBe(0)
     expect(first.result.triagedUnclaimed || 0).toBe(0)
@@ -906,7 +1058,7 @@ describe('稳定 _id 游标与 backlog', () => {
     delete global.__failNextAdd
     const second = await runShared(fx, {
       batchSize: 2,
-      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+      run: { seedPages: 1 }
     })
     expect(second.result.triagedUnclaimed).toBe(1)
     const after = (fx.invariant_checks || []).find(c => c._id === check._id)
@@ -914,7 +1066,7 @@ describe('稳定 _id 游标与 backlog', () => {
     expect((fx.invariant_events || []).filter(e => e._id === eventId)).toHaveLength(1)
     const third = await runShared(fx, {
       batchSize: 2,
-      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+      run: { seedPages: 1 }
     })
     expect(third.result.triagedUnclaimed || 0).toBe(0)
     expect((fx.invariant_events || []).filter(e => e._id === eventId)).toHaveLength(1)
@@ -926,11 +1078,11 @@ describe('稳定 _id 游标与 backlog', () => {
       orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
       complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
     }
+    global.__forceUpdateMiss = missFreshClaims(fx)
     const first = await runShared(fx, {
       batchSize: 2,
       run: {
         seedPages: 1,
-        timeoutAfterSeedPages: 1,
         onAfterEnsureHold: async () => {
           global.__failCommit = true
           global.__failUpdate = (col) => col === 'invariant_checks'
@@ -951,9 +1103,10 @@ describe('稳定 _id 游标与 backlog', () => {
     expect((fx.invariant_events || []).filter(e => e._id === eventId)).toHaveLength(0)
     delete global.__failCommit
     delete global.__failUpdate
+    global.__forceUpdateMiss = missFreshClaims(fx)
     const second = await runShared(fx, {
       batchSize: 2,
-      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+      run: { seedPages: 1 }
     })
     expect(second.result.triagedUnclaimed).toBe(1)
     const after = (fx.invariant_checks || []).find(c => c._id === check._id)
@@ -968,9 +1121,10 @@ describe('稳定 _id 游标与 backlog', () => {
       complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
     }
     global.__failCommit = () => true
+    global.__forceUpdateMiss = missFreshClaims(fx)
     const first = await runShared(fx, {
       batchSize: 2,
-      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+      run: { seedPages: 1 }
     })
     expect(first.result.claimed).toBe(0)
     expect(first.result.triagedUnclaimed || 0).toBe(0)
@@ -986,7 +1140,7 @@ describe('稳定 _id 游标与 backlog', () => {
     delete global.__failCommit
     const second = await runShared(fx, {
       batchSize: 2,
-      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+      run: { seedPages: 1 }
     })
     expect(second.result.triagedUnclaimed).toBe(1)
     const after = (fx.invariant_checks || []).find(c => c._id === check._id)
@@ -1001,6 +1155,7 @@ describe('稳定 _id 游标与 backlog', () => {
       complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
     }
     const db = fakeDb(fx)
+    global.__forceUpdateMiss = missFreshClaims(fx)
     global.__beforeTransactionCommit = async () => {
       const check = (fx.invariant_checks || []).find(row => row.targetId === 'o1')
       await db.collection('invariant_checks').where({
@@ -1011,7 +1166,7 @@ describe('稳定 _id 游标与 backlog', () => {
     }
     const first = await invariant.runWorker({
       db, log: SILENT, owner: 'conflict-loser', batchSize: 2,
-      seedPages: 1, timeoutAfterSeedPages: 1
+      seedPages: 1
     })
     const check = (fx.invariant_checks || []).find(row => row.targetId === 'o1')
     const eventId = invariant.makeEventId({
@@ -1031,7 +1186,7 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(released.stats.updated).toBe(1)
     const second = await invariant.runWorker({
       db, log: SILENT, owner: 'retry-worker', batchSize: 2,
-      seedPages: 1, timeoutAfterSeedPages: 1
+      seedPages: 1
     })
     const after = (fx.invariant_checks || []).find(row => row._id === check._id)
     expect(second.triagedUnclaimed).toBe(1)
@@ -1046,9 +1201,10 @@ describe('稳定 _id 游标与 backlog', () => {
       complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
     }
     global.__failCommitAfterApply = true
+    global.__forceUpdateMiss = missFreshClaims(fx)
     const first = await runShared(fx, {
       batchSize: 2,
-      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+      run: { seedPages: 1 }
     })
     const check = (fx.invariant_checks || []).find(c => c.targetId === 'o1' && c.targetType === 'order')
     expect(first.result.triagedUnclaimed).toBe(1)
@@ -1059,7 +1215,7 @@ describe('稳定 _id 游标与 backlog', () => {
     expect((fx.invariant_events || []).filter(e => e._id === eventId)).toHaveLength(1)
     const second = await runShared(fx, {
       batchSize: 2,
-      run: { seedPages: 1, timeoutAfterSeedPages: 1 }
+      run: { seedPages: 1 }
     })
     expect(second.result.triagedUnclaimed || 0).toBe(0)
     expect(check.status).toBe('manual_triage')

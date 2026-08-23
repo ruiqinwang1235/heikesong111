@@ -152,6 +152,10 @@ function fakeDb(fixtures, state) {
           if (global.__failUpdate && global.__failUpdate(name, filter)) {
             throw new Error('db update failed (injected)')
           }
+          // 条件竞争注入:模拟快照读取后 where 条件已不匹配,不改数据且 updated=0。
+          if (global.__forceUpdateMiss && global.__forceUpdateMiss(name, filter, data)) {
+            return { stats: { updated: 0 } }
+          }
           const hit = rows.filter(r => matches(r, filter))
           hit.forEach(r => applyUpdate(r, data))
           if (hit.length) dbState.revision++

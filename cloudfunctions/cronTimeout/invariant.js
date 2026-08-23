@@ -1025,7 +1025,7 @@ async function claimManualWithTriageEvent(db, check, evidence, result, log) {
 }
 
 function leftoverAccount(result, workBudget) {
-  return Math.max(0, workBudget - (Number(result.claimed) || 0) - (Number(result.triagedUnclaimed) || 0))
+  return remainingBudget(result, workBudget)
 }
 
 async function triageUnclaimedSeeded(db, result, nowMs, workBudget, opts) {
@@ -1042,19 +1042,24 @@ async function triageUnclaimedSeeded(db, result, nowMs, workBudget, opts) {
   for (const checkId of ids) {
     if (leftoverAccount(result, workBudget) <= 0) break
     const check = await getOptionalDoc(db.collection('invariant_checks'), checkId)
+    if (!runGuard(result)) break
     if (!check || check.status !== CHECK_STATUS.QUEUED) continue
     if (check.lastOutcome || check.lastCheckedAt || (Number(check.attempts) || 0) > 0) continue
     const openCount = (await db.collection('complaints')
       .where({ orderId: check.targetId, status: 'open' }).count()).total
+    if (!runGuard(result)) break
     if (openCount <= 0) continue
     const order = await getOptionalDoc(db.collection('orders'), check.targetId)
+    if (!runGuard(result)) break
     if (order && order.disputeHold === true) {
       const leftoverEventId = makeEventId(leftoverTriageEvent(checkId, check.targetId))
       const leftoverEvent = await getOptionalDoc(db.collection('invariant_events'), leftoverEventId)
+      if (!runGuard(result)) break
       if (leftoverEvent) continue
     }
     let holdOk = !!(order && order.disputeHold === true)
     if (!holdOk) {
+      if (!runGuard(result)) break
       try {
         holdOk = await ensureHoldOnRoot(db, check.targetId)
       } catch (e) {
@@ -1065,8 +1070,10 @@ async function triageUnclaimedSeeded(db, result, nowMs, workBudget, opts) {
         }, e)
         continue
       }
+      if (!runGuard(result)) break
       if (!holdOk) {
         const after = await getOptionalDoc(db.collection('orders'), check.targetId)
+        if (!runGuard(result)) break
         holdOk = !!(after && after.disputeHold === true)
       }
       if (!holdOk) {
@@ -1075,8 +1082,10 @@ async function triageUnclaimedSeeded(db, result, nowMs, workBudget, opts) {
       }
     }
     if (onAfterEnsureHold) await onAfterEnsureHold(check.targetId, checkId)
+    if (!runGuard(result)) break
     const stillOpen = (await db.collection('complaints')
       .where({ orderId: check.targetId, status: 'open' }).count()).total
+    if (!runGuard(result)) break
     if (stillOpen <= 0) continue
     const evidence = {
       rule: 'budget_unclaimed_set_hold',
@@ -1084,6 +1093,7 @@ async function triageUnclaimedSeeded(db, result, nowMs, workBudget, opts) {
       openBacklog: result.openBacklog,
       heldBacklog: result.heldBacklog
     }
+    if (!runGuard(result)) break
     const claimed = await claimManualWithTriageEvent(db, check, evidence, result, log)
     if (!claimed.won) {
       if (claimed.failed) result.failed++
@@ -1201,7 +1211,9 @@ async function runWorker(opts) {
       await claimFreshChecks(db, result.freshCheckIds, owner, nowMs, log, result, workBudget)
       await claimAndProcessDue(db, owner, nowMs, workBudget, log, result)
     }
-    await triageUnclaimedSeeded(db, result, nowMs, workBudget, opts)
+    if (runGuard(result)) {
+      await triageUnclaimedSeeded(db, result, nowMs, workBudget, opts)
+    }
     result.cursorFrozen = false
     result.openCursor = openCursor
     result.heldCursor = heldCursor
