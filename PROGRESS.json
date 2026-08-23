@@ -5,14 +5,14 @@
   "role": "implementer",
   "model": "xai-oauth/grok-4.6",
   "state": "in_progress",
-  "updatedAt": "2026-08-22T18:59:49.000Z",
+  "updatedAt": "2026-08-23T11:00:48.428Z",
   "branch": "codex/t006-deletion-privacy",
-  "head": "964affa",
+  "head": "2bdc91d",
   "current": {
     "id": "C5",
-    "summary": "no fileID on ticket cursor; pageBy/via/residual charge 1"
+    "summary": "typed *IsSubject cursor; no raw OPENID/fileID on recoverable state"
   },
-  "next": "fresh independent audit; do not claim passed (PII detector/cloud storage/ACL unverified)",
+  "next": "fresh independent audit; do not claim passed (PII detector/key escrow/cloud storage/real cloud unverified)",
   "blockers": [],
   "acceptance": [
     {
@@ -36,7 +36,7 @@
       "kind": "deliverable",
       "text": "T0-06B 全集合删除：随机工单 ID、稳定游标、小批量、租约、残留核验",
       "status": "done",
-      "evidence": "HOST_LINKED_REQUIRED_INDEXES in deletionMatrix.js, scripts/preflight.js, docs/DEPLOYMENT_PREFLIGHT.md, README.md; sweepHostLinkedModerationJobs charges docBudget",
+      "evidence": "HOST_LINKED_REQUIRED_INDEXES in deletionMatrix.js; writeCursorId/readCursorId in deletionWorker.js; processedTargets never stores row.openid",
       "note": "WeChat where+orderBy(_id) needs composite indexes; masters._id uses builtin primary key"
     },
     {
@@ -53,7 +53,7 @@
       "text": "非法定保留删除位置/自由文本；保留文本有 PII 扫描、复核、到期",
       "status": "done",
       "evidence": "cloudfunctions/_shared/deletionMatrix.js LEGAL_HOLD_FREE_TEXT",
-      "note": "piiScan remains placeholder_not_a_detector"
+      "note": "piiScan remains placeholder_not_a_detector; not claimed complete"
     },
     {
       "id": "D6",
@@ -61,7 +61,7 @@
       "text": "deletion_requests/member_logs/管理员字段迁到伪名主体；密钥轮换与保留期",
       "status": "done",
       "evidence": "cloudfunctions/_shared/keyEscrow.js; requestDeletion/index.js",
-      "note": "hosting remains application-placeholder; rotation unverified"
+      "note": "hosting remains application-placeholder; rotation unverified; not claimed complete"
     },
     {
       "id": "D7",
@@ -76,8 +76,8 @@
       "kind": "deliverable",
       "text": "结构化日志禁止原始 OPENID/手机号/地址/fileID；平台日志例外入清单",
       "status": "done",
-      "evidence": "docs/DELETION_MATRIX.md wx_cloud_logs; auditLedger FORBIDDEN_KEY_RE",
-      "note": "platform logs remain unrecovered"
+      "evidence": "docs/DELETION_MATRIX.md wx_cloud_logs; auditLedger FORBIDDEN_KEY_RE; persistable cursor uses *IsSubject flags; updateTicket sanitizes cursor/processedTargets with transient raw target",
+      "note": "platform logs remain unrecovered; cloud storage/ACL unverified"
     },
     {
       "id": "C1",
@@ -116,8 +116,8 @@
       "kind": "check",
       "text": "重复点击、双 worker、批次中断、文件部分失败最终收敛",
       "status": "done",
-      "evidence": "test/deletionWorker.test.js 12x1 executed without cursor fileID; host/residual page charge 1",
-      "note": "offline only. not passed: PII detector/cloud storage/ACL unverified"
+      "evidence": "test/deletionWorker.test.js 可恢复游标不含原始 OPENID/fileID: master._id===OPENID reserved pause, distinct master processedTargets, host self/via pause, residual-self pause, literal $subject host id collision",
+      "note": "offline only. not passed: PII detector/key escrow/cloud storage/ACL/real cloud unverified"
     }
   ],
   "unverified": [
@@ -164,22 +164,19 @@
   ],
   "tests": {
     "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache ; node scripts/preflight.js --check",
-    "passed": 782,
+    "passed": 789,
     "failed": 0,
-    "ranAt": "2026-08-22T18:59:49.000Z",
+    "ranAt": "2026-08-23T11:00:48.428Z",
     "suites": 45,
     "eslint": 0,
     "syncShared": "ok",
     "preflight": "26 pass / 2 expected placeholder fails (config.appid, config.values)",
-    "parentOriginal": "eslint=0 sync=ok jest 45/759 with 1 residualScan assertion fail"
+    "t006Jest": "test/deletionWorker.test.js 42 passed; test/auditLedger.test.js 9 passed"
   },
   "filesChanged": [
-    "cloudfunctions/_shared/deletionMatrix.js",
     "cloudfunctions/_shared/deletionWorker.js",
-    "scripts/preflight.js",
-    "docs/DEPLOYMENT_PREFLIGHT.md",
+    "cloudfunctions/cronTimeout/deletionWorker.js",
     "docs/DELETION_MATRIX.md",
-    "README.md",
     "test/deletionWorker.test.js",
     "STATUS.md",
     "PROGRESS.json"

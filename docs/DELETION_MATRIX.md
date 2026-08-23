@@ -35,7 +35,7 @@
 
 权威数据在 [`cloudfunctions/_shared/deletionMatrix.js`](../cloudfunctions/_shared/deletionMatrix.js)（`MATRIX_VERSION = 3`）。`residualScan` 扫描 `scanIdentityFields`，并按 `HOST_LINKED_SCAN_PLAN` 核验主体宿主记录上的 `moderation_jobs.fileID` 与非 cleanupPending 的 `media_checks.fileID`(含 targetId===OPENID，cleanupPending 也要改伪名)。`fileID` 路径子串不是 PII 检测器。宿主扫描是「属主字段分页 → targetId 等值分页」，禁止全表扫 `moderation_jobs`。
 
-`docBudget` 单轮读预算（见 `DOC_BUDGET_CONTRACT`）包含：`resolveTarget`/`readEscrowRecord`、阻断门、身份/via/host/residual 的每次 `pageBy` 或点查计 1、每个 reserved fileID、`users.count`。工单游标只存 `pendingRowId`/`reservedFileIdx`/`reservedIndexes`，禁止写入 fileID。不含租约、账本、mutation。
+`docBudget` 单轮读预算（见 `DOC_BUDGET_CONTRACT`）包含：`resolveTarget`/`readEscrowRecord`、阻断门、身份/via/host/residual 的每次 `pageBy` 或点查计 1、每个 reserved fileID、`users.count`。工单游标只存 `pendingRowId`/`reservedFileIdx`/`reservedIndexes` 与 `*IsSubject` 布尔标记，禁止写入 fileID 或原始 OPENID。主体文档用 `pendingRowIsSubject`/`currentHostIsSubject` 恢复，不用哨兵字符串。不含租约、账本、mutation。
 
 | 集合 | 身份字段 | 可扫描? | 原始 PII / 自由文本 / 位置 | 云文件 | 保留期 | 法律保留 | 处置 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -76,7 +76,7 @@
 
 - 状态:`open` / `running` / `pending_retry` / `executed` / `closed`。
 - 每集合稳定游标(`scanKey` + `_id > afterId`)+ 小批量(默认 50)+ 租约(默认 60s)。
-- 单轮文档预算用尽即停,工单保持可续跑。身份扫描、host-linked sweep 与 residual 共用 `docBudget`。双游标先 `processedTargets` 再属主每次 1 条再 `targetId` 分页。空宿主/无变更 jobs 也按读条数扣预算。`masters._id` 只做主键点查,避免 afterId 覆盖成全表 `_id>`。`processedTargets` 与属主分页可能重复,via 跳过已处理 id。控制台索引仍未验证。
+- 单轮文档预算用尽即停,工单保持可续跑。身份扫描、host-linked sweep 与 residual 共用 `docBudget`。双游标先 `processedTargets` 再属主每次 1 条再 `targetId` 分页。空宿主/无变更 jobs 也按读条数扣预算。`masters._id` 只做主键点查,避免 afterId 覆盖成全表 `_id>`。`processedTargets` 只记非主体宿主文档 ID,不写 `row.openid` 或原始 OPENID。self/via 暂停用 `currentHostIsSubject`,不用把 OPENID 写入 `currentHostId`。字面 `$subject` 是合法业务 ID,不得当哨兵。控制台索引仍未验证。
 - 管理员仍在 `config.adminOpenids` 时阻断,不删数据。
 - `cronTimeout` 阶段互斥:
   1. 隐私生命周期(完结订单 180 天)
