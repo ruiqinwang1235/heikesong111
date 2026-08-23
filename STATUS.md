@@ -1,7 +1,7 @@
 # T0-04 STATUS
 
 - model: `xai-oauth / grok-4.6`
-- state: `in_progress`（C2/C2b blocked；不声称 passed/merge）
+- state: `in_progress`（C2/C2b blocked @ af48a71；不声称 passed/merge）
 - current: D5-triage-durability 离线已修；C2b blocked
 - next: 独立审查 hold 结果检查与 TRIAGE 事件耐久
 - blockers: C2b 缺预发布 5 分钟 P95
