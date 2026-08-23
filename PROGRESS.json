@@ -4,23 +4,33 @@
   "title": "独立审查与验收 — T0 候选合入门",
   "role": "reviewer",
   "state": "blocked",
-  "updatedAt": "2026-08-23T17:33:54.474Z",
+  "updatedAt": "2026-08-23T17:57:33.630Z",
   "branch": "codex/review-acceptance",
-  "head": "e9cd5262ff7c43584a2e5a5e16f5dc0529c997bb",
+  "head": "19c748177f9276187313b0300bc84581fdda0c5e",
   "current": {
-    "id": "T004-C2",
-    "summary": "T0-04 已以双亲 merge e9cd526 合入 review 累积树；Node 20 全量 48 suites/926 tests、coverage S81.34/B72.50/F82.45/L85.43、lint/sync 全绿，strict preflight 27/2 仅真实发布配置占位。剩余阻塞为 C2/C2b 真云 timer/索引/墙钟 P95 与发布配置。"
+    "id": "T004-rework",
+    "summary": "verdict=rework/blocked。merge 拓扑与文本冲突取并集无误，Node 20 全量/coverage/lint/sync 绿色；但 invariant worker 在 timedOut 后仍可继续 100 个 DB/transaction/manual 操作，且 T0-04 新增的 invariant_checks/invariant_events/invariant_worker_state 未进入 T0-06 删除处置矩阵，累积树未保持 T0-06 全集合契约。"
   },
-  "next": "先在真实预发布云环境创建声明索引、部署 20 个云函数并验证 invariantWorker timer/ACL，补齐 C2/C2b 五分钟墙钟 P95；同时提供企业 AppID、云环境、运营主体、真实客服电话和四个已审核模板 ID，使 strict preflight 达到全绿。",
+  "next": "T0-04 实现方提交精确新 SHA：让 triageUnclaimedSeeded 在软截止后不再启动新 DB/事务工作（或显式预留并逐次检查安全收尾预算），并把三个 invariant_* 集合逐项纳入版本化删除矩阵/文档与矩阵完整性门禁；随后重跑本轮全部门禁。真实 timer/索引/P95 与发布配置仍另行补证。",
   "blockers": [
     {
+      "id": "T004-rework-deadline",
+      "text": "cloudfunctions/_shared/invariant.js:1204 在 runGuard 已把 timedOut=true 后仍无条件进入 triageUnclaimedSeeded；该循环 1031-1094 不检查 deadline。Node 20 最小探针在 deadline 越过后得到 timedOut=true、claimed=0、triagedUnclaimed=100、100 个 MANUAL/hold，故 50s 软截止不能界定 60s 硬超时前的剩余 DB/事务工作。",
+      "since": "2026-08-23T17:57:33.630Z"
+    },
+    {
+      "id": "T004-rework-deletion-matrix",
+      "text": "cloudfunctions/_shared/collections.js 已登记 invariant_checks/invariant_events/invariant_worker_state，但 cloudfunctions/_shared/deletionMatrix.js 的版本化全集合矩阵无三者。最小探针 AUTO_COLLECTIONS - matrixCollections() 精确输出这 3 项，破坏 T0-06 全集合处置矩阵契约；需声明身份/业务 ID、自由文本、保留与删除/残留策略并加完整性门禁。",
+      "since": "2026-08-23T17:57:33.630Z"
+    },
+    {
       "id": "T004-C2-wait",
-      "text": "T0-04 代码与离线门禁已整合完成；C2/C2b 仍无真实预发布 timer、复合索引和五分钟墙钟 P95 证据。",
+      "text": "C2/C2b 仍无真实预发布 timer、复合索引和五分钟墙钟 P95 证据；离线假时钟不得冒充 SLA。",
       "since": "2026-08-23T08:48:43.000Z"
     },
     {
       "id": "DEPLOY-CONFIG-wait",
-      "text": "strict preflight 为 27 passed / 2 failed：config.appid 与 config.values 仍是企业 AppID、云环境、运营主体、客服电话/订阅模板等真实发布值占位。",
+      "text": "strict preflight 为 27 passed / 2 failed：config.appid 与 config.values 仍是企业 AppID、CLOUD_ENV、COMPANY_NAME 和四个订阅模板 ID 占位。",
       "since": "2026-08-23T17:33:54.474Z"
     }
   ],
@@ -30,7 +40,7 @@
       "sessionId": "session-ce4201a9-ed03-4517-bfa2-56c7842c280e",
       "worktree": "/root/work/wt-t004",
       "head": "5c4d040b3e10444ebf7bc12890f56069aa3bd548",
-      "audited": "2026-08-23T17:33:54.474Z integration: business 84a48de merged as exact second parent of e9cd526; conflict union reviewed; Node 20 lint/sync green; full 48 suites/926 tests; coverage S81.34/B72.50/F82.45/L85.43; strict preflight 27/2 placeholders only; C2/C2b remain real-cloud blocked."
+      "audited": "2026-08-23T17:57:33.630Z independent re-review: exact second parent and 10-file conflict union verified; Node 20 48/926, coverage S81.34/B72.50/F82.45/L85.43, lint/sync green, strict preflight 27/2 placeholders. Rework: post-deadline triage can start 100 DB/tx operations; invariant_* absent from T0-06 deletion matrix. C2/C2b remain real-cloud blocked."
     },
     {
       "id": "T005",
@@ -44,7 +54,7 @@
       "sessionId": "session-59ff4c29-fce0-486b-a15c-b8741f200ce1",
       "worktree": "/root/work/wt-t006",
       "head": "e2ed2684bfe122bf38abe39d3f9ebf9dfecba6ec",
-      "audited": "2026-08-23T16:50Z fresh enumeration: HEAD equals recorded e2ed268 and post-verdict rev-list=0; clean; business 6c69c28870b54e9370bb75c4c7ede026be90d3bf remains review ancestor and exact second parent via merge 6213722"
+      "audited": "2026-08-23T17:57:33.630Z business 6c69c28 and T0-06 blobs remain review ancestors/byte-retained, but cumulative T0-04 integration adds three auto collections absent from deletionMatrix; final integrated T0-06 completeness is rework despite unchanged T0-06 implementation SHA."
     },
     {
       "id": "T008",
@@ -58,25 +68,25 @@
       "id": "REWORK-COORD",
       "kind": "check",
       "text": "统筹剩余 rework：只有精确新 SHA、可整合树与相关门禁均绿色才本地合入",
-      "status": "done",
-      "evidence": "merge e9cd526 (parents 682027c + 84a48de); exact conflict-union audit; Node 20 full 48 suites/926 tests; coverage S81.34/B72.50/F82.45/L85.43; lint/sync green; strict preflight 27/2 placeholders",
-      "note": "T0-04 累积分支整合阻塞已解除；T0-05/T0-06/T0-08 保留既有 accept。剩余工作转入真云 C2/C2b、发布配置和终验。"
+      "status": "blocked",
+      "evidence": "HEAD 19c7481；e9cd526 parents=682027c+84a48de；merge-base=3f4ae8b；31 first-only/16 second-only blobs retained with 0 mismatches；10 conflicts remerge-audited；b090de6/0953363 stable patch-id=7b2fb5b；fresh Node 20 gates below",
+      "note": "rework：文本/代码冲突取并集正确，但语义整合仍有 T004-rework-deadline 与 T004-rework-deletion-matrix 两个阻断。"
     },
     {
       "id": "T004",
       "kind": "check",
       "text": "T0-04 不变量 worker：未结投诉对应 disputeHold；孤立 hold/投诉可被分钟级任务修复或转人工",
-      "status": "done",
-      "evidence": "84a48de integrated by merge e9cd526 (exact second parent); full integrated 48 suites/926 tests; coverage S81.34/B72.50/F82.45/L85.43; lint/sync green; strict preflight 27/2 placeholders",
-      "note": "accept offline and merged. 不变量 worker、投诉/admin/cron 写路径、集合/索引/部署声明已取并集；真实 timer/索引与 C2/C2b 五分钟 P95 仍 blocked。"
+      "status": "blocked",
+      "evidence": "84a48de exact second parent；transaction/conditional/unknown-commit tests pass；deadline probe => timedOut=true, claimed=0, triagedUnclaimed=100；matrix diff probe => 3 invariant_* collections missing",
+      "note": "rework。事务、条件写与 commit-after-apply 路径未见新缺陷；阻断是软截止后继续启动最多 100 个 DB/tx 操作，以及跨 T0-06 删除矩阵漏项。"
     },
     {
       "id": "T004-C2a",
       "kind": "check",
       "text": "C2a 离线算法：open 投诉对应 hold；孤立项在预算内修复或逐条转人工",
-      "status": "done",
-      "evidence": "84a48de test/invariant.test.js + test/invariantWorker.test.js 85/85 fresh; transaction without serverDate => MANUAL+TRIAGE atomically persisted",
-      "note": "accept offline patch behavior; does not prove real SDK/timer SLA or make the divergent cumulative branch mergeable。"
+      "status": "blocked",
+      "evidence": "invariant/invariantWorker 行为用例通过；独立 deadline 探针在 result.timedOut=true 后仍执行 100 个 triage/hold",
+      "note": "rework：算法修复/转人工行为成立，但 timeBudget 没有约束 fallback DB/transaction 工作，不能称为预算内收敛。"
     },
     {
       "id": "T004-C2",
@@ -106,9 +116,9 @@
       "id": "T006",
       "kind": "check",
       "text": "T0-06 删除全量/游标隐私/docBudget/cleanupPending 边界",
-      "status": "done",
-      "evidence": "git show 6c69c28; targeted deletion/audit/keyEscrow 80/80; exact 46 suites/818 tests; coverage S79.23/B70.13/F80.55/L83.22; review merge 6213722; final 836/836",
-      "note": "accept offline and merged. 6c69c28 以行为测试恢复全局 coverage 门禁；真云存储、key escrow、PII detector、ledger ACL 等仍 unverified。"
+      "status": "blocked",
+      "evidence": "T0-06 blobs byte-retained and deletion tests green；AUTO_COLLECTIONS - matrixCollections() => invariant_checks, invariant_events, invariant_worker_state",
+      "note": "rework at cumulative integration boundary：原 T0-06 实现未丢，但 T0-04 新 schema 未进入版本化全集合处置矩阵，不能维持删除全量 verdict。"
     },
     {
       "id": "T008",
@@ -123,8 +133,8 @@
       "kind": "check",
       "text": "精确提交与合入 HEAD 离线门禁：lint、sync-shared --check、全量/定向 Jest、coverage、preflight --check",
       "status": "done",
-      "evidence": "2026-08-23T17:33:54.474Z integrated e9cd526: Node 20.20.2; ESLint 0; sync-shared idempotent; diff checks clean; 48 suites/926 tests; coverage S81.34/B72.50/F82.45/L85.43; strict preflight 27/2 placeholders",
-      "note": "accept offline gates. 全局门槛 Lines 80 / Statements 78 / Branches 70 / Functions 65 均通过；preflight 两项仅为 config.appid/config.values 真实发布输入阻断。"
+      "evidence": "2026-08-23T17:57:33.630Z Node 20.20.2：targeted unique 285/285；full 48 suites/926 tests；coverage S81.34/B72.50/F82.45/L85.43；ESLint 0；sync-shared --check 0；strict preflight 27 pass/2 fail",
+      "note": "fresh 输出已取得。coverage 阈值 Lines80/Statements78/Branches70/Functions65 均通过；strict preflight 仅 config.appid/config.values 真实发布占位而 exit 1。标准门禁绿不能覆盖两个独立语义 probe blocker。"
     }
   ],
   "unverified": [
@@ -170,12 +180,12 @@
     }
   ],
   "tests": {
-    "command": "e9cd526: NODE_PATH=/root/work/wt-review/node_modules jest --coverage --runInBand --no-cache (Node 20.20.2)",
+    "command": "Node 20.20.2 exact business tree at 19c7481: jest --runInBand --no-cache；jest --coverage --runInBand --no-cache --silent --coverageDirectory=/tmp/wt-review-coverage-19c7481-review-20260824-0156 --coverageReporters=text-summary",
     "passed": 926,
     "failed": 0,
     "suites": 48,
-    "ranAt": "2026-08-23T17:33:54.474Z",
-    "gatePassed": true,
+    "ranAt": "2026-08-23T17:57:33.630Z",
+    "gatePassed": false,
     "coverage": {
       "lines": 85.43,
       "statements": 81.34,
@@ -190,17 +200,20 @@
       "failedThresholds": [],
       "exitCode": 0
     },
-    "preflight": "2026-08-23T17:33:54.474Z strict --check: 27 passed / 2 expected real-config failures (config.appid/config.values)",
-    "lint": "2026-08-23T17:33:54.474Z integrated e9cd526 Node 20.20.2 ESLint exit 0",
-    "sync": "2026-08-23T17:33:54.474Z integrated e9cd526 sync-shared idempotent and copies byte-identical",
+    "preflight": "2026-08-23T17:57:33.630Z strict --check --json exit 1：27 passed / 2 failed，仅 config.appid 与 config.values 发布占位",
+    "lint": "2026-08-23T17:57:33.630Z Node 20.20.2 npm run lint exit 0",
+    "sync": "2026-08-23T17:57:33.630Z node scripts/sync-shared.js --check exit 0；T0-04/T0-05/T0-06 母本与所有部署副本字节一致",
     "targeted": {
-      "t004": "2026-08-23T17:33:54.474Z integrated merge e9cd526; exact second parent 84a48de; full 48 suites/926 tests and all global coverage thresholds green",
-      "t005": "b090de6 moderation 30/30",
-      "t006": "6c69c28 deletionWorker+auditLedger+keyEscrow 80/80"
+      "riskSet": "11 suites unique 285 tests；沙箱内仅 preflight spawnSync 2 个空输出假失败，其余 268/268；相同 preflight suite 在允许子进程环境 17/17，因此 unique 285/285",
+      "t004": "invariant/invariantWorker/complain/grantMember/complaintAdmin covered in current risk set and full 926",
+      "t005": "moderation current risk set + b090de6/0953363 stable patch-id 7b2fb5b；unknown-commit/TOCTOU/voided behaviors green",
+      "t006": "deletionWorker/auditLedger/keyEscrow current risk set green；semantic matrix completeness probe failed"
     },
     "probes": {
-      "t004": "transaction without serverDate => hold=true, check=manual_triage, TRIAGE event=1, failed=0",
-      "t005": "commit-after-apply => order approved + outbox released; commit-before-apply => pending + blocked; TOCTOU risky => no release"
+      "mergeUnion": "merge-base 3f4ae8b；31 first-only/16 second-only blob comparisons all match；10 remerge conflicts individually audited",
+      "t004Deadline": "forced wall-clock crossing after fresh seed => timedOut=true, opsUsed=0, claimed=0, triagedUnclaimed=100, manualChecks=100, heldOrders=100, workBudget=100",
+      "t006Matrix": "AUTO_COLLECTIONS=22, matrixCollections=21；missing=[invariant_checks,invariant_events,invariant_worker_state]；exit 1",
+      "t005": "stable patch-id match；commit-after-apply/TOCTOU/voided tests included in current green run"
     }
   },
   "filesChanged": [
