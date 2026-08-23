@@ -81,15 +81,20 @@ function fakeDb(fixtures, state) {
       // 事务内写入自己的快照版本;只有 commit 才触碰根数据库版本。
       const transactionDb = fakeDb(snapshot, { revision: 0 })
       let settled = false
+      // @cloudbase/database@1.4.1 的 Transaction 不挂根 Db 的 command/serverDate；
+      // 时间表达式和命令必须由根 db 创建，再交给 transaction.collection(...) 写入。
       return {
-        command: transactionDb.command,
-        serverDate: transactionDb.serverDate,
         collection: transactionDb.collection,
         async commit() {
           if (settled) throw new Error('transaction already settled')
           if (commitFailure()) {
             settled = true
             throw new Error('transaction commit failed (injected)')
+          }
+          const beforeCommit = global.__beforeTransactionCommit
+          if (beforeCommit) {
+            delete global.__beforeTransactionCommit
+            await beforeCommit()
           }
           if (dbState.revision !== baseRevision) {
             settled = true

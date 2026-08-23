@@ -944,7 +944,7 @@ async function persistLegacyHeldAlarm(db, result, nowMs) {
   })
 }
 
-async function claimManualQueued(store, checkId, evidence) {
+async function claimManualQueued(store, rootDb, checkId, evidence) {
   const upd = await store.collection('invariant_checks').where({
     _id: checkId,
     status: CHECK_STATUS.QUEUED,
@@ -953,11 +953,11 @@ async function claimManualQueued(store, checkId, evidence) {
     data: {
       status: CHECK_STATUS.MANUAL,
       lastOutcome: OUTCOME.MANUAL,
-      lastCheckedAt: store.serverDate(),
+      lastCheckedAt: rootDb.serverDate(),
       lastError: evidence.rule || 'budget_unclaimed',
       evidence,
       leaseOwner: '',
-      updatedAt: store.serverDate()
+      updatedAt: rootDb.serverDate()
     }
   })
   return !!(upd && upd.stats && upd.stats.updated === 1)
@@ -993,7 +993,7 @@ async function claimManualWithTriageEvent(db, check, evidence, result, log) {
       return { won: false }
     }
     await writeEvent(tx, db, payload)
-    const won = await claimManualQueued(tx, check._id, evidence)
+    const won = await claimManualQueued(tx, db, check._id, evidence)
     if (!won) {
       await rollbackQuietly(tx, log, { checkId: check._id })
       return { won: false }

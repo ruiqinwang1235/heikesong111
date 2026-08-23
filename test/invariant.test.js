@@ -71,6 +71,7 @@ afterEach(() => {
   delete global.__failNextAdd
   delete global.__failCommit
   delete global.__failCommitAfterApply
+  delete global.__beforeTransactionCommit
   jest.setSystemTime(NOW)
 })
 
@@ -82,6 +83,47 @@ describe('makeCheckId / makeEventId 幂等', () => {
     const payload = { checkId: 'c1', kind: 'seed', action: 'complaint_created', attempt: 0 }
     expect(invariant.makeEventId(payload)).toBe(invariant.makeEventId(payload))
     expect(invariant.makeEventId(payload)).not.toBe(invariant.makeEventId(Object.assign({}, payload, { attempt: 1 })))
+  })
+})
+
+describe('@cloudbase/database Transaction 契约', () => {
+  test('transaction 无 serverDate 时 leftover 仍用根 db 时间原子写 MANUAL+TRIAGE', async () => {
+    const invariant = loadInvariant()
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
+    }
+    const db = fakeDb(fx)
+    const probe = await db.startTransaction()
+    expect(probe.serverDate).toBeUndefined()
+    expect(probe.command).toBeUndefined()
+    await probe.rollback()
+
+    const rootServerDate = db.serverDate
+    db.serverDate = jest.fn(() => rootServerDate())
+    const result = await invariant.runWorker({
+      db,
+      log: SILENT,
+      owner: 'sdk-contract-probe',
+      batchSize: 2,
+      seedPages: 1,
+      timeoutAfterSeedPages: 1
+    })
+
+    const check = (fx.invariant_checks || []).find(row => row.targetId === 'o1')
+    const eventId = invariant.makeEventId({
+      checkId: check._id, kind: 'triage', action: 'budget_unclaimed_set_hold', attempt: 0
+    })
+    const events = (fx.invariant_events || []).filter(row => row._id === eventId)
+    expect(result.triagedUnclaimed).toBe(1)
+    expect(result.failed).toBe(0)
+    expect(fx.orders[0].disputeHold).toBe(true)
+    expect(check).toMatchObject({ status: 'manual_triage', leaseOwner: '' })
+    expect(check.lastCheckedAt.getTime()).toBe(NOW)
+    expect(check.updatedAt.getTime()).toBe(NOW)
+    expect(events).toHaveLength(1)
+    expect(events[0].createdAt.getTime()).toBe(NOW)
+    expect(db.serverDate).toHaveBeenCalled()
   })
 })
 
@@ -443,6 +485,8 @@ describe('catch 不得无条件回写', () => {
     expect(atomic).toContain('tx.commit')
     expect(claim).toContain("status: CHECK_STATUS.QUEUED")
     expect(claim).toContain("leaseOwner: ''")
+    expect(claim).toContain('rootDb.serverDate()')
+    expect(claim).not.toContain('store.serverDate()')
     expect(capacity).toContain('writeEventObserved')
     expect(legacy).toContain('writeEventObserved')
   })
@@ -745,7 +789,7 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(check.lastOutcome || '').not.toBe('manual_triage')
   })
 
-  test('leaseOwner 非空时 where 不匹配,不增加 triage 计数', async () => {
+  test('事务内重读 leaseOwner 非空时 where 不匹配,不增加 triage 计数', async () => {
     const fx = {
       orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
       complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
@@ -769,6 +813,36 @@ describe('稳定 _id 游标与 backlog', () => {
     const check = (fx.invariant_checks || []).find(c => c.targetId === 'o1' && c.targetType === 'order')
     expect(check.status).toBe('queued')
     expect(check.leaseOwner).toBe('other-worker')
+  })
+
+  test('事务内重读 status 已变化时不写事件且不覆盖 winner', async () => {
+    const invariant = loadInvariant()
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
+    }
+    const { result } = await runShared(fx, {
+      batchSize: 2,
+      run: {
+        seedPages: 1,
+        timeoutAfterSeedPages: 1,
+        onAfterEnsureHold: async (_orderId, checkId) => {
+          const row = (fx.invariant_checks || []).find(c => c._id === checkId)
+          if (row) {
+            row.status = 'settled'
+            row.lastOutcome = 'ok'
+            row.leaseOwner = ''
+          }
+        }
+      }
+    })
+    const check = (fx.invariant_checks || []).find(c => c.targetId === 'o1')
+    const eventId = invariant.makeEventId({
+      checkId: check._id, kind: 'triage', action: 'budget_unclaimed_set_hold', attempt: 0
+    })
+    expect(result.triagedUnclaimed).toBe(0)
+    expect(check).toMatchObject({ status: 'settled', lastOutcome: 'ok', leaseOwner: '' })
+    expect((fx.invariant_events || []).filter(row => row._id === eventId)).toHaveLength(0)
   })
 
   test('leftover ensureHold 失败不转人工,失败可观测且重试成功', async () => {
@@ -918,6 +992,51 @@ describe('稳定 _id 游标与 backlog', () => {
     const after = (fx.invariant_checks || []).find(c => c._id === check._id)
     expect(after.status).toBe('manual_triage')
     expect((fx.invariant_events || []).filter(e => e._id === eventId)).toHaveLength(1)
+  })
+
+  test('leftover TRIAGE transaction conflict 不泄漏 event/mark,释放 owner 后确定性重试', async () => {
+    const invariant = loadInvariant()
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
+      complaints: [{ _id: 'c1', orderId: 'o1', status: 'open', createdAt: new Date(NOW - 1000) }]
+    }
+    const db = fakeDb(fx)
+    global.__beforeTransactionCommit = async () => {
+      const check = (fx.invariant_checks || []).find(row => row.targetId === 'o1')
+      await db.collection('invariant_checks').where({
+        _id: check._id,
+        status: 'queued',
+        leaseOwner: ''
+      }).update({ data: { leaseOwner: 'other-worker' } })
+    }
+    const first = await invariant.runWorker({
+      db, log: SILENT, owner: 'conflict-loser', batchSize: 2,
+      seedPages: 1, timeoutAfterSeedPages: 1
+    })
+    const check = (fx.invariant_checks || []).find(row => row.targetId === 'o1')
+    const eventId = invariant.makeEventId({
+      checkId: check._id, kind: 'triage', action: 'budget_unclaimed_set_hold', attempt: 0
+    })
+    expect(first.triagedUnclaimed).toBe(0)
+    expect(first.failed).toBeGreaterThan(0)
+    expect(first.errors).toBeGreaterThan(0)
+    expect(check).toMatchObject({ status: 'queued', leaseOwner: 'other-worker' })
+    expect((fx.invariant_events || []).filter(row => row._id === eventId)).toHaveLength(0)
+
+    const released = await db.collection('invariant_checks').where({
+      _id: check._id,
+      status: 'queued',
+      leaseOwner: 'other-worker'
+    }).update({ data: { leaseOwner: '' } })
+    expect(released.stats.updated).toBe(1)
+    const second = await invariant.runWorker({
+      db, log: SILENT, owner: 'retry-worker', batchSize: 2,
+      seedPages: 1, timeoutAfterSeedPages: 1
+    })
+    const after = (fx.invariant_checks || []).find(row => row._id === check._id)
+    expect(second.triagedUnclaimed).toBe(1)
+    expect(after).toMatchObject({ status: 'manual_triage', leaseOwner: '' })
+    expect((fx.invariant_events || []).filter(row => row._id === eventId)).toHaveLength(1)
   })
 
   test('leftover TRIAGE commit-after-apply 收敛为成功,不回滚已落地 MANUAL+event', async () => {
