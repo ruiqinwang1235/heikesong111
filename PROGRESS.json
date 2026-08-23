@@ -1,184 +1,173 @@
 {
   "schema": "cloud-progress/v1",
-  "taskId": "T0-06",
-  "title": "删除流程全量与去标识化",
-  "role": "implementer",
-  "model": "xai-oauth/grok-4.6",
-  "state": "passed",
-  "updatedAt": "2026-08-23T11:14:11.668Z",
-  "branch": "codex/t006-deletion-privacy",
-  "head": "e1ae4f5",
+  "taskId": "REVIEW-ACCEPTANCE",
+  "title": "独立审查与验收 — T0 候选合入门",
+  "role": "reviewer",
+  "state": "blocked",
+  "updatedAt": "2026-08-23T16:50:41.000Z",
+  "branch": "codex/review-acceptance",
+  "head": "095336306b22b600cbcb969619668a02e7a33412",
   "current": {
-    "id": "C5",
-    "summary": "typed afterIds + exact-value persist scan; zero-budget no escrow read"
+    "id": "REWORK-COORD",
+    "summary": "fresh 枚举 13 个 worktree：四个实现 HEAD 与既有 verdict 精确相同，post-verdict rev-list 均为 0 且无业务 WIP；review 0953363 非沙箱 46 suites/836 tests 且 coverage 全绿，strict preflight 26/2 真实占位仍红；T0-04 84a48de 等价代码树 44/814 全过但 S76.76/B67.82 红且三方整合仍有 10 个冲突文件，C2/C2b 继续 wait"
   },
-  "next": "independent review of new business SHA; U1–U8 remain unverified",
-  "blockers": [],
+  "next": "T0-04 在实现 worktree rebase 到 review 0953363，解决 collections 三份副本、cronTimeout、scripts/preflight.js、sync-shared 及相关部署/进度文档取并集并恢复 coverage 全绿，提交精确新 SHA；另补预发布 5 分钟 C2/C2b 证据",
+  "blockers": [
+    {
+      "id": "T004-integration-wait",
+      "text": "5c4d040 wrapper / 84a48de business 未变化且 clean；2026-08-23T16:50Z fresh 只读三方 merge-tree（base 3f4ae8b）确认同一 10 个冲突文件：PROGRESS.json、STATUS.md、README.md、collections 三份副本、cronTimeout/index.js、docs/DEPLOYMENT_PREFLIGHT.md、scripts/preflight.js、scripts/sync-shared.js；非沙箱 exact-code tree 44 suites/814 tests 全过但 Statements 76.76% / Branches 67.82% 仍低于门禁，reviewer 不代做业务冲突解决",
+      "since": "2026-08-23T13:31:58.000Z"
+    },
+    {
+      "id": "T004-C2-wait",
+      "text": "C2/C2b 仍无预发布墙钟、真实 timer/索引下的 5 分钟 P95 证据",
+      "since": "2026-08-23T08:48:43.000Z"
+    }
+  ],
+  "sessions": [
+    {
+      "id": "T004",
+      "sessionId": "session-ce4201a9-ed03-4517-bfa2-56c7842c280e",
+      "worktree": "/root/work/wt-t004",
+      "head": "5c4d040b3e10444ebf7bc12890f56069aa3bd548",
+      "audited": "2026-08-23T16:50Z fresh enumeration: HEAD equals recorded 5c4d040 and post-verdict rev-list=0, clean; business 84a48de68c90595b1e2f99336034e6626bfdd8e8; wrapper differs only in PROGRESS/STATUS; targeted 85/85 and lint/sync green, non-sandbox full 44 suites/814 tests but S76.76/B67.82 gate red; strict preflight 27/2 placeholders; 10-file merge-tree integration wait"
+    },
+    {
+      "id": "T005",
+      "sessionId": "session-8553e751-f293-45f7-b332-856f2bddf061",
+      "worktree": "/root/work/wt-t005",
+      "head": "6185df0d2a2abe3f7fdc9892f10c37c203fbd190",
+      "audited": "2026-08-23T16:50Z fresh enumeration: HEAD equals recorded 6185df0 and post-verdict rev-list=0, no business WIP; business b090de6e8386a3778e4ecb97ab244e5271c46167 remains accepted; independently recomputed stable patch-id 7b2fb5b matches local 0953363; dirty package-lock remains byte-identical to review's npm peer/field-order metadata diff and is excluded"
+    },
+    {
+      "id": "T006",
+      "sessionId": "session-59ff4c29-fce0-486b-a15c-b8741f200ce1",
+      "worktree": "/root/work/wt-t006",
+      "head": "e2ed2684bfe122bf38abe39d3f9ebf9dfecba6ec",
+      "audited": "2026-08-23T16:50Z fresh enumeration: HEAD equals recorded e2ed268 and post-verdict rev-list=0; clean; business 6c69c28870b54e9370bb75c4c7ede026be90d3bf remains review ancestor and exact second parent via merge 6213722"
+    },
+    {
+      "id": "T008",
+      "worktree": "/root/work/wt-t008",
+      "head": "829f52fa8348e2a9b46a62e928eb310187e9d240",
+      "audited": "2026-08-23T16:50Z fresh enumeration: HEAD equals recorded 829f52f and post-verdict rev-list=0; remains review ancestor; only unchanged untracked coordination/progress/report files; historical offline accept retained"
+    }
+  ],
   "acceptance": [
     {
-      "id": "D1",
-      "kind": "deliverable",
-      "text": "T0-06A 依法保留范围、伪名化密钥托管、集合×字段处置矩阵草案",
-      "status": "done",
-      "evidence": "cloudfunctions/_shared/deletionMatrix.js MATRIX_VERSION=3; docs/DELETION_MATRIX.md",
-      "note": "finalized after T0-05/T0-08 schema freeze"
-    },
-    {
-      "id": "D2",
-      "kind": "deliverable",
-      "text": "最小 audit_ledger：确定性事件 ID、动作/决定/原因码、伪名主体，禁止原始 PII",
-      "status": "done",
-      "evidence": "cloudfunctions/_shared/auditLedger.js; test/auditLedger.test.js",
-      "note": "updateLedger/removeLedger unconditionally throw; application-layer only, cloud ACL unverified"
-    },
-    {
-      "id": "D3",
-      "kind": "deliverable",
-      "text": "T0-06B 全集合删除：随机工单 ID、稳定游标、小批量、租约、残留核验",
-      "status": "done",
-      "evidence": "CURSOR_ID_FLAGS 7 fields with write/read/clear; processedTargets never stores row.openid; zero-budget resolveTarget does not read escrow",
-      "note": "WeChat where+orderBy(_id) needs composite indexes; masters._id uses builtin primary key"
-    },
-    {
-      "id": "D4",
-      "kind": "deliverable",
-      "text": "申请/审批/批次/失败/核验幂等追加；禁止更新删除账本；同事件 ID 不双写",
-      "status": "done",
-      "evidence": "test/auditLedger.test.js; test/deletionWorker.test.js",
-      "note": ""
-    },
-    {
-      "id": "D5",
-      "kind": "deliverable",
-      "text": "非法定保留删除位置/自由文本；保留文本有 PII 扫描、复核、到期",
-      "status": "done",
-      "evidence": "cloudfunctions/_shared/deletionMatrix.js LEGAL_HOLD_FREE_TEXT",
-      "note": "piiScan remains placeholder_not_a_detector; not claimed complete"
-    },
-    {
-      "id": "D6",
-      "kind": "deliverable",
-      "text": "deletion_requests/member_logs/管理员字段迁到伪名主体；密钥轮换与保留期",
-      "status": "done",
-      "evidence": "cloudfunctions/_shared/keyEscrow.js; requestDeletion/index.js",
-      "note": "hosting remains application-placeholder; rotation unverified; not claimed complete"
-    },
-    {
-      "id": "D7",
-      "kind": "deliverable",
-      "text": "管理员删除先阻断并交接 config.adminOpenids",
-      "status": "done",
-      "evidence": "test/deletionWorker.test.js 目标仍在 adminOpenids",
-      "note": ""
-    },
-    {
-      "id": "D8",
-      "kind": "deliverable",
-      "text": "结构化日志禁止原始 OPENID/手机号/地址/fileID；平台日志例外入清单",
-      "status": "done",
-      "evidence": "persistable cursor uses 7 *IsSubject flags; updateTicket sanitizes; early persist strips IDs without legacy target; exact-value collector in test/deletionWorker.test.js",
-      "note": "platform logs remain unrecovered; cloud storage/ACL unverified"
-    },
-    {
-      "id": "C1",
+      "id": "REWORK-COORD",
       "kind": "check",
-      "text": "每类 >1000 条账户仍能完整处理",
-      "status": "done",
-      "evidence": "test/deletionWorker.test.js 1005 条订单分多轮处理完",
-      "note": "offline fakeDb only"
+      "text": "统筹剩余 rework：只有精确新 SHA、可整合树与相关门禁均绿色才本地合入",
+      "status": "doing",
+      "evidence": "2026-08-23T16:50:41Z fresh 13-worktree enumeration; exact HEAD equality, post-verdict rev-list=0 and no business WIP; independently recomputed stable patch-id/ancestor audit; read-only merge-tree conflict audit; current review 0953363 and T0-04 84a48de-equivalent exact-code gates",
+      "note": "本轮无 post-verdict 新提交、无新代码 finding、无合入。T0-05/T0-06 保留 accept+merged，T0-04 保持 cumulative integration wait/rebase，T0-08 保留 historical offline accept。"
     },
     {
-      "id": "C2",
+      "id": "T004",
       "kind": "check",
-      "text": "executed 后无法用原 OPENID/联系方式检索非例外字段",
+      "text": "T0-04 不变量 worker：未结投诉对应 disputeHold；孤立 hold/投诉可被分钟级任务修复或转人工",
       "status": "done",
-      "evidence": "test/deletionWorker.test.js host-linked residual arrayContaining",
-      "note": ""
+      "evidence": "git show 84a48de; 2026-08-23T16:50Z targeted 85/85 and non-sandbox exact-code full 44 suites/814 tests; S76.76/B67.82 threshold failure; lint/sync green; strict preflight 27/2 placeholders; read-only three-way merge-tree reports 10 conflict files against 0953363",
+      "note": "wait/rebase. 84a48de 已改用 root db.serverDate，transaction 不再伪装 command/serverDate，旧 SDK 契约 finding 修复；但累积树不能自动整合且精确树 coverage gate 红。C2/C2b 仍 blocked。"
     },
     {
-      "id": "C3",
+      "id": "T004-C2a",
       "kind": "check",
-      "text": "依法保留记录结构化直接标识为 0，自由文本有残余风险记录",
+      "text": "C2a 离线算法：open 投诉对应 hold；孤立项在预算内修复或逐条转人工",
       "status": "done",
-      "evidence": "DELETION_MATRIX legalHold rows; residualScan",
-      "note": ""
+      "evidence": "84a48de test/invariant.test.js + test/invariantWorker.test.js 85/85 fresh; transaction without serverDate => MANUAL+TRIAGE atomically persisted",
+      "note": "accept offline patch behavior; does not prove real SDK/timer SLA or make the divergent cumulative branch mergeable。"
     },
     {
-      "id": "C4",
+      "id": "T004-C2",
       "kind": "check",
-      "text": "audit_ledger 重放不重复；普通客户端读写失败；授权查询无原始 PII",
-      "status": "done",
-      "evidence": "test/auditLedger.test.js",
-      "note": ""
+      "text": "任一未结订单投诉都对应 disputeHold=true；孤立冻结/投诉在 5 分钟内被发现并修复或转人工",
+      "status": "blocked",
+      "evidence": "",
+      "note": "wait. +60s×6 假时钟不是预发布 P95；仍缺真实 timer、复合索引与墙钟证据。"
     },
     {
-      "id": "C5",
+      "id": "T004-C2b",
       "kind": "check",
-      "text": "重复点击、双 worker、批次中断、文件部分失败最终收敛",
+      "text": "故意构造的孤立冻结标志或孤立投诉在 5 分钟内被发现并修复或转人工",
+      "status": "blocked",
+      "evidence": "",
+      "note": "wait. 无预发布墙钟/真实 timer/复合索引选择证据。"
+    },
+    {
+      "id": "T005",
+      "kind": "check",
+      "text": "T0-05 fail-closed 内容审核：目标级 moderationState、确定性 jobs、回调竞态、outbox blocked_moderation",
       "status": "done",
-      "evidence": "test/deletionWorker.test.js 可恢复游标: 7-field round-trip, job/media afterId subject+ $subject collision, zero-budget no escrow read, unresolved strip, master reserved/self/via/residual pause",
-      "note": "offline only. not passed: PII detector/key escrow/cloud storage/ACL/real cloud unverified"
+      "evidence": "git show b090de6; targeted moderation 30/30; commit-before/after-apply and TOCTOU probes; integrated/final review 46 suites/836 tests; local 0953363 patch-id match",
+      "note": "accept offline and merged. order approved 与 outbox released 已在同一 transaction 收敛；unknown commit 回读持久态，不再补偿回 pending。真实审核权限、回调与 P95 仍 unverified。"
+    },
+    {
+      "id": "T006",
+      "kind": "check",
+      "text": "T0-06 删除全量/游标隐私/docBudget/cleanupPending 边界",
+      "status": "done",
+      "evidence": "git show 6c69c28; targeted deletion/audit/keyEscrow 80/80; exact 46 suites/818 tests; coverage S79.23/B70.13/F80.55/L83.22; review merge 6213722; final 836/836",
+      "note": "accept offline and merged. 6c69c28 以行为测试恢复全局 coverage 门禁；真云存储、key escrow、PII detector、ledger ACL 等仍 unverified。"
+    },
+    {
+      "id": "T008",
+      "kind": "check",
+      "text": "T0-08 最小关联协议、指标/事件口径与发布门禁",
+      "status": "done",
+      "evidence": "git show 829f52f; no new commit in fresh enumeration; final integrated observability/preflight tests green",
+      "note": "accept offline contract only. 生产 sink/告警/真实 media traceId/订阅送达 unverified。"
+    },
+    {
+      "id": "GATES",
+      "kind": "check",
+      "text": "精确提交与合入 HEAD 离线门禁：lint、sync-shared --check、全量/定向 Jest、coverage、preflight --check",
+      "status": "done",
+      "evidence": "2026-08-23T16:50Z current review 0953363: Node 20.20.2; lint 0, sync 0, tracked business files unchanged, non-sandbox 46 suites/836 tests, S80.13/B71.25/F81.44/L84.32; strict preflight 26/2 placeholders",
+      "note": "accept offline gates. 沙箱内 spawnSync 子进程被阻断而出现同一 2 个空输出假失败，获批的精确同命令非沙箱重跑 836/836 全绿；preflight 两项仍为 config.appid/config.values 真实占位阻断。T0-04 候选 coverage 与整合门仍红。"
     }
   ],
   "unverified": [
-    {
-      "id": "U1",
-      "text": "密钥权限与轮换在真实托管环境演练",
-      "reason": "无生产密钥托管；hosting=application-placeholder"
-    },
-    {
-      "id": "U2",
-      "text": "微信云日志保留期由平台回收",
-      "reason": "平台限制，只能写例外清单"
-    },
-    {
-      "id": "U3",
-      "text": "备份/导出副本按同一矩阵删除",
-      "reason": "无真实备份管道"
-    },
-    {
-      "id": "U4",
-      "text": "真实微信云/AppID/设备与平台日志删除",
-      "reason": "无真实云环境，禁止宣称已验证"
-    },
-    {
-      "id": "U5",
-      "text": "audit_ledger cloud database rules deny client update/remove",
-      "reason": "repository has explicit application guard only; real cloud ACL/immutable storage unverified"
-    },
-    {
-      "id": "U6",
-      "text": "控制台已创建 host-linked 组合索引且查询不再报 -502005",
-      "reason": "preflight only proves repository declarations; console indexes unverified"
-    },
-    {
-      "id": "U7",
-      "text": "standalone residualScan(db,target) without budgetState still streams all hosts",
-      "reason": "test/offline API; processTicket uses residualHostLinkedWalk + docBudget"
-    },
-    {
-      "id": "U8",
-      "text": "fileID path substring is not a PII detector; cloud storage delete and ACL unverified",
-      "reason": "residual only matches targetId equality or openid substring in fileID; no detector, no real cloud"
-    }
+    { "id": "U1", "text": "真实 AppID / 云环境 / 微信开发者工具 / 真机流程", "reason": "preflight 占位失败；无设备验收" },
+    { "id": "U2", "text": "真实云数据库复合索引、wx-server-sdk 事务、条件更新与 timer/ACL", "reason": "仅仓库声明与 fakeDb；T0-04 仍未整合且无真云契约证据" },
+    { "id": "U3", "text": "T0-04 五分钟发现/修复预发布 P95（C2/C2b）", "reason": "假时钟与零延迟 fakeDb 不算 SLA" },
+    { "id": "U4", "text": "T0-05 审核时长 P95、HMAC 回调、worker timer payload/ACL", "reason": "无真实内容安全权限与回调路由" },
+    { "id": "U5", "text": "云存储删除/保留、媒体回调、cleanupPending 真清理", "reason": "无真实存储与回调" },
+    { "id": "U6", "text": "密钥托管/轮换、备份恢复、audit_ledger 云 ACL、控制台 host-linked 索引", "reason": "application-placeholder；无生产托管" },
+    { "id": "U7", "text": "PII 检测器与 fileID 路径子串匹配的隐私完备性", "reason": "piiScan=placeholder_not_a_detector" },
+    { "id": "U8", "text": "订阅消息最终送达与生产监控 sink/告警", "reason": "T0-08 只证明 accepted / deliveryClaim=not_claimed" }
   ],
   "tests": {
-    "command": "TMPDIR=/tmp npx eslint . ; node scripts/sync-shared.js --check ; TMPDIR=/tmp npx jest --runInBand --cacheDirectory=/tmp/jest-t006-cache ; node scripts/preflight.js --check",
-    "passed": 795,
+    "command": "review 0953363: npm test -- --runInBand --coverage --silent --coverageReporters=text-summary --coverageDirectory=/tmp/wt-review-coverage-20260824-reviewer-round-nonsandbox",
+    "passed": 836,
     "failed": 0,
-    "ranAt": "2026-08-23T11:14:01.366Z",
-    "suites": 45,
-    "eslint": 0,
-    "syncShared": "ok",
-    "preflight": "26 pass / 2 expected placeholder fails (config.appid, config.values)",
-    "t006Jest": "test/deletionWorker.test.js 48 passed; test/auditLedger.test.js 9 passed"
+    "suites": 46,
+    "ranAt": "2026-08-23T16:50:41.000Z",
+    "gatePassed": true,
+    "coverage": {
+      "lines": 84.32,
+      "statements": 80.13,
+      "branches": 71.25,
+      "functions": 81.44,
+      "thresholds": { "lines": 80, "statements": 78, "branches": 70, "functions": 65 },
+      "failedThresholds": [],
+      "exitCode": 0
+    },
+    "preflight": "2026-08-23T16:50Z fresh strict --check: review 0953363 26 passed / 2 expected placeholder failures (config.appid/config.values); T0-04 27/2 same placeholders",
+    "lint": "2026-08-23T16:50Z fresh review 0953363 and T0-04 84a48de-equivalent tree exit 0",
+    "sync": "2026-08-23T16:50Z fresh review 0953363 and T0-04 84a48de-equivalent tree exit 0",
+    "targeted": {
+      "t004": "2026-08-23T16:50Z 84a48de-equivalent wrapper 5c4d040 targeted 85/85; non-sandbox full 44 suites/814 tests, coverage threshold failed S76.76/B67.82/F78.28/L81.03",
+      "t005": "b090de6 moderation 30/30",
+      "t006": "6c69c28 deletionWorker+auditLedger+keyEscrow 80/80"
+    },
+    "probes": {
+      "t004": "transaction without serverDate => hold=true, check=manual_triage, TRIAGE event=1, failed=0",
+      "t005": "commit-after-apply => order approved + outbox released; commit-before-apply => pending + blocked; TOCTOU risky => no release"
+    }
   },
   "filesChanged": [
-    "cloudfunctions/_shared/deletionWorker.js",
-    "cloudfunctions/cronTimeout/deletionWorker.js",
-    "docs/DELETION_MATRIX.md",
-    "test/deletionWorker.test.js",
-    "STATUS.md",
-    "PROGRESS.json"
+    "PROGRESS.json",
+    "STATUS.md"
   ]
 }
