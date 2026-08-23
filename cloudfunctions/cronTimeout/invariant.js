@@ -706,7 +706,7 @@ async function processClaimedCheck(db, check, owner, nowMs, log, result) {
     }
     const attempts = (Number(persisted && persisted.attempts != null ? persisted.attempts : check.attempts) || 0) + 1
     const manual = attempts >= MAX_ATTEMPTS
-    const lastError = String(e && (e.errMsg || e.message) || e || 'invariant check failed').slice(0, 240)
+    const lastError = 'check_or_repair_failed'
     const written = await writeEventObserved(db, db, result, {
       checkId: check._id,
       kind: manual ? EVENT_KIND.TRIAGE : EVENT_KIND.CHECK,
@@ -734,9 +734,7 @@ async function processClaimedCheck(db, check, owner, nowMs, log, result) {
         leaseOwner: '',
         leaseUntil: EPOCH,
         lastCheckedAt: db.serverDate(),
-        lastError: eventWriteFailed
-          ? String(written.error && (written.error.errMsg || written.error.message) || written.error || 'event write failed').slice(0, 240)
-          : lastError,
+        lastError: eventWriteFailed ? 'triage_event_write_failed' : lastError,
         lastOutcome: settleManual ? OUTCOME.MANUAL : OUTCOME.FAILED,
         attempts: persistAttempts,
         evidence: leafEvidence({
@@ -746,7 +744,7 @@ async function processClaimedCheck(db, check, owner, nowMs, log, result) {
           holdBefore: false,
           holdAfter: false,
           outcome: settleManual ? OUTCOME.MANUAL : OUTCOME.FAILED,
-          rule: eventWriteFailed ? 'event_write_failed' : 'check_or_repair_failed',
+          rule: eventWriteFailed ? 'triage_event_write_failed' : 'check_or_repair_failed',
           attempts: persistAttempts
         }),
         updatedAt: db.serverDate()
@@ -755,10 +753,10 @@ async function processClaimedCheck(db, check, owner, nowMs, log, result) {
     if (!released || released.stats.updated !== 1) {
       return { outcome: OUTCOME.SKIPPED, skipped: true }
     }
+    if (log) log.error('invariant check failed, will retry or triage', { checkId: check._id, orderId, attempts }, e)
     if (eventWriteFailed) {
       return { outcome: OUTCOME.FAILED, failed: true, eventWriteFailed: true }
     }
-    if (log) log.error('invariant check failed, will retry or triage', { checkId: check._id, orderId, attempts }, e)
     return { outcome: settleManual ? OUTCOME.MANUAL : OUTCOME.FAILED, failed: true, manual: settleManual }
   }
 }
@@ -906,7 +904,7 @@ async function persistCapacityAlarm(db, result, nowMs) {
     targetId: WORKER_STATE_ID,
     status: over ? CHECK_STATUS.MANUAL : CHECK_STATUS.SETTLED,
     lastOutcome: over ? OUTCOME.MANUAL : OUTCOME.OK,
-    lastError: over ? 'backlog exceeds maxBacklogForAlarm; claims still run at workBudget' : '',
+    lastError: over ? 'capacity_over' : '',
     lastCheckedAt: db.serverDate(),
     enqueueReason: 'capacity_alarm',
     nextCheckAt: EPOCH,

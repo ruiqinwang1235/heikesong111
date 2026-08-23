@@ -263,6 +263,68 @@ describe('租约与并发 claim', () => {
 })
 
 describe('故障注入与转人工', () => {
+  test('真实 worker 事务异常只进脱敏日志,持久化机器码且下轮幂等恢复', async () => {
+    const sensitiveError = new Error('raw-user-openid-sentinel|13800138000|用户地址')
+    const fx = {
+      orders: [{ _id: 'o1', status: 'accepted', disputeHold: true }],
+      complaints: []
+    }
+    global.__failUpdate = (col, filter) => {
+      if (col === 'orders' && filter._id === 'o1') throw sensitiveError
+      return false
+    }
+    const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const first = await runWorker(fx)
+      const check = fx.invariant_checks.find(row => row.targetId === 'o1')
+      expect(first.ok).toBe(true)
+      expect(first.result.failed).toBe(1)
+      expect(fx.orders[0].disputeHold).toBe(true)
+      expect(check).toMatchObject({
+        status: 'queued',
+        lastOutcome: 'failed',
+        lastError: 'check_or_repair_failed',
+        attempts: 1
+      })
+      expect(check.nextCheckAt.getTime()).toBe(loadInvariant().FAR_FUTURE.getTime())
+      expect(check.nextRetryAt.getTime()).toBe(NOW + 30 * 1000)
+      expect(check.evidence.rule).toBe('check_or_repair_failed')
+      expect(fx.invariant_events.filter(event => event.action === 'check_or_repair_failed')).toHaveLength(1)
+
+      const failedPersistence = JSON.stringify({
+        checks: fx.invariant_checks,
+        events: fx.invariant_events
+      })
+      expect(failedPersistence).not.toContain('raw-user-openid-sentinel')
+      expect(failedPersistence).not.toContain('13800138000')
+      expect(failedPersistence).not.toContain('用户地址')
+      expect(failedPersistence).not.toMatch(/1[3-9]\d{9}/)
+
+      delete global.__failUpdate
+      jest.setSystemTime(NOW + 31 * 1000)
+      const second = await runWorker(fx)
+      expect(second.ok).toBe(true)
+      expect(second.result.repairedClear).toBe(1)
+      expect(fx.orders[0].disputeHold).toBe(false)
+      expect(fx.invariant_checks.find(row => row._id === check._id)).toMatchObject({
+        status: 'settled', lastOutcome: 'clear_hold', lastError: '', attempts: 0
+      })
+      const eventIds = fx.invariant_events.map(event => event._id)
+      const third = await runWorker(fx)
+      expect(third.result.claimed).toBe(0)
+      expect(fx.invariant_events.map(event => event._id)).toEqual(eventIds)
+      expect(new Set(eventIds).size).toBe(eventIds.length)
+
+      const logged = errSpy.mock.calls.map(call => String(call[0])).join('\n')
+      expect(logged).toContain('raw-user-openid-sentinel')
+      expect(logged).toContain('[REDACTED:phone]')
+      expect(logged).not.toContain('13800138000')
+    } finally {
+      errSpy.mockRestore()
+      jest.setSystemTime(NOW)
+    }
+  })
+
   test('修复写失败不改 hold,留下 lastError 并可重试成功', async () => {
     const fx = {
       orders: [{ _id: 'o1', status: 'accepted', disputeHold: false }],
@@ -275,7 +337,7 @@ describe('故障注入与转人工', () => {
     expect(first.ok).toBe(true)
     expect(fx.orders[0].disputeHold).toBe(false)
     expect(fx.invariant_checks[0].lastOutcome).toBe('failed')
-    expect(fx.invariant_checks[0].lastError).toBeTruthy()
+    expect(fx.invariant_checks[0].lastError).toBe('check_or_repair_failed')
     expect(fx.invariant_checks[0].attempts).toBe(1)
     delete global.__failUpdate
     jest.setSystemTime(NOW + 31 * 1000)

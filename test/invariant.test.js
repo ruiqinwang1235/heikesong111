@@ -736,7 +736,9 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(result.cursorFrozen).toBe(false)
     expect(result.slaClaimed).toBe(false)
     const alarm = (fx.invariant_checks || []).find(c => c._id === 'capacity_alarm')
-    expect(alarm).toMatchObject({ status: 'manual_triage', enqueueReason: 'capacity_alarm' })
+    expect(alarm).toMatchObject({
+      status: 'manual_triage', enqueueReason: 'capacity_alarm', lastError: 'capacity_over'
+    })
     expect(fx.invariant_worker_state[0].capacityAlarm).toBe(true)
     expect(fx.invariant_worker_state[0].failClosed).toBe(true)
     expect(result.claimed).toBeGreaterThan(0)
@@ -1242,6 +1244,8 @@ describe('稳定 _id 游标与 backlog', () => {
     expect(last.result.errors).toBeGreaterThan(0)
     expect(fx.invariant_checks[0].status).toBe('queued')
     expect(fx.invariant_checks[0].status).not.toBe('manual_triage')
+    expect(fx.invariant_checks[0].lastError).toBe('triage_event_write_failed')
+    expect(fx.invariant_checks[0].evidence.rule).toBe('triage_event_write_failed')
     expect((fx.invariant_events || []).filter(e => e.kind === 'triage' && e.action === 'check_or_repair_failed')).toHaveLength(0)
   })
 
@@ -1252,14 +1256,28 @@ describe('稳定 _id 游标与 backlog', () => {
       complaints: [{ _id: 'c1', orderId: 'o1', status: 'open' }]
     }
     global.__failUpdate = (col, filter) => col === 'orders' && filter._id === 'o1'
-    global.__failNextAdd = (col, data) => col === 'invariant_events' && data.action === 'check_or_repair_failed'
+    global.__failNextAdd = (col, data) => {
+      if (col === 'invariant_events' && data.action === 'check_or_repair_failed') {
+        throw new Error('raw-user-openid-sentinel|13800138000|用户地址')
+      }
+      return false
+    }
     const first = await runShared(fx)
     expect(first.result.failed).toBeGreaterThan(0)
     expect(first.result.errors).toBeGreaterThan(0)
     expect(fx.orders[0].disputeHold).toBe(false)
     expect(fx.invariant_checks[0].status).toBe('queued')
     expect(fx.invariant_checks[0].status).not.toBe('manual_triage')
+    expect(fx.invariant_checks[0].lastError).toBe('triage_event_write_failed')
+    expect(fx.invariant_checks[0].evidence.rule).toBe('triage_event_write_failed')
     expect((fx.invariant_events || []).filter(e => e.action === 'check_or_repair_failed')).toHaveLength(0)
+    const failedPersistence = JSON.stringify({
+      checks: fx.invariant_checks, events: fx.invariant_events
+    })
+    expect(failedPersistence).not.toContain('raw-user-openid-sentinel')
+    expect(failedPersistence).not.toContain('13800138000')
+    expect(failedPersistence).not.toContain('用户地址')
+    expect(failedPersistence).not.toMatch(/1[3-9]\d{9}/)
     const eventId = invariant.makeEventId({
       checkId: fx.invariant_checks[0]._id,
       kind: 'check',
@@ -1271,6 +1289,8 @@ describe('稳定 _id 游标与 backlog', () => {
     const second = await runShared(fx)
     expect(second.result.failed).toBeGreaterThan(0)
     expect(fx.invariant_checks[0].lastOutcome).toBe('failed')
+    expect(fx.invariant_checks[0].lastError).toBe('check_or_repair_failed')
+    expect(fx.invariant_checks[0].evidence.rule).toBe('check_or_repair_failed')
     expect((fx.invariant_events || []).filter(e => e._id === eventId)).toHaveLength(1)
     delete global.__failUpdate
     jest.setSystemTime(NOW + 62 * 1000)
