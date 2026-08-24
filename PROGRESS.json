@@ -4,7 +4,7 @@
   "title": "Aircon Bang 最终报告与状态收口",
   "role": "reviewer",
   "state": "blocked",
-  "updatedAt": "2026-08-24T03:06:25.000Z",
+  "updatedAt": "2026-08-24T06:52:49.898Z",
   "branch": "codex/rework-integration-20260824",
   "head": "0905651a5b652b173eddbfea707989e99d5ed290",
   "auditedTree": "d4b46175e320e657eb50ee9a28275c9a32c2f9ff",
@@ -13,7 +13,36 @@
   "releaseState": "blocked_external",
   "current": {
     "id": "RELEASE-BLOCKERS",
-    "summary": "CODE_ACCEPTED / OFFLINE_GATES_PASS：最终 reviewer PASS，P0-P3 无 actionable finding；RELEASE_BLOCKED_EXTERNAL：真实配置、云环境、迁移、真机、备份恢复与提交材料仍缺，RELEASE_READY=0。"
+    "summary": "审计基线 CODE_ACCEPTED；非微信优化提交 cc8bb123db5fa7b4e45f6fdf31956e013a61c634 已通过 Node 20 离线门禁但未重跑独立 reviewer；RELEASE_BLOCKED_EXTERNAL：真实配置、云环境、迁移、真机、备份恢复与提交材料仍缺，RELEASE_READY=0。"
+  },
+  "postAuditOptimization": {
+    "branch": "codex/non-wechat-optimizations-20260824",
+    "head": "cc8bb123db5fa7b4e45f6fdf31956e013a61c634",
+    "tree": "6f27c4c03d8ad4941bab9acfcd9bc664d07cf64b",
+    "scope": "non-wechat, offline-verifiable",
+    "independentReviewerRerun": false,
+    "changes": [
+      "详情读取先做角色与可见性判断，拒绝路径不再读取评价或卖家档案",
+      "存量师傅档案缺少 stats 时订单详情返回 null 口碑而不是异常",
+      "分页合并去除新页内部重复 _id",
+      "共享副本同步只写实际变化文件，并复用母本读取结果"
+    ],
+    "tests": {
+      "node": "20.20.2",
+      "passed": 944,
+      "failed": 0,
+      "suites": 48,
+      "coverage": {
+        "statementsPct": 81.44,
+        "branchesPct": 72.75,
+        "functionsPct": 83.12,
+        "linesPct": 85.53
+      },
+      "lintExit": 0,
+      "syncExit": 0,
+      "preflightPassed": 27,
+      "preflightFailedExternalConfig": 2
+    }
   },
   "next": "由外部负责人在受控环境补真实发布配置和云端验收，执行 T0-09 迁移/回滚/恢复与 T0-10 双机三账号，完成备份恢复及审批/提交材料；全部关闭后由外部 RELEASE-MANIFEST 重新聚合 Go/No-Go。",
   "blockers": [
@@ -315,7 +344,14 @@
     }
   },
   "filesChanged": [
-    "docs/TECHNICAL_REPORT.md",
+    "cloudfunctions/getListings/index.js",
+    "cloudfunctions/getOrders/index.js",
+    "miniprogram/utils/util.js",
+    "scripts/sync-shared.js",
+    "test/getListings.test.js",
+    "test/getOrdersDetail.test.js",
+    "test/util.test.js",
+    "README.md",
     "PROGRESS.json",
     "STATUS.md"
   ]

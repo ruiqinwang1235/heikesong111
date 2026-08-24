@@ -13,7 +13,7 @@
 - **隐私分级**:用户手机号仅在师傅抢单成功后可见,订单池/围观视角一律脱敏;师傅身份证照片仅管理员可见;删号申请 + 180 天历史数据自动脱敏(定时器)
 - **合规设计先行**:平台不碰交易资金(会员制而非抽佣,规避二清);全量用户文本过 `msgSecCheck`、图片过 `mediaCheckAsync` 内容安全
 - **状态机驱动**:订单 `published → accepted → pending_confirm → completed` 全程条件原子流转,超时关单/自动确认由定时器兜底
-- **工程质量**:37 个离线测试文件覆盖业务规则(并发抢单/城市归一化/脱敏/幂等),GitHub Actions CI + 共享代码一致性检查
+- **工程质量**:48 个离线测试套件覆盖业务规则(并发抢单/城市归一化/脱敏/幂等),GitHub Actions CI + 共享代码一致性检查
 
 ## 目录结构
 
@@ -56,7 +56,7 @@ aircon-bang/
 │   ├── requestDeletion          # 申请删除账号数据(隐私合规,幂等)
 │   ├── admin                    # 审核/撤销资格/开通会员/总览/商品下架/删除申请处理(白名单校验)
 │   └── cronTimeout              # 定时器:超时关单/自动确认/180天隐私脱敏/孤儿文件清理/违规处置补偿
-├── test/                        # 离线单元/集成测试(37 个文件,无需云环境)
+├── test/                        # 离线单元/集成测试(48 个套件,无需云环境)
 └── docs/ROLE_ROUTING.md         # 角色路由说明(用户/师傅/管理员)
 ```
 
@@ -69,7 +69,7 @@ npm run lint
 node scripts/preflight.js --check  # 发布前静态门禁,占位配置会明确失败
 ```
 
-改动 `cloudfunctions/_shared/` 后执行 `node scripts/sync-shared.js`,把母本同步到各云函数目录(CI 会校验一致性)。
+改动 `cloudfunctions/_shared/` 后执行 `node scripts/sync-shared.js`,把母本同步到各云函数目录(CI 会校验一致性)；脚本只重写内容实际变化的副本，重复执行不会制造无意义的文件时间戳变更。
 
 ### 发布前预检
 
