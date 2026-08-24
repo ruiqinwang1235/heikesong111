@@ -175,6 +175,14 @@ function digest(value, length = 32) {
   return crypto.createHash('sha256').update(JSON.stringify(stable(value)), 'utf8').digest('hex').slice(0, length)
 }
 
+// Worker dependencies may include user-controlled details in Error message/errMsg/stack.
+// Keep that exception object outside the logging boundary; static codes and correlation
+// fields are sufficient for diagnosis without attempting to recognize arbitrary PII.
+function logFailure(log, msg, errorCode, fields) {
+  if (!log) return
+  log.error(msg, Object.assign({}, fields || {}, { errorCode }))
+}
+
 function makeCheckId(orderId) {
   return digest({ purpose: 'dispute-hold', orderId: String(orderId || '') }, 32)
 }
@@ -245,16 +253,14 @@ async function writeEvent(store, db, payload) {
 async function writeEventObserved(store, db, result, payload, log, fields) {
   try {
     return await writeEvent(store, db, payload)
-  } catch (e) {
+  } catch {
     if (result) result.errors = (Number(result.errors) || 0) + 1
-    if (log) {
-      log.error('invariant event write failed', fields || {
-        checkId: payload.checkId,
-        kind: payload.kind,
-        action: payload.action
-      }, e)
-    }
-    return { failed: true, error: e }
+    logFailure(log, 'invariant event write failed', 'event_write_failed', fields || {
+      checkId: payload.checkId,
+      kind: payload.kind,
+      action: payload.action
+    })
+    return { failed: true }
   }
 }
 
@@ -559,8 +565,8 @@ async function startDbTransaction(db) {
 
 async function rollbackQuietly(tx, log, fields) {
   if (!tx) return
-  try { await tx.rollback() } catch (e) {
-    if (log) log.error('invariant transaction rollback failed', fields || {}, e)
+  try { await tx.rollback() } catch {
+    logFailure(log, 'invariant transaction rollback failed', 'transaction_rollback_failed', fields)
   }
 }
 
@@ -688,8 +694,10 @@ async function processClaimedCheck(db, check, owner, nowMs, log, result) {
     let persisted = null
     try {
       persisted = await getOptionalDoc(db.collection('invariant_checks'), check._id)
-    } catch (readError) {
-      if (log) log.error('invariant failure reread failed', { checkId: check._id, orderId }, readError)
+    } catch {
+      logFailure(log, 'invariant failure reread failed', 'failure_reread_failed', {
+        checkId: check._id, orderId
+      })
     }
     if (isAppliedSuccess(persisted, nowMs)) {
       return {
@@ -753,7 +761,9 @@ async function processClaimedCheck(db, check, owner, nowMs, log, result) {
     if (!released || released.stats.updated !== 1) {
       return { outcome: OUTCOME.SKIPPED, skipped: true }
     }
-    if (log) log.error('invariant check failed, will retry or triage', { checkId: check._id, orderId, attempts }, e)
+    logFailure(log, 'invariant check failed, will retry or triage', 'check_or_repair_failed', {
+      checkId: check._id, orderId, attempts
+    })
     if (eventWriteFailed) {
       return { outcome: OUTCOME.FAILED, failed: true, eventWriteFailed: true }
     }
@@ -999,25 +1009,25 @@ async function claimManualWithTriageEvent(db, check, evidence, result, log) {
     await tx.commit()
     committed = true
     return { won: true, eventId }
-  } catch (e) {
+  } catch {
     if (!committed) await rollbackQuietly(tx, log, { checkId: check._id })
     let persisted = null
     let event = null
     try {
       persisted = await getOptionalDoc(db.collection('invariant_checks'), check._id)
       event = await getOptionalDoc(db.collection('invariant_events'), eventId)
-    } catch (readError) {
-      if (log) log.error('invariant leftover triage reread failed', { checkId: check._id }, readError)
+    } catch {
+      logFailure(log, 'invariant leftover triage reread failed', 'leftover_triage_reread_failed', {
+        checkId: check._id
+      })
     }
     if (persisted && persisted.status === CHECK_STATUS.MANUAL && event) {
       return { won: true, recovered: true, eventId }
     }
     if (result) result.errors = (Number(result.errors) || 0) + 1
-    if (log) {
-      log.error('invariant leftover triage transaction failed', {
-        checkId: check._id, orderId: check.targetId
-      }, e)
-    }
+    logFailure(log, 'invariant leftover triage transaction failed', 'leftover_triage_transaction_failed', {
+      checkId: check._id, orderId: check.targetId
+    })
     return { won: false, failed: true }
   }
 }
@@ -1060,12 +1070,12 @@ async function triageUnclaimedSeeded(db, result, nowMs, workBudget, opts) {
       if (!runGuard(result)) break
       try {
         holdOk = await ensureHoldOnRoot(db, check.targetId)
-      } catch (e) {
+      } catch {
         result.failed++
         result.errors = (Number(result.errors) || 0) + 1
-        if (log) log.error('invariant ensureHold failed during leftover triage', {
+        logFailure(log, 'invariant ensureHold failed during leftover triage', 'ensure_hold_failed', {
           checkId, orderId: check.targetId
-        }, e)
+        })
         continue
       }
       if (!runGuard(result)) break
@@ -1159,9 +1169,9 @@ async function runWorker(opts) {
       state.openCursor = saved.openCursor || null
       state.heldCursor = saved.heldCursor || null
     }
-  } catch (e) {
+  } catch {
     result.errors++
-    if (log) log.error('invariant worker state read failed, will retry saved cursors next run', {}, e)
+    logFailure(log, 'invariant worker state read failed, will retry saved cursors next run', 'worker_state_read_failed')
     return result
   }
   result.openCursor = state.openCursor
@@ -1216,9 +1226,9 @@ async function runWorker(opts) {
     result.openCursor = openCursor
     result.heldCursor = heldCursor
     await persistProgress(db, result, nowMs, { openBacklog, heldBacklog })
-  } catch (e) {
+  } catch {
     result.errors++
-    if (log) log.error('invariant worker run failed', {}, e)
+    logFailure(log, 'invariant worker run failed', 'worker_run_failed')
   }
   return result
 }

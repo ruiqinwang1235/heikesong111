@@ -39,6 +39,19 @@ async function runWorker(fx, event = TIMER, context = {}) {
   }
 }
 
+function expectNoSensitiveValues(value, sensitiveValues, seen = new Set()) {
+  if (typeof value === 'string') {
+    for (const sensitive of sensitiveValues) expect(value).not.toContain(sensitive)
+    return
+  }
+  if (!value || typeof value !== 'object' || seen.has(value)) return
+  seen.add(value)
+  for (const [key, nested] of Object.entries(value)) {
+    expectNoSensitiveValues(key, sensitiveValues, seen)
+    expectNoSensitiveValues(nested, sensitiveValues, seen)
+  }
+}
+
 beforeAll(() => { jest.useFakeTimers({ now: NOW, doNotFake: ['nextTick', 'setImmediate'] }) })
 afterAll(() => { jest.useRealTimers() })
 afterEach(() => {
@@ -263,8 +276,16 @@ describe('租约与并发 claim', () => {
 })
 
 describe('故障注入与转人工', () => {
-  test('真实 worker 事务异常只进脱敏日志,持久化机器码且下轮幂等恢复', async () => {
-    const sensitiveError = new Error('raw-user-openid-sentinel|13800138000|用户地址')
+  test('真实 worker 事务异常 fail-closed 丢弃不可信详情,保留机器码并幂等恢复', async () => {
+    const sentinel = 'INVARIANT-PII-SENTINEL-20260824-7c91'
+    const phone = '13800138000'
+    const address = '山东省青岛市市南区香港中路123号海景花园8号楼2单元1802室'
+    const openid = 'oAbCdEfGhIjKlMnOpQrStUvWxYz1'
+    const sensitiveValues = [sentinel, phone, address, openid]
+    const sensitiveDetails = sensitiveValues.join('|')
+    const sensitiveError = new Error(`message:${sensitiveDetails}`)
+    sensitiveError.errMsg = `errMsg:${sensitiveDetails}`
+    sensitiveError.stack = `stack:${sensitiveDetails}`
     const fx = {
       orders: [{ _id: 'o1', status: 'accepted', disputeHold: true }],
       complaints: []
@@ -291,14 +312,20 @@ describe('故障注入与转人工', () => {
       expect(check.evidence.rule).toBe('check_or_repair_failed')
       expect(fx.invariant_events.filter(event => event.action === 'check_or_repair_failed')).toHaveLength(1)
 
-      const failedPersistence = JSON.stringify({
-        checks: fx.invariant_checks,
-        events: fx.invariant_events
+      expectNoSensitiveValues(fx, sensitiveValues)
+
+      const logged = errSpy.mock.calls.map(call => JSON.parse(String(call[0])))
+      expectNoSensitiveValues(logged, sensitiveValues)
+      const failureLog = logged.find(line => line.msg === 'invariant check failed, will retry or triage')
+      expect(failureLog).toMatchObject({
+        level: 'error',
+        fn: 'invariantWorker',
+        errorCode: 'check_or_repair_failed',
+        checkId: check._id,
+        orderId: 'o1',
+        attempts: 1
       })
-      expect(failedPersistence).not.toContain('raw-user-openid-sentinel')
-      expect(failedPersistence).not.toContain('13800138000')
-      expect(failedPersistence).not.toContain('用户地址')
-      expect(failedPersistence).not.toMatch(/1[3-9]\d{9}/)
+      expect(failureLog.err).toBeUndefined()
 
       delete global.__failUpdate
       jest.setSystemTime(NOW + 31 * 1000)
@@ -314,11 +341,8 @@ describe('故障注入与转人工', () => {
       expect(third.result.claimed).toBe(0)
       expect(fx.invariant_events.map(event => event._id)).toEqual(eventIds)
       expect(new Set(eventIds).size).toBe(eventIds.length)
-
-      const logged = errSpy.mock.calls.map(call => String(call[0])).join('\n')
-      expect(logged).toContain('raw-user-openid-sentinel')
-      expect(logged).toContain('[REDACTED:phone]')
-      expect(logged).not.toContain('13800138000')
+      expectNoSensitiveValues(fx, sensitiveValues)
+      expectNoSensitiveValues(errSpy.mock.calls, sensitiveValues)
     } finally {
       errSpy.mockRestore()
       jest.setSystemTime(NOW)
