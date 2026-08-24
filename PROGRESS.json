@@ -64,7 +64,7 @@
     ],
     "nonWechatMaintenance": [
       "独立复核 0905651..2e666be 增量并锁定 commit/tree",
-      "观察下一次普通 main push 的 Actions 自动触发行为",
+      "诊断普通 main push 不自动触发 Actions 的原因；修复前推送后手动运行 test",
       "将 Jest 29 / ESLint 8 大版本迁移作为独立非阻塞任务"
     ]
   },
