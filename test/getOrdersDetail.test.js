@@ -92,6 +92,29 @@ describe('detail 权限四分支', () => {
     const r = await callDetail('user-1', 'no-such-order')
     expect(r.ok).toBe(false)
   })
+
+  test('无权查看时先拒绝,不读取仅订单双方可见的评价', async () => {
+    jest.resetModules()
+    const order = JSON.parse(JSON.stringify(ORDER_ACCEPTED))
+    order.reviewed = true
+    global.__mockDb = fakeDb({
+      orders: [order],
+      masters: JSON.parse(JSON.stringify(MASTERS)),
+      reviews: [{ _id: 'o-accepted', orderId: 'o-accepted', content: '私密评价' }]
+    })
+    global.__mockCtx = { OPENID: 'stranger-1' }
+    global.__failGet = (name) => name === 'reviews'
+    try {
+      const { main } = require('../cloudfunctions/getOrders/index')
+      const r = await main({ action: 'detail', orderId: 'o-accepted' })
+      expect(r.ok).toBe(false)
+      expect(r.data).toBeUndefined()
+    } finally {
+      delete global.__mockDb
+      delete global.__mockCtx
+      delete global.__failGet
+    }
+  })
 })
 
 describe('viewer 会员状态随详情下发', () => {
@@ -171,5 +194,24 @@ describe('detail 并行取评价与师傅口碑', () => {
     expect(r.role).toBe('user')
     expect(r.review).toEqual({ _id: 'o-accepted', orderId: 'o-accepted', stars: 5, content: '很给力' })
     expect(r.masterStats).toEqual({ done: 8, reviewCount: 5, totalStars: 24 })
+  })
+
+  test('存量师傅档案缺少 stats 时详情仍可用,口碑返回 null', async () => {
+    jest.resetModules()
+    global.__mockDb = fakeDb({
+      orders: [JSON.parse(JSON.stringify(ORDER_ACCEPTED))],
+      masters: [{ _id: 'm1', openid: 'master-1', status: 'approved' }],
+      reviews: []
+    })
+    global.__mockCtx = { OPENID: 'user-1' }
+    try {
+      const { main } = require('../cloudfunctions/getOrders/index')
+      const r = await main({ action: 'detail', orderId: 'o-accepted' })
+      expect(r.ok).toBe(true)
+      expect(r.masterStats).toBeNull()
+    } finally {
+      delete global.__mockDb
+      delete global.__mockCtx
+    }
   })
 })

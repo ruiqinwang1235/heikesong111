@@ -159,6 +159,18 @@ describe('detail 详情按角色分层', () => {
     expect(r.ok).toBe(false)
     expect(r.msg).toContain('不存在或已删除')
   })
+
+  test('围观者访问不可见商品时先拒绝,不读取卖家档案', async () => {
+    const fx = fixtures({ listings: [listing({ status: LISTING_STATUS.OFF_SHELF })] })
+    global.__failGet = (name) => name === 'masters'
+    try {
+      const r = await call('detail', { listingId: 'l1' }, fx)
+      expect(r.ok).toBe(false)
+      expect(r.msg).toContain('下架')
+    } finally {
+      delete global.__failGet
+    }
+  })
 })
 
 describe('contact 取号(评审:双复查 + 原子日限频 + 响应外无电话)', () => {

@@ -118,18 +118,20 @@ const actions = {
     const isOwner = order.userOpenid === openid
     const isMaster = order.masterOpenid === openid
 
-    // 评价与师傅口碑互不依赖,并行取:详情页冷启动少一次串行往返
-    const [reviewRes, masterRes] = await Promise.all([
-      order.reviewed ? db.collection('reviews').where({ orderId }).get() : Promise.resolve(null),
-      (isOwner || isMaster) && order.masterOpenid
-        ? db.collection('masters').where({ openid: order.masterOpenid }).get() : Promise.resolve(null)
-    ])
-    const review = reviewRes ? (reviewRes.data[0] || null) : null
-
     if (isOwner || isMaster) {
+      // 仅订单双方需要评价与师傅口碑;通过权限判断后再并行读取,
+      // 避免拒绝路径读取无关的私有集合或被其故障拖累。
+      const [reviewRes, masterRes] = await Promise.all([
+        order.reviewed ? db.collection('reviews').where({ orderId }).get() : Promise.resolve(null),
+        order.masterOpenid
+          ? db.collection('masters').where({ openid: order.masterOpenid }).get() : Promise.resolve(null)
+      ])
+      const review = reviewRes ? (reviewRes.data[0] || null) : null
       // 给用户看师傅的累计口碑
       const m = masterRes && masterRes.data[0]
-      const masterStats = m ? { done: m.stats.done, reviewCount: m.stats.reviewCount, totalStars: m.stats.totalStars } : null
+      const masterStats = m && m.stats
+        ? { done: m.stats.done, reviewCount: m.stats.reviewCount, totalStars: m.stats.totalStars }
+        : null
       return { ok: true, data: await withTempPhotoURLs(order), role: isOwner ? 'user' : 'master', review, masterStats }
     }
 

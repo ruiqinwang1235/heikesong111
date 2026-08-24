@@ -121,6 +121,16 @@ const actions = {
     if (!listing) return bad('商品不存在或已删除')
 
     const isOwner = listing.sellerOpenid === openid
+    if (!isOwner) {
+      if (listing.deleting) return bad('商品不存在或已删除')
+      if (listing.status !== LISTING_STATUS.ON_SALE && listing.status !== LISTING_STATUS.SOLD) {
+        return bad('该商品已下架')
+      }
+      if (!moderation.isPublicApproved(listing, moderation.TARGET_TYPE.LISTING)) {
+        return bad('该商品正在审核或暂不可见')
+      }
+    }
+
     // 卖家认证标识实时派生:资格被撤销后,已售商品也不再显示"平台认证师傅"
     const seller = (await db.collection('masters').where({ openid: listing.sellerOpenid }).get()).data[0]
     const sellerVerified = !!(seller && seller.status === 'approved')
@@ -132,11 +142,6 @@ const actions = {
       const data = await withTempPhotoURLs(pick(listing, DETAIL_OWNER_FIELDS))
       return { ok: true, data, isOwner: true, sellerVerified, sellerStats, sellerAvatar: await sellerAvatarUrl(seller, { restricted: true }) }
     }
-    if (listing.deleting) return bad('商品不存在或已删除')
-    if (listing.status !== LISTING_STATUS.ON_SALE && listing.status !== LISTING_STATUS.SOLD) {
-      return bad('该商品已下架')
-    }
-    if (!moderation.isPublicApproved(listing, moderation.TARGET_TYPE.LISTING)) return bad('该商品正在审核或暂不可见')
     const data = await withTempPhotoURLs(pick(listing, DETAIL_PUBLIC_FIELDS), { strict: true })
     return { ok: true, data, isOwner: false, sellerVerified, sellerStats, sellerAvatar: await sellerAvatarUrl(seller) }
   },

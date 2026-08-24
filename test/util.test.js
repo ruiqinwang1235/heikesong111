@@ -63,6 +63,11 @@ describe('mergeById 分页去重', () => {
     expect(mergeById([], [a])).toEqual([a])
     expect(mergeById([a], [])).toEqual([a])
   })
+
+  test('新页内部重复 _id 也只保留首次出现的记录', () => {
+    expect(mergeById([a], [b, { _id: 'b', changed: true }, c, { _id: 'c' }]))
+      .toEqual([a, b, c])
+  })
 })
 
 describe('relTime', () => {

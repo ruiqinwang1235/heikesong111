@@ -85,7 +85,13 @@ function isValidPhone(p) { return /^1[3-9]\d{9}$/.test(p) }
 // 分页追加按 _id 去重:翻页期间订单状态变化会造成偏移漂移
 function mergeById(oldList, newList) {
   const seen = new Set(oldList.map(o => o._id))
-  return oldList.concat(newList.filter(o => !seen.has(o._id)))
+  const merged = oldList.slice()
+  for (const item of newList) {
+    if (seen.has(item._id)) continue
+    seen.add(item._id)
+    merged.push(item)
+  }
+  return merged
 }
 
 // 上传 cloudPath 的扩展名:从临时文件路径派生,白名单 jpg/jpeg/png

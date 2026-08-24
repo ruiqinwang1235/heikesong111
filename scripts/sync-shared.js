@@ -39,25 +39,29 @@ const MAP = {
 function forEachCopy(fn) {
   for (const [file, targets] of Object.entries(MAP)) {
     const master = path.join(ROOT, '_shared', file)
-    for (const t of targets) fn(master, path.join(ROOT, t, file), file, t)
+    const source = fs.readFileSync(master)
+    for (const t of targets) fn(path.join(ROOT, t, file), file, t, source)
   }
 }
 
 function sync() {
-  let count = 0
-  forEachCopy((master, copy, file, t) => {
-    fs.writeFileSync(copy, fs.readFileSync(master))
+  let checked = 0
+  let updated = 0
+  forEachCopy((copy, file, t, source) => {
+    checked++
+    if (fs.existsSync(copy) && fs.readFileSync(copy).equals(source)) return
+    fs.writeFileSync(copy, source)
     console.log(`synced ${file} -> ${t}/`)
-    count++
+    updated++
   })
-  console.log(`done, ${count} copies updated. 记得在开发者工具重新上传受影响的云函数。`)
+  console.log(`done, ${updated}/${checked} copies updated. 记得在开发者工具重新上传受影响的云函数。`)
 }
 
 function check() {
   const drift = []
-  forEachCopy((master, copy, file, t) => {
+  forEachCopy((copy, file, t, source) => {
     const same = fs.existsSync(copy) &&
-      fs.readFileSync(copy, 'utf8') === fs.readFileSync(master, 'utf8')
+      fs.readFileSync(copy).equals(source)
     if (!same) drift.push(`${t}/${file}`)
   })
   if (drift.length) {
