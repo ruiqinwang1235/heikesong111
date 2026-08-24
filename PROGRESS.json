@@ -26,7 +26,7 @@
       "存量师傅档案缺少 stats 时订单详情返回 null 口碑而不是异常",
       "分页合并去除新页内部重复 _id",
       "共享副本同步只写实际变化文件，并复用母本读取结果",
-      "GitHub Actions 同时监听 master 与新仓库默认 main 分支"
+      "GitHub Actions 同时监听 master 与新仓库默认 main 分支，并支持手动重跑"
     ],
     "tests": {
       "node": "20.20.2",
