@@ -114,13 +114,43 @@ function chunkIds(ids, size) {
   return out
 }
 
-async function updateTicket(db, ticketId, data, rawOpenid) {
+function ticketLeaseFilter(ticket) {
+  if (!ticket || !ticket._id || ticket.status !== DELETION_STATUS.RUNNING ||
+    !ticket.leaseToken || ticket.policyVersion !== MATRIX_VERSION) return null
+  return {
+    _id: ticket._id,
+    status: DELETION_STATUS.RUNNING,
+    leaseToken: ticket.leaseToken,
+    policyVersion: MATRIX_VERSION
+  }
+}
+
+async function ownsTicketLease(db, ticket) {
+  const filter = ticketLeaseFilter(ticket)
+  if (!filter) return false
+  const rows = (await db.collection('deletion_requests').where(filter).limit(1).get()).data || []
+  return rows.length === 1
+}
+
+async function updateTicket(db, ticket, data, rawOpenid) {
+  const filter = ticketLeaseFilter(ticket)
+  if (!filter) return false
   const payload = Object.assign({}, data)
   if (payload.cursor) payload.cursor = sanitizeCursor(payload.cursor, rawOpenid)
   if (payload.processedTargets) {
     payload.processedTargets = sanitizeProcessedTargets(payload.processedTargets, rawOpenid)
   }
-  await db.collection('deletion_requests').doc(ticketId).update({ data: payload })
+  const result = await db.collection('deletion_requests').where(filter).update({ data: payload })
+  return !!(result && result.stats && result.stats.updated === 1)
+}
+
+const LOST_LEASE_CODE = 'DELETION_LEASE_LOST'
+
+function lostLeaseError(ticket) {
+  const err = new Error('deletion ticket lease lost')
+  err.code = LOST_LEASE_CODE
+  err.ticketId = ticket && ticket._id
+  return err
 }
 
 async function writeLedger(db, event) {
@@ -1256,14 +1286,18 @@ async function applyAction(deps, ticket, target, subjectId, step, rows, failedFi
         else failedFiles.push({ tag: 'users.remove', count: 1 })
       }
     } else if (step.action === 'scrub_ticket') {
-      await db.collection('deletion_requests').doc(row._id).update({
-        data: { openid: '', operator: row.operator ? subjectId : '', lastRunBy: row.lastRunBy ? subjectId : '' }
-      })
+      const data = {
+        openid: '',
+        operator: row.operator ? subjectId : '',
+        lastRunBy: row.lastRunBy ? subjectId : ''
+      }
+      if (row._id === ticket._id) await deps.persist(data)
+      else await db.collection('deletion_requests').doc(row._id).update({ data })
       summary.ticketsScrubbed++
     } else if (step.action === 'scrub_ticket_actor') {
-      await db.collection('deletion_requests').doc(row._id).update({
-        data: setPathData(step.field, subjectId)
-      })
+      const data = setPathData(step.field, subjectId)
+      if (row._id === ticket._id) await deps.persist(data)
+      else await db.collection('deletion_requests').doc(row._id).update({ data })
       summary.ticketsScrubbed++
     }
     lastHandledId = row._id
@@ -1338,30 +1372,32 @@ async function residualScan(db, target, options) {
 }
 
 async function claimTicket(db, ticket, now, leaseMs, owner) {
+  if (ticket.policyVersion != null && Number(ticket.policyVersion) > MATRIX_VERSION) return null
   const token = 'lease_' + nowMs(now) + '_' + Math.random().toString(36).slice(2, 10)
   const leaseExpiresAt = new Date(nowMs(now) + leaseMs)
   const base = {
     status: DELETION_STATUS.RUNNING,
     leaseOwner: owner,
     leaseToken: token,
-    leaseExpiresAt
+    leaseExpiresAt,
+    policyVersion: MATRIX_VERSION
   }
+  const claimWhere = { _id: ticket._id, status: ticket.status }
+  // 缺失/旧 policyVersion 只在领取迁移入口升级;领取时必须确认候选版本未变。
+  claimWhere.policyVersion = ticket.policyVersion === undefined
+    ? db.command.exists(false)
+    : ticket.policyVersion
   if (ticket.status === DELETION_STATUS.RUNNING) {
     if (!leaseExpired(ticket, now)) return null
-    const res = await db.collection('deletion_requests').where({
-      _id: ticket._id,
-      status: DELETION_STATUS.RUNNING,
-      leaseToken: ticket.leaseToken || ''
-    }).update({ data: base })
-    if (!res.stats.updated) return null
-  } else {
-    const res = await db.collection('deletion_requests').where({
-      _id: ticket._id,
-      status: ticket.status
-    }).update({ data: base })
-    if (!res.stats.updated) return null
+    claimWhere.leaseToken = ticket.leaseToken || ''
   }
-  return Object.assign({}, ticket, base)
+  const res = await db.collection('deletion_requests').where(claimWhere).update({ data: base })
+  if (!res.stats.updated) return null
+  // 迁移/领取可能建立在旧候选快照上;处理必须使用写后数据库中的最新工单内容。
+  const claimed = (await db.collection('deletion_requests').doc(ticket._id).get()).data
+  if (!claimed || claimed.status !== DELETION_STATUS.RUNNING ||
+    claimed.leaseToken !== token || claimed.policyVersion !== MATRIX_VERSION) return null
+  return claimed
 }
 
 async function pickTickets(db, now, limit) {
@@ -1433,12 +1469,16 @@ function nextScanIndex(ticket) {
   return idx < 0 ? 0 : idx
 }
 
-async function processTicket(deps, ticket, budgetState) {
+async function processClaimedTicket(deps, ticket, budgetState) {
   const { db, now, deleteFilesStrict, log, options } = deps
   const logger = log || noopLog()
   const failedFiles = []
   let persistOpenid = ticket.openid || null
-  const persist = (data) => updateTicket(db, ticket._id, data, persistOpenid)
+  const persist = async (data) => {
+    if (!(await updateTicket(db, ticket, data, persistOpenid))) throw lostLeaseError(ticket)
+  }
+  // processTicket 也可能由恢复路径直接调用;入口先 fencing,阻止 stale invocation 继续写。
+  if (!(await ownsTicketLease(db, ticket))) throw lostLeaseError(ticket)
   const resolved = await resolveTarget(db, ticket, budgetState)
   if (resolved.sanitizeTarget) persistOpenid = resolved.sanitizeTarget
   if (resolved.continued) {
@@ -1566,7 +1606,7 @@ async function processTicket(deps, ticket, budgetState) {
         continue
       }
       const appliedPending = await applyAction(
-        { db, deleteFilesStrict, deletedFiles, reservedFiles, budgetState, afterId, step },
+        { db, deleteFilesStrict, deletedFiles, reservedFiles, budgetState, afterId, step, persist },
         ticket, target, subjectId, step, [cont.row], failedFiles
       )
       batches += 1
@@ -1607,7 +1647,7 @@ async function processTicket(deps, ticket, budgetState) {
 
     chargeRead(budgetState, 1, 'identity-page')
     const applied = await applyAction(
-      { db, deleteFilesStrict, deletedFiles, reservedFiles, budgetState, afterId, step },
+      { db, deleteFilesStrict, deletedFiles, reservedFiles, budgetState, afterId, step, persist },
       ticket, target, subjectId, step, page.rows, failedFiles
     )
     const handled = applied && typeof applied.handled === 'number' ? applied.handled : applied
@@ -1868,6 +1908,19 @@ async function processTicket(deps, ticket, budgetState) {
   return { status: DELETION_STATUS.EXECUTED, batches }
 }
 
+async function processTicket(deps, ticket, budgetState) {
+  try {
+    return await processClaimedTicket(deps, ticket, budgetState)
+  } catch (err) {
+    if (!err || err.code !== LOST_LEASE_CODE) throw err
+    return {
+      status: ticket && ticket.status,
+      lostLease: true,
+      staleInvocation: true
+    }
+  }
+}
+
 async function runDeletionPhase(deps) {
   const options = Object.assign({}, DEFAULTS, (deps && deps.options) || {})
   const db = deps.db
@@ -1897,9 +1950,11 @@ async function runDeletionPhase(deps) {
         options
       }, claimed, budgetState)
       counters.deletionBatches += result.batches || 0
-      if (result.status === DELETION_STATUS.EXECUTED) counters.deletionExecuted++
-      else if (result.blocked) counters.deletionBlocked++
-      else counters.deletionRetry++
+      if (!result.lostLease) {
+        if (result.status === DELETION_STATUS.EXECUTED) counters.deletionExecuted++
+        else if (result.blocked) counters.deletionBlocked++
+        else counters.deletionRetry++
+      }
       if (budgetState.left <= 0) break
     }
   } catch (e) {

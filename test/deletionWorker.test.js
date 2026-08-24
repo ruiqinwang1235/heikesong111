@@ -4,6 +4,7 @@ const { prepareSubject, writeEscrowRecord } = require('../cloudfunctions/_shared
 const { listTicketChain } = require('../cloudfunctions/_shared/auditLedger')
 const {
   runDeletionPhase,
+  processTicket,
   residualScan,
   findBlockers,
   pageBy,
@@ -52,6 +53,7 @@ function baseFx(over = {}) {
       _id: TICKET,
       subjectId: null,
       status: 'open',
+      policyVersion: MATRIX_VERSION,
       createdAt: new Date(),
       cursor: { scanKey: null, afterId: null },
       progress: { batchSeq: 0 }
@@ -2274,6 +2276,130 @@ describe('可恢复游标不含原始 OPENID/fileID', () => {
 })
 
 describe('覆盖恢复与边界契约', () => {
+  describe('processTicket lease/version fencing', () => {
+    function directDeps(db) {
+      return {
+        db,
+        now: new Date('2026-08-22T00:00:00Z'),
+        deleteFilesStrict: async () => {},
+        log: { info() {}, warn() {}, error() {} },
+        options: { batchSize: 10, ticketLimit: 1, docBudget: 20, leaseMs: 60 * 1000 }
+      }
+    }
+
+    function budget(left = 20) {
+      return { left, spent: 0, byKind: {} }
+    }
+
+    test('stale v3 invocation 不覆盖 executed v4 工单的新 lease/summary/execution', async () => {
+      const current = {
+        _id: TICKET,
+        openid: '',
+        subjectId: 'sub-current',
+        status: 'executed',
+        policyVersion: MATRIX_VERSION,
+        leaseOwner: 'new-worker',
+        leaseToken: 'lease-new',
+        leaseExpiresAt: new Date('2026-08-22T00:05:00Z'),
+        cursor: { scanKey: null, afterId: null },
+        failedOps: [],
+        nextRetryAt: new Date('2026-08-22T00:10:00Z'),
+        summary: { policyVersion: MATRIX_VERSION, source: 'v4-summary' },
+        execution: { policyVersion: MATRIX_VERSION, source: 'v4-execution' }
+      }
+      const fx = baseFx({ users: [], deletion_requests: [current] })
+      const before = structuredClone(fx.deletion_requests[0])
+      const stale = Object.assign({}, structuredClone(current), {
+        openid: TARGET,
+        status: 'running',
+        policyVersion: 3,
+        leaseOwner: 'old-worker',
+        leaseToken: 'lease-old',
+        summary: { policyVersion: 3, source: 'v3-summary' },
+        execution: { policyVersion: 3, source: 'v3-execution' }
+      })
+
+      const result = await processTicket(directDeps(fakeDb(fx)), stale, budget())
+
+      expect(result).toMatchObject({ lostLease: true, staleInvocation: true })
+      expect(fx.deletion_requests[0]).toEqual(before)
+      expect(fx.audit_ledger).toEqual([])
+    })
+
+    test('同版本旧 lease 不能与新 lease 竞争持久化', async () => {
+      const current = {
+        _id: TICKET,
+        openid: TARGET,
+        status: 'running',
+        policyVersion: MATRIX_VERSION,
+        leaseOwner: 'old-worker',
+        leaseToken: 'lease-old',
+        leaseExpiresAt: new Date('2026-08-22T00:05:00Z'),
+        cursor: { scanKey: null, afterId: null },
+        summary: { source: 'old-lease' },
+        execution: { source: 'old-execution' }
+      }
+      const fx = baseFx({ users: [], deletion_requests: [current] })
+      const stale = structuredClone(current)
+      let persistAttempts = 0
+      let expected
+      global.__forceUpdateMiss = (name, filter) => {
+        if (name !== 'deletion_requests' || filter.leaseToken !== 'lease-old') return false
+        persistAttempts += 1
+        if (persistAttempts !== 2) return false
+        Object.assign(fx.deletion_requests[0], {
+          leaseOwner: 'new-worker',
+          leaseToken: 'lease-new',
+          leaseExpiresAt: new Date('2026-08-22T00:06:00Z'),
+          cursor: { scanKey: 'new-worker', afterId: 'new-cursor' },
+          summary: { source: 'new-lease' },
+          execution: { source: 'new-execution' }
+        })
+        expected = structuredClone(fx.deletion_requests[0])
+        return true
+      }
+
+      let result
+      try {
+        result = await processTicket(directDeps(fakeDb(fx)), stale, budget())
+      } finally {
+        delete global.__forceUpdateMiss
+      }
+
+      expect(persistAttempts).toBe(2)
+      expect(result).toMatchObject({ lostLease: true, staleInvocation: true })
+      expect(fx.deletion_requests[0]).toEqual(expected)
+    })
+
+    test('当前 v4 lease 可以合法持久化 retry 并释放自己的 token', async () => {
+      const current = {
+        _id: TICKET,
+        openid: TARGET,
+        status: 'running',
+        policyVersion: MATRIX_VERSION,
+        leaseOwner: 'current-worker',
+        leaseToken: 'lease-current',
+        leaseExpiresAt: new Date('2026-08-22T00:05:00Z'),
+        cursor: { scanKey: null, afterId: null },
+        summary: { source: 'current-lease' },
+        processedTargets: { orders: [], listings: [], masters: [] }
+      }
+      const fx = baseFx({ users: [], deletion_requests: [current] })
+
+      const result = await processTicket(directDeps(fakeDb(fx)), structuredClone(current), budget(0))
+
+      expect(result).toMatchObject({ status: 'pending_retry', continued: true, blockersScan: true })
+      expect(fx.deletion_requests[0]).toMatchObject({
+        status: 'pending_retry',
+        policyVersion: MATRIX_VERSION,
+        leaseToken: '',
+        leaseExpiresAt: new Date(0),
+        summary: { source: 'current-lease' }
+      })
+      expect(fx.deletion_requests[0].cursor).toMatchObject({ phase: 'blockers', scanKey: 'blockers' })
+    })
+  })
+
   test('处置矩阵逐类执行 upload/contact/master-order/complaint/member/audit actor,cleanupPending 文件保留', async () => {
     const ordinaryUpload = 'cloud://env/uploads/' + TARGET + '/ordinary.jpg'
     const mediaReserved = 'cloud://env/uploads/' + TARGET + '/media-reserved.jpg'
@@ -2808,10 +2934,43 @@ describe('覆盖恢复与边界契约', () => {
     expect(future.deletion_requests[0].status).toBe('executed')
   })
 
-  test('无 subjectId 的 legacy openid 工单仍迁移完成且不把原值留在可恢复状态', async () => {
+  test('缺失版本迁移不会覆盖并发写入的更高版本工单', async () => {
+    const fx = baseFx({ users: [] })
+    delete fx.deletion_requests[0].policyVersion
+    let raced = false
+    let expected
+    global.__forceUpdateMiss = (name, filter) => {
+      if (raced || name !== 'deletion_requests' ||
+        !filter.policyVersion || filter.policyVersion.__cmd !== 'exists') return false
+      raced = true
+      Object.assign(fx.deletion_requests[0], {
+        policyVersion: MATRIX_VERSION + 1,
+        leaseOwner: 'future-worker',
+        leaseToken: 'lease-future',
+        summary: { source: 'future-summary' },
+        execution: { source: 'future-execution' }
+      })
+      expected = structuredClone(fx.deletion_requests[0])
+      return false
+    }
+
+    let result
+    try {
+      result = await runPhase(fx)
+    } finally {
+      delete global.__forceUpdateMiss
+    }
+
+    expect(raced).toBe(true)
+    expect(result.res.counters.deletionTicketsClaimed).toBe(0)
+    expect(fx.deletion_requests[0]).toEqual(expected)
+  })
+
+  test('无 subjectId 的 v3 legacy openid 工单仍迁移完成且不把原值留在可恢复状态', async () => {
     const fx = baseFx({ users: [] })
     fx.deletion_requests[0].openid = TARGET
     fx.deletion_requests[0].subjectId = null
+    fx.deletion_requests[0].policyVersion = MATRIX_VERSION - 1
 
     let rounds = 0
     while (fx.deletion_requests[0].status !== 'executed' && rounds < 20) {
@@ -2820,6 +2979,7 @@ describe('覆盖恢复与边界契约', () => {
     }
 
     expect(fx.deletion_requests[0].status).toBe('executed')
+    expect(fx.deletion_requests[0].policyVersion).toBe(MATRIX_VERSION)
     expect(fx.deletion_requests[0].openid).toBe('')
     assertPersistedTicketClean(fx.deletion_requests[0], TARGET)
     expect(JSON.stringify(fx.audit_ledger)).not.toContain(TARGET)

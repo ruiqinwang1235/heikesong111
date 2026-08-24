@@ -1,6 +1,6 @@
 // 极简内存数据库,模拟 wx-server-sdk 的 db 链式调用(仅覆盖被测云函数用到的路径)
 // fixtures: { 集合名: [文档, ...] }
-// - where 支持浅层等值 + in/neq/gt/lt 命令
+// - where 支持浅层等值 + in/neq/gt/lt/exists 命令
 // - add 强制 _id 唯一(幂等写入模式依赖这一点,与真库行为一致)
 // - update 支持 inc 命令与 'stats.done' 式点号路径
 function fakeDb(fixtures, state) {
@@ -15,6 +15,7 @@ function fakeDb(fixtures, state) {
     neq: (v) => ({ __cmd: 'neq', v }),
     gt: (v) => ({ __cmd: 'gt', v }),
     lt: (v) => ({ __cmd: 'lt', v }),
+    exists: (v) => ({ __cmd: 'exists', v }),
     inc: (v) => ({ __cmd: 'inc', v }),
     pull: (v) => ({ __cmd: 'pull', v })
   }
@@ -38,6 +39,7 @@ function fakeDb(fixtures, state) {
     if (v && v.__cmd === 'neq') return actual !== v.v
     if (v && v.__cmd === 'gt') return actual > v.v
     if (v && v.__cmd === 'lt') return actual < v.v
+    if (v && v.__cmd === 'exists') return (actual !== undefined) === v.v
     return valEq(actual, v)
   })
   const applyUpdate = (row, data) => {

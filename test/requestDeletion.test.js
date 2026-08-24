@@ -1,6 +1,7 @@
 // 删除申请:随机工单 ID、伪名主体、密钥缺失 fail-closed、不把 OPENID 写入新工单
 const { fakeDb } = require('./stubs/fakeDb')
 const { prepareSubject } = require('../cloudfunctions/_shared/keyEscrow')
+const { MATRIX_VERSION } = require('../cloudfunctions/_shared/deletionMatrix')
 
 const KEY = 't006-deletion-pseudonym-key-32bytes!'
 const U = 'user-x'
@@ -40,6 +41,7 @@ describe('requestDeletion 随机工单与伪名主体', () => {
     expect(ticket.openid).toBeUndefined()
     expect(ticket.subjectId).toMatch(/^sub_v1_[a-f0-9]{64}$/)
     expect(ticket.status).toBe('open')
+    expect(ticket.policyVersion).toBe(MATRIX_VERSION)
     expect(fx.key_escrow).toHaveLength(1)
     expect(JSON.stringify(fx.key_escrow[0])).not.toContain(U)
     expect(fx.audit_ledger).toHaveLength(1)

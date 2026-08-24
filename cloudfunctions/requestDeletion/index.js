@@ -5,7 +5,9 @@ const cloud = require('wx-server-sdk')
 cloud.init({ env: cloud.DYNAMIC_CURRENT_ENV })
 const db = cloud.database()
 
-const { ACTIVE_DELETION_STATUSES, LEDGER_ACTION, LEDGER_DECISION, LEDGER_REASON } = require('./deletionMatrix')
+const {
+  MATRIX_VERSION, ACTIVE_DELETION_STATUSES, LEDGER_ACTION, LEDGER_DECISION, LEDGER_REASON
+} = require('./deletionMatrix')
 const { prepareSubject, writeEscrowRecord } = require('./keyEscrow')
 const { appendLedger } = require('./auditLedger')
 const log = require('./logger')('requestDeletion')
@@ -60,6 +62,7 @@ exports.main = async () => {
       isMaster,
       isAdmin,
       status: 'open',
+      policyVersion: MATRIX_VERSION,
       createdAt: db.serverDate(),
       cursor: { scanKey: null, afterId: null },
       progress: { batchSeq: 0 }
