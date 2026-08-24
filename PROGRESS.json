@@ -4,7 +4,7 @@
   "title": "Aircon Bang 最终报告与状态收口",
   "role": "reviewer",
   "state": "blocked",
-  "updatedAt": "2026-08-24T06:52:49.898Z",
+  "updatedAt": "2026-08-24T15:17:58.1923465+08:00",
   "branch": "codex/rework-integration-20260824",
   "head": "0905651a5b652b173eddbfea707989e99d5ed290",
   "auditedTree": "d4b46175e320e657eb50ee9a28275c9a32c2f9ff",
@@ -13,7 +13,7 @@
   "releaseState": "blocked_external",
   "current": {
     "id": "RELEASE-BLOCKERS",
-    "summary": "审计基线 CODE_ACCEPTED；非微信优化提交 cc8bb123db5fa7b4e45f6fdf31956e013a61c634 已通过 Node 20 离线门禁但未重跑独立 reviewer；RELEASE_BLOCKED_EXTERNAL：真实配置、云环境、迁移、真机、备份恢复与提交材料仍缺，RELEASE_READY=0。"
+    "summary": "交接文档已就绪；审计基线 CODE_ACCEPTED；非微信优化提交 cc8bb123db5fa7b4e45f6fdf31956e013a61c634 已通过 Node 20 离线门禁，GitHub Actions 已在交接技术基线 2e666be58fa9804c939688d59b11c6508bda6f81 上成功，但未重跑独立 reviewer；RELEASE_BLOCKED_EXTERNAL：真实配置、云环境、迁移、真机、备份恢复与提交材料仍缺，RELEASE_READY=0。"
   },
   "postAuditOptimization": {
     "branch": "codex/non-wechat-optimizations-20260824",
@@ -44,6 +44,29 @@
       "preflightPassed": 27,
       "preflightFailedExternalConfig": 2
     }
+  },
+  "handoff": {
+    "status": "ready",
+    "document": "HANDOFF.md",
+    "targetBranch": "main",
+    "technicalBaselineHead": "2e666be58fa9804c939688d59b11c6508bda6f81",
+    "technicalBaselineTree": "d8dc4d586cfe63326d5a8b23f69fc9ed770b7591",
+    "githubActionsRun": 32700261461,
+    "independentReviewerRerunRequired": true,
+    "releaseReady": false,
+    "nextOwnerScope": [
+      "T0-01 真实发布配置与严格 preflight",
+      "T0-02 真实云部署、索引、权限、timer、回调与 drift",
+      "T0-03 至 T0-08 真实云可靠性、安全、监控与性能证据",
+      "T0-09 迁移、回滚、备份与恢复演练",
+      "T0-10 两机三账号真机端到端验收",
+      "合规审批与截图、视频、PPT、二维码及平台提交材料"
+    ],
+    "nonWechatMaintenance": [
+      "独立复核 0905651..2e666be 增量并锁定 commit/tree",
+      "观察下一次普通 main push 的 Actions 自动触发行为",
+      "将 Jest 29 / ESLint 8 大版本迁移作为独立非阻塞任务"
+    ]
   },
   "next": "由外部负责人在受控环境补真实发布配置和云端验收，执行 T0-09 迁移/回滚/恢复与 T0-10 双机三账号，完成备份恢复及审批/提交材料；全部关闭后由外部 RELEASE-MANIFEST 重新聚合 Go/No-Go。",
   "blockers": [
@@ -345,6 +368,7 @@
     }
   },
   "filesChanged": [
+    "HANDOFF.md",
     ".github/workflows/test.yml",
     "cloudfunctions/getListings/index.js",
     "cloudfunctions/getOrders/index.js",
