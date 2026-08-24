@@ -1,222 +1,321 @@
 {
   "schema": "cloud-progress/v1",
-  "taskId": "REVIEW-ACCEPTANCE",
-  "title": "独立审查与验收 — T0 候选合入门",
+  "taskId": "FINAL-CLOSEOUT",
+  "title": "Aircon Bang 最终报告与状态收口",
   "role": "reviewer",
   "state": "blocked",
-  "updatedAt": "2026-08-23T17:57:33.630Z",
-  "branch": "codex/review-acceptance",
-  "head": "19c748177f9276187313b0300bc84581fdda0c5e",
+  "updatedAt": "2026-08-24T03:06:25.000Z",
+  "branch": "codex/rework-integration-20260824",
+  "head": "0905651a5b652b173eddbfea707989e99d5ed290",
+  "auditedTree": "d4b46175e320e657eb50ee9a28275c9a32c2f9ff",
+  "codeState": "accepted",
+  "offlineGateState": "passed",
+  "releaseState": "blocked_external",
   "current": {
-    "id": "T004-rework",
-    "summary": "verdict=rework/blocked。merge 拓扑与文本冲突取并集无误，Node 20 全量/coverage/lint/sync 绿色；但 invariant worker 在 timedOut 后仍可继续 100 个 DB/transaction/manual 操作，且 T0-04 新增的 invariant_checks/invariant_events/invariant_worker_state 未进入 T0-06 删除处置矩阵，累积树未保持 T0-06 全集合契约。"
+    "id": "RELEASE-BLOCKERS",
+    "summary": "CODE_ACCEPTED / OFFLINE_GATES_PASS：最终 reviewer PASS，P0-P3 无 actionable finding；RELEASE_BLOCKED_EXTERNAL：真实配置、云环境、迁移、真机、备份恢复与提交材料仍缺，RELEASE_READY=0。"
   },
-  "next": "T0-04 实现方提交精确新 SHA：让 triageUnclaimedSeeded 在软截止后不再启动新 DB/事务工作（或显式预留并逐次检查安全收尾预算），并把三个 invariant_* 集合逐项纳入版本化删除矩阵/文档与矩阵完整性门禁；随后重跑本轮全部门禁。真实 timer/索引/P95 与发布配置仍另行补证。",
+  "next": "由外部负责人在受控环境补真实发布配置和云端验收，执行 T0-09 迁移/回滚/恢复与 T0-10 双机三账号，完成备份恢复及审批/提交材料；全部关闭后由外部 RELEASE-MANIFEST 重新聚合 Go/No-Go。",
   "blockers": [
     {
-      "id": "T004-rework-deadline",
-      "text": "cloudfunctions/_shared/invariant.js:1204 在 runGuard 已把 timedOut=true 后仍无条件进入 triageUnclaimedSeeded；该循环 1031-1094 不检查 deadline。Node 20 最小探针在 deadline 越过后得到 timedOut=true、claimed=0、triagedUnclaimed=100、100 个 MANUAL/hold，故 50s 软截止不能界定 60s 硬超时前的剩余 DB/事务工作。",
-      "since": "2026-08-23T17:57:33.630Z"
+      "id": "config.appid",
+      "text": "strict preflight details.invalid 精确为 [appid.placeholder]；真实企业 AppID 未提供且不得写入本报告。",
+      "since": "2026-08-23T17:33:54.474Z"
     },
     {
-      "id": "T004-rework-deletion-matrix",
-      "text": "cloudfunctions/_shared/collections.js 已登记 invariant_checks/invariant_events/invariant_worker_state，但 cloudfunctions/_shared/deletionMatrix.js 的版本化全集合矩阵无三者。最小探针 AUTO_COLLECTIONS - matrixCollections() 精确输出这 3 项，破坏 T0-06 全集合处置矩阵契约；需声明身份/业务 ID、自由文本、保留与删除/残留策略并加完整性门禁。",
-      "since": "2026-08-23T17:57:33.630Z"
+      "id": "config.values",
+      "text": "strict preflight details.invalid 精确为 CLOUD_ENV、COMPANY_NAME、TPL_NEW_ORDER、TPL_ORDER_TAKEN、TPL_ORDER_FINISH、TPL_ORDER_REJECTED；真实客服电话也未获得主体归属/可用性外部验收。",
+      "since": "2026-08-23T17:33:54.474Z"
     },
     {
-      "id": "T004-C2-wait",
-      "text": "C2/C2b 仍无真实预发布 timer、复合索引和五分钟墙钟 P95 证据；离线假时钟不得冒充 SLA。",
+      "id": "real-cloud",
+      "text": "无真实运行时/部署、集合和复合索引、数据库/存储 ACL、OpenAPI、事务/条件更新、三个 timer、HMAC adapter/callback、生产密钥/token、监控告警或真实 P95 证据。",
       "since": "2026-08-23T08:48:43.000Z"
     },
     {
-      "id": "DEPLOY-CONFIG-wait",
-      "text": "strict preflight 为 27 passed / 2 failed：config.appid 与 config.values 仍是企业 AppID、CLOUD_ENV、COMPANY_NAME 和四个订阅模板 ID 占位。",
-      "since": "2026-08-23T17:33:54.474Z"
-    }
-  ],
-  "sessions": [
-    {
-      "id": "T004",
-      "sessionId": "session-ce4201a9-ed03-4517-bfa2-56c7842c280e",
-      "worktree": "/root/work/wt-t004",
-      "head": "5c4d040b3e10444ebf7bc12890f56069aa3bd548",
-      "audited": "2026-08-23T17:57:33.630Z independent re-review: exact second parent and 10-file conflict union verified; Node 20 48/926, coverage S81.34/B72.50/F82.45/L85.43, lint/sync green, strict preflight 27/2 placeholders. Rework: post-deadline triage can start 100 DB/tx operations; invariant_* absent from T0-06 deletion matrix. C2/C2b remain real-cloud blocked."
+      "id": "real-device",
+      "text": "无微信开发者工具验收、两部物理设备、三个隔离账号或端到端证据包。",
+      "since": "2026-08-24T02:41:17.000Z"
     },
     {
-      "id": "T005",
-      "sessionId": "session-8553e751-f293-45f7-b332-856f2bddf061",
-      "worktree": "/root/work/wt-t005",
-      "head": "6185df0d2a2abe3f7fdc9892f10c37c203fbd190",
-      "audited": "2026-08-23T16:50Z fresh enumeration: HEAD equals recorded 6185df0 and post-verdict rev-list=0, no business WIP; business b090de6e8386a3778e4ecb97ab244e5271c46167 remains accepted; independently recomputed stable patch-id 7b2fb5b matches local 0953363; dirty package-lock remains byte-identical to review's npm peer/field-order metadata diff and is excluded"
+      "id": "migration",
+      "text": "T0-09 dry-run、可重入 backfill、checkpoint、计数守恒、cutover、回滚/roll-forward 与隔离恢复演练均未执行。",
+      "since": "2026-08-24T02:41:17.000Z"
     },
     {
-      "id": "T006",
-      "sessionId": "session-59ff4c29-fce0-486b-a15c-b8741f200ce1",
-      "worktree": "/root/work/wt-t006",
-      "head": "e2ed2684bfe122bf38abe39d3f9ebf9dfecba6ec",
-      "audited": "2026-08-23T17:57:33.630Z business 6c69c28 and T0-06 blobs remain review ancestors/byte-retained, but cumulative T0-04 integration adds three auto collections absent from deletionMatrix; final integrated T0-06 completeness is rework despite unchanged T0-06 implementation SHA."
+      "id": "backup-recovery",
+      "text": "无真实备份成功、恢复成功、删除差异重放、RPO/RTO 审批或灾备可用证据。",
+      "since": "2026-08-24T02:41:17.000Z"
     },
     {
-      "id": "T008",
-      "worktree": "/root/work/wt-t008",
-      "head": "829f52fa8348e2a9b46a62e928eb310187e9d240",
-      "audited": "2026-08-23T16:50Z fresh enumeration: HEAD equals recorded 829f52f and post-verdict rev-list=0; remains review ancestor; only unchanged untracked coordination/progress/report files; historical offline accept retained"
+      "id": "submission-materials",
+      "text": "无合规/平台审批结论，也未形成或提交截图、视频、PPT、二维码及平台材料。",
+      "since": "2026-08-24T02:41:17.000Z"
     }
   ],
   "acceptance": [
     {
-      "id": "REWORK-COORD",
+      "id": "AUDIT-IDENTITY",
       "kind": "check",
-      "text": "统筹剩余 rework：只有精确新 SHA、可整合树与相关门禁均绿色才本地合入",
-      "status": "blocked",
-      "evidence": "HEAD 19c7481；e9cd526 parents=682027c+84a48de；merge-base=3f4ae8b；31 first-only/16 second-only blobs retained with 0 mismatches；10 conflicts remerge-audited；b090de6/0953363 stable patch-id=7b2fb5b；fresh Node 20 gates below",
-      "note": "rework：文本/代码冲突取并集正确，但语义整合仍有 T004-rework-deadline 与 T004-rework-deletion-matrix 两个阻断。"
-    },
-    {
-      "id": "T004",
-      "kind": "check",
-      "text": "T0-04 不变量 worker：未结投诉对应 disputeHold；孤立 hold/投诉可被分钟级任务修复或转人工",
-      "status": "blocked",
-      "evidence": "84a48de exact second parent；transaction/conditional/unknown-commit tests pass；deadline probe => timedOut=true, claimed=0, triagedUnclaimed=100；matrix diff probe => 3 invariant_* collections missing",
-      "note": "rework。事务、条件写与 commit-after-apply 路径未见新缺陷；阻断是软截止后继续启动最多 100 个 DB/tx 操作，以及跨 T0-06 删除矩阵漏项。"
-    },
-    {
-      "id": "T004-C2a",
-      "kind": "check",
-      "text": "C2a 离线算法：open 投诉对应 hold；孤立项在预算内修复或逐条转人工",
-      "status": "blocked",
-      "evidence": "invariant/invariantWorker 行为用例通过；独立 deadline 探针在 result.timedOut=true 后仍执行 100 个 triage/hold",
-      "note": "rework：算法修复/转人工行为成立，但 timeBudget 没有约束 fallback DB/transaction 工作，不能称为预算内收敛。"
-    },
-    {
-      "id": "T004-C2",
-      "kind": "check",
-      "text": "任一未结订单投诉都对应 disputeHold=true；孤立冻结/投诉在 5 分钟内被发现并修复或转人工",
-      "status": "blocked",
-      "evidence": "",
-      "note": "wait. +60s×6 假时钟不是预发布 P95；仍缺真实 timer、复合索引与墙钟证据。"
-    },
-    {
-      "id": "T004-C2b",
-      "kind": "check",
-      "text": "故意构造的孤立冻结标志或孤立投诉在 5 分钟内被发现并修复或转人工",
-      "status": "blocked",
-      "evidence": "",
-      "note": "wait. 无预发布墙钟/真实 timer/复合索引选择证据。"
-    },
-    {
-      "id": "T005",
-      "kind": "check",
-      "text": "T0-05 fail-closed 内容审核：目标级 moderationState、确定性 jobs、回调竞态、outbox blocked_moderation",
+      "text": "精确锁定已审计代码 SHA/tree，并验证原生证据哈希",
       "status": "done",
-      "evidence": "git show b090de6; targeted moderation 30/30; commit-before/after-apply and TOCTOU probes; integrated/final review 46 suites/836 tests; local 0953363 patch-id match",
-      "note": "accept offline and merged. order approved 与 outbox released 已在同一 transaction 收敛；unknown commit 回读持久态，不再补偿回 pending。真实审核权限、回调与 P95 仍 unverified。"
+      "evidence": "gates/run-20260824T023925Z/identity.env；EVIDENCE.sha256 实际 24/24 OK（reviewer 文本写 22）",
+      "note": "accept：SHA=0905651a5b652b173eddbfea707989e99d5ed290，tree=d4b46175e320e657eb50ee9a28275c9a32c2f9ff。"
     },
     {
-      "id": "T006",
+      "id": "REWORK-DEADLINE",
       "kind": "check",
-      "text": "T0-06 删除全量/游标隐私/docBudget/cleanupPending 边界",
+      "text": "soft deadline 后不启动新 fallback DB/事务工作，共享预算和恢复点闭环",
+      "status": "done",
+      "evidence": "final-review-r1 verdict Deadline P1；0 post-deadline claim/fallback/transaction/hold；3 normal + 2 fallback = workBudget 5",
+      "note": "accept：历史 deadline 代码 blocker 已关闭。"
+    },
+    {
+      "id": "REWORK-DELETION-MATRIX",
+      "kind": "check",
+      "text": "Deletion Matrix v4 覆盖全部 22 个自动集合并保护三个 invariant 集合",
+      "status": "done",
+      "evidence": "final-review-r1 verdict Deletion Matrix v4；AUTO 22 + manual config；stale v3/old lease fencing probes",
+      "note": "accept：历史 deletion-matrix 代码 blocker 已关闭。"
+    },
+    {
+      "id": "REWORK-PII",
+      "kind": "check",
+      "text": "不变量失败持久化和共享日志不保留异常中的 PII",
+      "status": "done",
+      "evidence": "final-review-r1 verdict PII P2；recursive DB hits=0；shared logger hits=0；machine code retained",
+      "note": "accept：异常 sentinel、手机号、详细地址和 28 字符 OpenID 均未落库/日志。"
+    },
+    {
+      "id": "OFFLINE-GATES",
+      "kind": "check",
+      "text": "审计 tree 的 full Jest、coverage、lint、sync、diff check 与证据合同通过",
+      "status": "done",
+      "evidence": "native gate：48/48 suites、940/940 tests；S81.49/B72.79/F83.15/L85.60；各 exit 文件",
+      "note": "accept：CODE_GATES_PASS=1；strict preflight 的 exit 1 仅来自两组外部发布配置失败。"
+    },
+    {
+      "id": "FINAL-REVIEW",
+      "kind": "check",
+      "text": "最终独立 reviewer 对精确审计对象给出结论",
+      "status": "done",
+      "evidence": "/root/.local/state/hackathon-finalize-supervisor/tasks/final-review-r1-0905651a5b65/attempt-1-20260824T024117Z.last.md",
+      "note": "accept：VERDICT=PASS；P0-P3 无 actionable finding；RELEASE READINESS=BLOCKED。"
+    },
+    {
+      "id": "DOC-CLOSEOUT",
+      "kind": "deliverable",
+      "text": "整体定稿技术报告并同步机器/人工状态文件，移除旧 rework blocker",
+      "status": "done",
+      "evidence": "docs/TECHNICAL_REPORT.md；PROGRESS.json；STATUS.md",
+      "note": "accept：报告不记录自身提交 SHA，不生成真实配置、凭据或 release SHA。"
+    },
+    {
+      "id": "T0-01-EXTERNAL",
+      "kind": "check",
+      "text": "真实 AppID、云环境、运营主体、客服电话、四模板与目标运行时通过发布预检",
       "status": "blocked",
-      "evidence": "T0-06 blobs byte-retained and deletion tests green；AUTO_COLLECTIONS - matrixCollections() => invariant_checks, invariant_events, invariant_worker_state",
-      "note": "rework at cumulative integration boundary：原 T0-06 实现未丢，但 T0-04 新 schema 未进入版本化全集合处置矩阵，不能维持删除全量 verdict。"
+      "evidence": "preflight-strict.json：27 pass / 2 fail / 0 warning",
+      "note": "wait：config.appid 与 config.values 未关闭。"
     },
     {
-      "id": "T008",
+      "id": "T0-02-EXTERNAL",
       "kind": "check",
-      "text": "T0-08 最小关联协议、指标/事件口径与发布门禁",
-      "status": "done",
-      "evidence": "git show 829f52f; no new commit in fresh enumeration; final integrated observability/preflight tests green",
-      "note": "accept offline contract only. 生产 sink/告警/真实 media traceId/订阅送达 unverified。"
+      "text": "真实云集合/索引、数据库/存储 ACL、OpenAPI、timer/ACL 和远端 drift 通过",
+      "status": "blocked",
+      "evidence": "docs/TECHNICAL_REPORT.md §8",
+      "note": "wait：只有仓库声明和离线检查。"
     },
     {
-      "id": "GATES",
+      "id": "T0-03-EXTERNAL",
       "kind": "check",
-      "text": "精确提交与合入 HEAD 离线门禁：lint、sync-shared --check、全量/定向 Jest、coverage、preflight --check",
-      "status": "done",
-      "evidence": "2026-08-23T17:57:33.630Z Node 20.20.2：targeted unique 285/285；full 48 suites/926 tests；coverage S81.34/B72.50/F82.45/L85.43；ESLint 0；sync-shared --check 0；strict preflight 27 pass/2 fail",
-      "note": "fresh 输出已取得。coverage 阈值 Lines80/Statements78/Branches70/Functions65 均通过；strict preflight 仅 config.appid/config.values 真实发布占位而 exit 1。标准门禁绿不能覆盖两个独立语义 probe blocker。"
+      "text": "真实云超时、commit 结果未知、上传与消息路径完成故障注入",
+      "status": "blocked",
+      "evidence": "docs/TECHNICAL_REPORT.md §5/§8",
+      "note": "wait：离线幂等已接受，真实云未验收。"
+    },
+    {
+      "id": "T0-04-EXTERNAL",
+      "kind": "check",
+      "text": "真实事务、timer、复合索引与五分钟墙钟 P95 通过",
+      "status": "blocked",
+      "evidence": "final reviewer external blockers；docs/TECHNICAL_REPORT.md §5/§8",
+      "note": "wait：代码返工已接受，E2 性能/时序未验收。"
+    },
+    {
+      "id": "T0-05-EXTERNAL",
+      "kind": "check",
+      "text": "真实内容安全权限、HMAC adapter/callback ACL、清理与审核 P95 通过",
+      "status": "blocked",
+      "evidence": "preflight limitations；docs/TECHNICAL_REPORT.md §5/§8",
+      "note": "wait：fail-closed 代码已接受，真实回调链路未验收。"
+    },
+    {
+      "id": "T0-06-EXTERNAL",
+      "kind": "check",
+      "text": "生产密钥托管/轮换、PII detector、云日志/备份删除、ledger ACL 与文件残留通过",
+      "status": "blocked",
+      "evidence": "docs/DELETION_MATRIX.md §5；docs/TECHNICAL_REPORT.md §5/§8",
+      "note": "wait：Matrix v4 代码已接受，真实隐私基础设施未验收。"
+    },
+    {
+      "id": "T0-07-EXTERNAL",
+      "kind": "check",
+      "text": "开发者工具编译、包体、权限、弱网与关键页面真机 smoke 通过",
+      "status": "blocked",
+      "evidence": "docs/TECHNICAL_REPORT.md §10",
+      "note": "wait：无真实设备证据。"
+    },
+    {
+      "id": "T0-08-EXTERNAL",
+      "kind": "check",
+      "text": "生产 sink、告警、真实 trace、订阅最终送达与持续运行指标通过",
+      "status": "blocked",
+      "evidence": "preflight limitations；docs/TECHNICAL_REPORT.md §8",
+      "note": "wait：accepted 不代表最终送达。"
+    },
+    {
+      "id": "T0-09",
+      "kind": "deliverable",
+      "text": "迁移 dry-run、可重入 backfill、计数守恒、cutover、回滚与恢复演练",
+      "status": "blocked",
+      "evidence": "docs/TECHNICAL_REPORT.md §9",
+      "note": "wait：未执行，不得声称迁移完成。"
+    },
+    {
+      "id": "T0-10",
+      "kind": "check",
+      "text": "两部真机、至少三个隔离账号完成端到端验收",
+      "status": "blocked",
+      "evidence": "docs/TECHNICAL_REPORT.md §10",
+      "note": "wait：未执行，不得用离线测试替代。"
     }
   ],
   "unverified": [
     {
       "id": "U1",
-      "text": "真实 AppID / 云环境 / 微信开发者工具 / 真机流程",
-      "reason": "preflight 占位失败；无设备验收"
+      "text": "真实 AppID、CLOUD_ENV、运营主体、客服电话、四模板 ID 与管理员 OpenID",
+      "reason": "strict preflight 仍有两组发布配置失败；未提供受控环境证据"
     },
     {
       "id": "U2",
-      "text": "真实云数据库复合索引、wx-server-sdk 事务、条件更新与 timer/ACL",
-      "reason": "代码与仓库声明已整合；仍只有 fakeDb/静态证明，缺真云索引、事务、条件更新与 timer ACL 证据。"
+      "text": "真实云函数运行时/部署、集合/复合索引、数据库/存储 ACL、OpenAPI、事务与条件更新",
+      "reason": "只有 E0/E1 静态与 fakeDb 证据"
     },
     {
       "id": "U3",
-      "text": "T0-04 五分钟发现/修复预发布 P95（C2/C2b）",
-      "reason": "假时钟与零延迟 fakeDb 不算 SLA"
+      "text": "三个 timer 的原生 payload/ACL、内部 token、积压恢复与墙钟 P95",
+      "reason": "无真实预发布 timer/性能采样"
     },
     {
       "id": "U4",
-      "text": "T0-05 审核时长 P95、HMAC 回调、worker timer payload/ACL",
-      "reason": "无真实内容安全权限与回调路由"
+      "text": "HMAC adapter、媒体 callback、内容安全权限、真实清理与审核 P95",
+      "reason": "无真实微信回调和云存储证据"
     },
     {
       "id": "U5",
-      "text": "云存储删除/保留、媒体回调、cleanupPending 真清理",
-      "reason": "无真实存储与回调"
+      "text": "生产密钥托管/轮换、PII detector、云日志保留、ledger ACL 与删除残留",
+      "reason": "key escrow hosting 与 piiScan 仍是非生产能力"
     },
     {
       "id": "U6",
-      "text": "密钥托管/轮换、备份恢复、audit_ledger 云 ACL、控制台 host-linked 索引",
-      "reason": "application-placeholder；无生产托管"
+      "text": "T0-09 迁移、回滚/roll-forward 与恢复演练",
+      "reason": "未执行"
     },
     {
       "id": "U7",
-      "text": "PII 检测器与 fileID 路径子串匹配的隐私完备性",
-      "reason": "piiScan=placeholder_not_a_detector"
+      "text": "T0-10 开发者工具、两机三账号与端到端场景",
+      "reason": "无真实 AppID/设备/账号证据"
     },
     {
       "id": "U8",
-      "text": "订阅消息最终送达与生产监控 sink/告警",
-      "reason": "T0-08 只证明 accepted / deliveryClaim=not_claimed"
+      "text": "真实备份/恢复、RPO/RTO 与删除差异重放",
+      "reason": "无恢复演练和审批"
+    },
+    {
+      "id": "U9",
+      "text": "合规/平台审批、真实用户/生产性能及截图视频/PPT/二维码/平台提交",
+      "reason": "均无外部证据或提交记录"
     }
   ],
   "tests": {
-    "command": "Node 20.20.2 exact business tree at 19c7481: jest --runInBand --no-cache；jest --coverage --runInBand --no-cache --silent --coverageDirectory=/tmp/wt-review-coverage-19c7481-review-20260824-0156 --coverageReporters=text-summary",
-    "passed": 926,
+    "command": "native supervisor full Jest and coverage Jest artifacts; docs closeout did not rerun tests",
+    "passed": 940,
     "failed": 0,
     "suites": 48,
-    "ranAt": "2026-08-23T17:57:33.630Z",
-    "gatePassed": false,
+    "ranAt": "2026-08-24T02:41:17.000Z",
+    "offlineGatePassed": true,
     "coverage": {
-      "lines": 85.43,
-      "statements": 81.34,
-      "branches": 72.5,
-      "functions": 82.45,
-      "thresholds": {
-        "lines": 80,
-        "statements": 78,
-        "branches": 70,
-        "functions": 65
+      "statements": {
+        "covered": 5047,
+        "total": 6193,
+        "pct": 81.49,
+        "threshold": 78
       },
-      "failedThresholds": [],
-      "exitCode": 0
+      "branches": {
+        "covered": 4238,
+        "total": 5822,
+        "pct": 72.79,
+        "threshold": 70
+      },
+      "functions": {
+        "covered": 607,
+        "total": 730,
+        "pct": 83.15,
+        "threshold": 65
+      },
+      "lines": {
+        "covered": 4453,
+        "total": 5202,
+        "pct": 85.6,
+        "threshold": 80
+      }
     },
-    "preflight": "2026-08-23T17:57:33.630Z strict --check --json exit 1：27 passed / 2 failed，仅 config.appid 与 config.values 发布占位",
-    "lint": "2026-08-23T17:57:33.630Z Node 20.20.2 npm run lint exit 0",
-    "sync": "2026-08-23T17:57:33.630Z node scripts/sync-shared.js --check exit 0；T0-04/T0-05/T0-06 母本与所有部署副本字节一致",
-    "targeted": {
-      "riskSet": "11 suites unique 285 tests；沙箱内仅 preflight spawnSync 2 个空输出假失败，其余 268/268；相同 preflight suite 在允许子进程环境 17/17，因此 unique 285/285",
-      "t004": "invariant/invariantWorker/complain/grantMember/complaintAdmin covered in current risk set and full 926",
-      "t005": "moderation current risk set + b090de6/0953363 stable patch-id 7b2fb5b；unknown-commit/TOCTOU/voided behaviors green",
-      "t006": "deletionWorker/auditLedger/keyEscrow current risk set green；semantic matrix completeness probe failed"
+    "preflight": {
+      "passed": 27,
+      "failed": 2,
+      "warnings": 0,
+      "normalExit": 0,
+      "strictExit": 1,
+      "failures": {
+        "config.appid": [
+          "appid.placeholder"
+        ],
+        "config.values": [
+          "CLOUD_ENV",
+          "COMPANY_NAME",
+          "TPL_NEW_ORDER",
+          "TPL_ORDER_TAKEN",
+          "TPL_ORDER_FINISH",
+          "TPL_ORDER_REJECTED"
+        ]
+      }
     },
-    "probes": {
-      "mergeUnion": "merge-base 3f4ae8b；31 first-only/16 second-only blob comparisons all match；10 remerge conflicts individually audited",
-      "t004Deadline": "forced wall-clock crossing after fresh seed => timedOut=true, opsUsed=0, claimed=0, triagedUnclaimed=100, manualChecks=100, heldOrders=100, workBudget=100",
-      "t006Matrix": "AUTO_COLLECTIONS=22, matrixCollections=21；missing=[invariant_checks,invariant_events,invariant_worker_state]；exit 1",
-      "t005": "stable patch-id match；commit-after-apply/TOCTOU/voided tests included in current green run"
+    "gates": {
+      "configContractExit": 0,
+      "fullJestExit": 0,
+      "coverageExit": 0,
+      "eslintExit": 0,
+      "syncExit": 0,
+      "diffCheckExit": 0,
+      "evidenceContractExit": 0,
+      "evidenceHashes": "24/24 OK"
+    },
+    "reviewer": {
+      "verdict": "PASS",
+      "releaseReadiness": "BLOCKED",
+      "actionableFindings": {
+        "P0": 0,
+        "P1": 0,
+        "P2": 0,
+        "P3": 0
+      },
+      "targetedSuites": 6,
+      "targetedTests": 186
     }
   },
   "filesChanged": [
+    "docs/TECHNICAL_REPORT.md",
     "PROGRESS.json",
     "STATUS.md"
   ]
